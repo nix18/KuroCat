@@ -1,4 +1,5 @@
 import { catAudio } from './audio';
+import { isRosewatchAction } from './rosewatchMotion';
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
 export type AgentActionKind =
@@ -44,6 +45,7 @@ export interface AgentCompanionTarget {
   triggerDizzyDemo?(duration?: number): void;
   triggerWakeDemo?(): void;
   triggerTailPatDemo?(): void;
+  triggerRosewatchMotion?(action: string): void;
 }
 
 // Natural coding keystroke VKs (home-row letters, symbols, space, enter, backspace)
@@ -98,6 +100,10 @@ export interface AgentBubbleAnchorInput {
   keyboardLayout: string;
   headphonesOn: boolean;
   catBreed: string;
+  /** Optional rendered 2D content top offset inside `#pet-stage` (CSS px, non-zero at small scales). */
+  contentOffsetY?: number;
+  /** Optional rendered 2D content height inside `#pet-stage` (CSS px, smaller than `stageHeight` at small scales). */
+  contentHeight?: number;
 }
 
 export interface AgentBubbleAnchorResult {
@@ -108,21 +114,51 @@ export interface AgentBubbleAnchorResult {
 }
 
 /**
+ * Top-of-head fraction (relative to rendered 2D content height) for standing illustrated characters.
+ * Register new custom 2.5D characters here so AI status bubbles hug closely above their head/hat.
+ */
+const STANDING_CHARACTER_HEAD_TOP: Record<string, { normal: [number, number, number]; peek: number }> = {
+  // [65%/macbook, 98%, 108%]
+  rosewatch: { normal: [0.082, 0.080, 0.078], peek: 0.255 },
+  nailong: { normal: [0.058, 0.056, 0.054], peek: 0.255 },
+};
+
+/**
  * Computes the vertical bottom-anchor for the upward-stacking agent bubble container.
- * - Normal seated mode: clears ears / gaming headset / Dafeiyu top contour closely without covering the pet.
- * - Edge-peek mode (`left` / `right`): drops right onto the peeking head's upper contour (`ry ≈ 0.30–0.34`)
+ * - Normal seated mode: clears ears / gaming headset / Dafeiyu / standing custom characters closely without covering the pet.
+ * - Edge-peek mode (`left` / `right`): drops right onto the peeking head's upper contour (`ry ≈ 0.26–0.34`)
  *   so status pills hug the peeking pet instead of floating far away at the top center.
+ * - Small-scale 2D mode: respects `contentOffsetY` + `contentHeight` so bubbles track the bottom-anchored pet instead of floating near the top bezel.
  */
 export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBubbleAnchorResult {
   const stageH = Math.max(1, input.stageHeight);
   const topMargin = 6;
-  const gapAbovePet = Math.max(4, Math.min(7, Math.round(stageH * 0.014)));
   const isDafeiyu = input.catBreed === 'dafeiyu';
+  const standingSpec = STANDING_CHARACTER_HEAD_TOP[input.catBreed];
   const layout = input.keyboardLayout;
+
+  const contentOffsetY =
+    !input.is3D && typeof input.contentOffsetY === 'number' && Number.isFinite(input.contentOffsetY)
+      ? Math.max(0, Math.min(stageH - 1, input.contentOffsetY))
+      : 0;
+  const contentH =
+    !input.is3D && typeof input.contentHeight === 'number' && Number.isFinite(input.contentHeight) && input.contentHeight > 1
+      ? Math.max(1, Math.min(stageH - contentOffsetY, input.contentHeight))
+      : stageH;
+  const gapAbovePet = standingSpec
+    ? Math.max(14, Math.min(22, Math.round(contentH * 0.046)))
+    : Math.max(4, Math.min(7, Math.round(contentH * 0.014)));
 
   let headTopFrac: number;
   if (input.peekEdge === 'left' || input.peekEdge === 'right') {
-    headTopFrac = isDafeiyu ? 0.285 : 0.275;
+    headTopFrac = standingSpec ? standingSpec.peek : isDafeiyu ? 0.285 : 0.275;
+  } else if (standingSpec) {
+    headTopFrac =
+      layout === '108'
+        ? standingSpec.normal[2]
+        : layout === '98'
+          ? standingSpec.normal[1]
+          : standingSpec.normal[0];
   } else if (isDafeiyu) {
     headTopFrac = layout === '108' ? 0.195 : layout === '98' ? 0.205 : 0.215;
   } else if (input.is3D) {
@@ -135,7 +171,8 @@ export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBu
     else headTopFrac = input.headphonesOn ? 0.146 : 0.186;
   }
 
-  const anchorTopPx = Math.max(topMargin, Math.round(stageH * headTopFrac) - gapAbovePet);
+  const headTopPx = contentOffsetY + Math.round(contentH * headTopFrac);
+  const anchorTopPx = Math.max(topMargin, headTopPx - gapAbovePet);
   return {
     desiredBottomPx: Math.max(0, Math.round(stageH - anchorTopPx)),
     builtInHeadroomPx: Math.max(0, anchorTopPx - topMargin),
@@ -389,7 +426,12 @@ export class AgentCompanionController {
     is3d: boolean,
   ): void {
     if (!target) return;
-    switch (action.toLowerCase()) {
+    const normalized = action.toLowerCase();
+    if (isRosewatchAction(normalized)) {
+      target.triggerRosewatchMotion?.(normalized);
+      return;
+    }
+    switch (normalized) {
       case 'happy':
       case 'pet':
         if (target.triggerHappyDemo) {
