@@ -4,10 +4,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
-const OFFICIAL_API_LATEST: &str = "https://kurocat.org/releases/latest.json";
-const QIANYI_API_LATEST: &str = "https://qianyi.one/kurocat/releases/latest.json";
-const REPO_API_LATEST: &str = "https://api.github.com/repos/qianyiai/KuroCat/releases/latest";
-const REPO_RELEASES_PAGE: &str = "https://github.com/qianyiai/KuroCat/releases/latest";
+const REPO_API_LATEST: &str = "https://api.github.com/repos/nix18/KuroCat/releases/latest";
+const REPO_RELEASES: &str = "https://github.com/nix18/KuroCat/releases";
+pub const REPO_RELEASES_PAGE: &str = "https://github.com/nix18/KuroCat/releases/latest";
 
 const BG_UPDATE_INITIAL_DELAY_SECS: u64 = 8;
 const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
@@ -58,7 +57,6 @@ pub struct UpdateProgressEvent {
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
-    html_url: Option<String>,
     body: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
@@ -153,11 +151,6 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     let n = a.name.to_ascii_lowercase();
                     n.ends_with("-setup.exe") && n.contains("x64")
                 })
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with("-windows-x64.exe"))
             }),
         "windows-portable" => assets
             .iter()
@@ -169,11 +162,6 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                 assets
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with("-windows-x64.exe"))
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
             }),
         "windows-win7" => assets
             .iter()
@@ -651,34 +639,34 @@ fn fetch_json_from_url(url: &str, accept: Option<&str>, timeout_ms: i32) -> Resu
 
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    let hdrs = Some("Accept: application/json\r\nCache-Control: no-cache\r\n");
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, hdrs, 8_000) {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
     fetch_json_from_url(
         REPO_API_LATEST,
-        Some("Accept: application/vnd.github+json\r\n"),
-        20_000,
-    )
+        Some("Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\n"),
+        10_000,
+    ).or_else(|native| fetch_release_with_curl(REPO_API_LATEST, "8", "20")
+        .map_err(|fallback| format!("{native}。{fallback}")))
 }
 
-#[cfg(not(windows))]
-fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &str) -> Result<String, String> {
-    use std::process::Command;
+fn system_curl() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let mut command = std::process::Command::new(root.join("System32").join("curl.exe"));
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(target_os = "macos")]
+    { std::process::Command::new("/usr/bin/curl") }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    { std::process::Command::new("curl") }
+}
 
-    let curl_bin = if cfg!(target_os = "macos") {
-        "/usr/bin/curl"
-    } else {
-        "curl"
-    };
-    let output = Command::new(curl_bin)
+fn fetch_release_with_curl(url: &str, connect_secs: &str, max_secs: &str) -> Result<String, String> {
+    let output = system_curl()
         .args([
+            "--disable",
             "-fsSL",
             "--connect-timeout",
             connect_secs,
@@ -687,7 +675,7 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
             "-H",
             &format!("User-Agent: KuroCat/{}", CURRENT_VERSION),
             "-H",
-            accept,
+            "Accept: application/vnd.github+json",
             "-H",
             "Cache-Control: no-cache",
             url,
@@ -713,46 +701,44 @@ fn fetch_json_from_url(url: &str, accept: &str, connect_secs: &str, max_secs: &s
 
 #[cfg(not(windows))]
 fn fetch_latest_release_json() -> Result<String, String> {
-    // Primary: official kurocat.org CDN mirror (zero GitHub API rate limit, fresh no-cache check)
-    for url in [OFFICIAL_API_LATEST, QIANYI_API_LATEST] {
-        if let Ok(text) = fetch_json_from_url(url, "Accept: application/json", "5", "9") {
-            if serde_json::from_str::<GhRelease>(&text).is_ok() {
-                return Ok(text);
-            }
-        }
-    }
-    // Fallback: official GitHub Releases API
-    fetch_json_from_url(REPO_API_LATEST, "Accept: application/vnd.github+json", "10", "20")
+    fetch_release_with_curl(REPO_API_LATEST, "10", "20")
 }
 
-pub fn check_latest_update() -> Result<UpdateInfo, String> {
-    let raw_json = fetch_latest_release_json()?;
-    let rel: GhRelease = serde_json::from_str(&raw_json)
+fn update_info_from_release(raw_json: &str, install_kind: &str, current_version: &str) -> Result<UpdateInfo, String> {
+    let mut rel: GhRelease = serde_json::from_str(raw_json)
         .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
-
-    let latest_clean = rel
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-    let has_update = is_newer_version(&latest_clean, CURRENT_VERSION);
-    let install_kind = detect_install_kind();
+    let version = rel.tag_name.strip_prefix("rosewatch-v")
+        .or_else(|| rel.tag_name.strip_prefix('v'))
+        .ok_or_else(|| "铃兰发布标签缺少版本号".to_string())?;
+    let version_fields: Vec<_> = version.split('.').collect();
+    if !(2..=3).contains(&version_fields.len()) || version_fields.iter().any(|field| field.parse::<u64>().is_err() || !field.bytes().all(|c| c.is_ascii_digit())) {
+        return Err("铃兰发布标签的版本号无效".to_string());
+    }
+    let prefix = format!("{REPO_RELEASES}/download/{}/", rel.tag_name);
+    rel.assets.retain(|asset| {
+        !asset.name.is_empty()
+            && asset.name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            && asset.browser_download_url.strip_prefix(&prefix) == Some(asset.name.as_str())
+            && extract_sha256(&asset.digest).is_some()
+    });
     let asset = select_asset(&rel.assets, install_kind);
 
-    let info = UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version: latest_clean,
-        has_update,
-        release_url: rel
-            .html_url
-            .unwrap_or_else(|| REPO_RELEASES_PAGE.to_string()),
+    Ok(UpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: version.to_string(),
+        has_update: is_newer_version(version, current_version),
+        release_url: format!("{REPO_RELEASES}/tag/{}", rel.tag_name),
         asset_name: asset.map(|a| a.name.clone()),
         download_url: asset.map(|a| a.browser_download_url.clone()),
         asset_sha256: asset.and_then(|a| extract_sha256(&a.digest)),
         asset_size: asset.and_then(|a| a.size),
         install_kind: install_kind.to_string(),
         notes_summary: summarize_notes(rel.body.as_deref()),
-    };
+    })
+}
+
+pub fn check_latest_update() -> Result<UpdateInfo, String> {
+    let info = update_info_from_release(&fetch_latest_release_json()?, detect_install_kind(), CURRENT_VERSION)?;
     store_cached_update_info(&info);
     Ok(info)
 }
@@ -800,7 +786,7 @@ pub fn open_url_in_browser(url: &str) {
 
 #[cfg(windows)]
 fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Option<&str>) -> Result<(), String> {
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     let part_path = dest.with_extension("part");
     let _ = std::fs::remove_file(&part_path);
@@ -820,9 +806,31 @@ fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Optio
     });
 
     drop(file);
-    if let Err(err) = download_res {
+    if let Err(native_error) = download_res {
         let _ = std::fs::remove_file(&part_path);
-        return Err(err);
+        let fallback = (|| -> Result<(), String> {
+            let output = system_curl()
+                .args(["--disable", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "10", "--max-time", "180", "--output"])
+                .arg(&part_path).arg(url).output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            }
+            let mut file = std::fs::File::open(&part_path).map_err(|e| e.to_string())?;
+            hasher = Sha256::new();
+            total_bytes = 0;
+            let mut chunk = [0; 64 * 1024];
+            loop {
+                let len = file.read(&mut chunk).map_err(|e| e.to_string())?;
+                if len == 0 { break; }
+                hasher.update(&chunk[..len]);
+                total_bytes += len as u64;
+            }
+            Ok(())
+        })();
+        if let Err(fallback) = fallback {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("{native_error}。系统下载失败: {fallback}"));
+        }
     }
 
     if total_bytes < 500_000 {
@@ -1152,7 +1160,8 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
     Ok(())
 }
 
-pub fn perform_update_install(app: &AppHandle, info: UpdateInfo) -> Result<(), String> {
+pub fn perform_update_install(app: &AppHandle) -> Result<(), String> {
+    let info = check_latest_update()?;
     if !info.has_update {
         emit_progress(
             app,
@@ -1160,6 +1169,12 @@ pub fn perform_update_install(app: &AppHandle, info: UpdateInfo) -> Result<(), S
             format!("已是最新版本 v{}", info.current_version),
             Some(info),
         );
+        return Ok(());
+    }
+
+    if info.download_url.is_none() {
+        open_url_in_browser(&info.release_url);
+        emit_progress(app, "available", "已在浏览器打开铃兰发布页", Some(info));
         return Ok(());
     }
 
@@ -1277,36 +1292,44 @@ mod tests {
     }
 
     #[test]
-    fn qianyi_mirror_latest_json_parses_assets_and_digest() {
-        let sample = r#"{
-            "tag_name": "v9.9.9",
-            "html_url": "https://qianyi.one/kurocat/",
-            "body": "Performance & UX update",
+    fn rosewatch_release_selects_a_verified_native_update() {
+        let tag = "rosewatch-v6.5.0";
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let name = "KuroCat-Rosewatch-v6.5.0-windows-x64.exe";
+        let url = format!("{REPO_RELEASES}/download/{tag}/{name}");
+        let payload = serde_json::json!({
+            "tag_name": tag,
+            "html_url": "https://github.com/qianyiai/KuroCat/releases/latest",
+            "body": "Rosewatch",
             "assets": [
-                {
-                    "name": "KuroCat-9.9.9-x64-setup.exe",
-                    "browser_download_url": "https://qianyi.one/kurocat/releases/v9.9.9/KuroCat-9.9.9-x64-setup.exe",
-                    "size": 2250000,
-                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
-                },
-                {
-                    "name": "KuroCat-9.9.9-macos-universal.app.tar.gz",
-                    "browser_download_url": "https://qianyi.one/kurocat/releases/v9.9.9/KuroCat-9.9.9-macos-universal.app.tar.gz",
-                    "size": 3100000,
-                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
-                }
+                {"name": name, "browser_download_url": format!("https://github.com/qianyiai/KuroCat/releases/download/{tag}/{name}"), "digest": digest},
+                {"name": name, "browser_download_url": format!("{REPO_RELEASES}/download/v6.5.0/{name}"), "digest": digest},
+                {"name": name, "browser_download_url": url},
+                {"name": name, "browser_download_url": url, "digest": digest, "size": 5_000_000}
             ]
-        }"#;
-        let rel: GhRelease = serde_json::from_str(sample).expect("parse mirror json");
-        assert!(is_newer_version(&rel.tag_name, CURRENT_VERSION));
-        let win_asset = select_asset(&rel.assets, "windows-nsis").expect("select win nsis");
-        assert!(win_asset.browser_download_url.starts_with("https://qianyi.one/"));
-        assert_eq!(
-            extract_sha256(&win_asset.digest).as_deref(),
-            Some("05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950")
-        );
-        let mac_asset = select_asset(&rel.assets, "macos-app").expect("select mac tar.gz");
-        assert!(mac_asset.name.ends_with(".app.tar.gz"));
+        });
+        let info = update_info_from_release(&payload.to_string(), "windows-portable", "6.4.0").unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "6.5.0");
+        assert_eq!(info.asset_size, Some(5_000_000));
+        assert_eq!(info.download_url.as_deref(), Some(url.as_str()));
+        assert_eq!(info.asset_sha256, Some("a".repeat(64)));
+        assert_eq!(info.release_url, format!("{REPO_RELEASES}/tag/{tag}"));
+
+        let linux = update_info_from_release(&payload.to_string(), "linux-deb-amd64", "6.5.0").unwrap();
+        assert!(!linux.has_update);
+        assert!(linux.download_url.is_none());
+    }
+
+    #[test]
+    fn rosewatch_release_accepts_old_tag_and_rejects_invalid_tags() {
+        let info = update_info_from_release(r#"{"tag_name":"rosewatch-v6.3"}"#, "windows-portable", "6.4.0").unwrap();
+        assert!(!info.has_update);
+        assert_eq!(info.latest_version, "6.3");
+        for invalid in ["rosewatch-v6.4.0/other", "rosewatch-v6..1", "rosewatch-v6.4.0.5", "rosewatch-v6.4.0-beta", "v-5.0.0"] {
+            let payload = serde_json::json!({"tag_name": invalid});
+            assert!(update_info_from_release(&payload.to_string(), "windows-portable", "6.4.0").is_err());
+        }
     }
 
     #[test]
@@ -1406,11 +1429,11 @@ mod tests {
     #[test]
     fn http_url_parser_handles_github_endpoints() {
         let (https, host, port, path) =
-            parse_http_url("https://api.github.com/repos/qianyiai/KuroCat/releases/latest").unwrap();
+            parse_http_url(REPO_API_LATEST).unwrap();
         assert!(https);
         assert_eq!(host, "api.github.com");
         assert_eq!(port, 443);
-        assert_eq!(path, "/repos/qianyiai/KuroCat/releases/latest");
+        assert_eq!(path, "/repos/nix18/KuroCat/releases/latest");
 
         let (https2, host2, port2, path2) =
             parse_http_url("http://127.0.0.1:8080/dl?v=1").unwrap();
@@ -1454,6 +1477,21 @@ mod tests {
     fn live_check_latest_update_uses_native_http() {
         let info = check_latest_update().expect("native WinHTTP release check should succeed");
         assert!(!info.latest_version.is_empty());
-        assert!(info.download_url.is_some());
+        assert!(info.release_url.starts_with(REPO_RELEASES));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64", not(feature = "win7")))]
+    #[test]
+    #[ignore = "downloads the public Windows x64 portable update to a temporary file"]
+    fn live_windows_update_download_matches_release_digest() {
+        let info = check_latest_update().unwrap();
+        let url = info.download_url.as_deref().expect("published Windows portable asset");
+        let digest = info.asset_sha256.as_deref().expect("published SHA-256");
+        let destination = std::env::temp_dir().join(format!("rosewatch-updater-smoke-{}.exe", std::process::id()));
+        let result = download_and_verify_windows(url, &destination, Some(digest));
+        let size = std::fs::metadata(&destination).map(|metadata| metadata.len());
+        let _ = std::fs::remove_file(destination);
+        result.unwrap();
+        assert_eq!(size.unwrap(), info.asset_size.unwrap());
     }
 }
