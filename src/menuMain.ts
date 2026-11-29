@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { isIllustratedBreed, DEFAULT_BUILTIN_CATS, ROSEWATCH_ID, type CatSkinConfig } from './catSkins';
-import { version as buildVersion } from '../package.json';
+import { displayVersion as buildVersion } from '../package.json';
 import {
   isNameTagMaterial,
   resolveCatNameTagEntry,

@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PKG_VER="$(node -p "require('./package.json').version" 2>/dev/null || grep -m1 '^version' src-kylin/Cargo.toml | cut -d'"' -f2)"
+PKG_VER="$(node -p "const p = require('./package.json'); p.displayVersion || p.version" 2>/dev/null || grep -m1 '^version' src-kylin/Cargo.toml | cut -d'"' -f2)"
 TAG="${1:-v${PKG_VER}}"
 RAW_ARCH="${2:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
 

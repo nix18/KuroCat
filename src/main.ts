@@ -19,7 +19,7 @@ import {
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
 import { isIllustratedBreed, DEFAULT_BUILTIN_CATS, ROSEWATCH_ID, type CatSkinConfig } from './catSkins';
-import { version as buildVersion } from '../package.json';
+import { displayVersion as buildVersion } from '../package.json';
 import {
   buildNameTagConfigForCat,
   isNameTagMaterial,

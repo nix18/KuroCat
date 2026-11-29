@@ -13,7 +13,8 @@ const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
 const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Upstream SemVer (`5.1.7`) + fork revision suffix (`.1`, `.2`, ...).
+pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".1");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 
@@ -70,14 +71,15 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-pub fn parse_semver(raw: &str) -> (u64, u64, u64) {
+pub fn parse_semver(raw: &str) -> (u64, u64, u64, u64) {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     let main = clean.split('-').next().unwrap_or(clean);
     let mut parts = main.split('.');
     let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    (major, minor, patch)
+    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch, rev)
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
@@ -711,7 +713,7 @@ fn update_info_from_release(raw_json: &str, install_kind: &str, current_version:
         .or_else(|| rel.tag_name.strip_prefix('v'))
         .ok_or_else(|| "发布标签缺少版本号".to_string())?;
     let version_fields: Vec<_> = version.split('.').collect();
-    if !(2..=3).contains(&version_fields.len()) || version_fields.iter().any(|field| field.parse::<u64>().is_err() || !field.bytes().all(|c| c.is_ascii_digit())) {
+    if !(2..=4).contains(&version_fields.len()) || version_fields.iter().any(|field| field.parse::<u64>().is_err() || !field.bytes().all(|c| c.is_ascii_digit())) {
         return Err("发布标签的版本号无效".to_string());
     }
     let prefix = format!("{REPO_RELEASES}/download/{}/", rel.tag_name);
@@ -1277,6 +1279,11 @@ mod tests {
         assert!(is_newer_version("4.4.0", "4.3.0"));
         assert!(is_newer_version("v4.10.0", "4.4.0"));
         assert!(is_newer_version("5.0.0", "4.9.9"));
+        assert!(is_newer_version("5.1.7.1", "5.1.7"));
+        assert!(is_newer_version("v5.1.7.2", "5.1.7.1"));
+        assert!(is_newer_version("5.1.8.1", "5.1.7.9"));
+        assert!(!is_newer_version("5.1.7.1", "5.1.7.1"));
+        assert!(!is_newer_version("5.1.7", "5.1.7.1"));
         assert!(!is_newer_version("4.4.0", "4.4.0"));
         assert!(!is_newer_version("v4.3.9", "4.4.0"));
     }
@@ -1326,9 +1333,12 @@ mod tests {
         let info = update_info_from_release(r#"{"tag_name":"rosewatch-v6.3"}"#, "windows-portable", "6.4.0").unwrap();
         assert!(!info.has_update);
         assert_eq!(info.latest_version, "6.3");
-        for invalid in ["rosewatch-v6.4.0/other", "rosewatch-v6..1", "rosewatch-v6.4.0.5", "rosewatch-v6.4.0-beta", "v-5.0.0"] {
+        let fork_info = update_info_from_release(r#"{"tag_name":"v5.1.7.2"}"#, "windows-portable", "5.1.7.1").unwrap();
+        assert!(fork_info.has_update);
+        assert_eq!(fork_info.latest_version, "5.1.7.2");
+        for invalid in ["rosewatch-v6.4.0/other", "rosewatch-v6..1", "v5.1.7.1.2", "rosewatch-v6.4.0-beta", "v-5.0.0"] {
             let payload = serde_json::json!({"tag_name": invalid});
-            assert!(update_info_from_release(&payload.to_string(), "windows-portable", "6.4.0").is_err());
+            assert!(update_info_from_release(&payload.to_string(), "windows-portable", "5.1.7.1").is_err());
         }
     }
 
@@ -1445,20 +1455,20 @@ mod tests {
 
     #[test]
     fn all_platform_release_assets_match_fork_repo_urls() {
-        let tag = "v6.6.0";
+        let tag = "v5.1.7.2";
         let digest = "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950";
         let files = [
-            "KuroCat-6.6.0-x64-setup.exe",
-            "KuroCat-v6.6.0-windows-x64.exe",
-            "KuroCat-win-x64-v6.6.0.zip",
-            "KuroCat-v6.6.0-macos-universal.app.tar.gz",
-            "KuroCat-v6.6.0-macos-universal.dmg",
-            "KuroCat-v6.6.0-linux-amd64.deb",
-            "KuroCat-v6.6.0-linux-amd64.AppImage",
-            "KuroCat-v6.6.0-linux-arm64.deb",
-            "KuroCat-v6.6.0-linux-arm64.AppImage",
-            "KuroCat-v6.6.0-kylin-v10-amd64.deb",
-            "KuroCat-v6.6.0-kylin-v10-arm64.deb",
+            "KuroCat-5.1.7.2-x64-setup.exe",
+            "KuroCat-v5.1.7.2-windows-x64.exe",
+            "KuroCat-win-x64-v5.1.7.2.zip",
+            "KuroCat-v5.1.7.2-macos-universal.app.tar.gz",
+            "KuroCat-v5.1.7.2-macos-universal.dmg",
+            "KuroCat-v5.1.7.2-linux-amd64.deb",
+            "KuroCat-v5.1.7.2-linux-amd64.AppImage",
+            "KuroCat-v5.1.7.2-linux-arm64.deb",
+            "KuroCat-v5.1.7.2-linux-arm64.AppImage",
+            "KuroCat-v5.1.7.2-kylin-v10-amd64.deb",
+            "KuroCat-v5.1.7.2-kylin-v10-arm64.deb",
         ];
         let mut assets: Vec<serde_json::Value> = files
             .iter()
@@ -1474,8 +1484,8 @@ mod tests {
         assets.insert(
             0,
             serde_json::json!({
-                "name": "KuroCat-v6.6.0-macos-universal.app.tar.gz",
-                "browser_download_url": format!("https://github.com/qianyiai/KuroCat/releases/download/{tag}/KuroCat-v6.6.0-macos-universal.app.tar.gz"),
+                "name": "KuroCat-v5.1.7.2-macos-universal.app.tar.gz",
+                "browser_download_url": format!("https://github.com/qianyiai/KuroCat/releases/download/{tag}/KuroCat-v5.1.7.2-macos-universal.app.tar.gz"),
                 "digest": digest,
             }),
         );
@@ -1486,16 +1496,16 @@ mod tests {
         .to_string();
 
         let expected = [
-            ("windows-nsis", "KuroCat-6.6.0-x64-setup.exe"),
-            ("windows-portable", "KuroCat-v6.6.0-windows-x64.exe"),
-            ("macos-app", "KuroCat-v6.6.0-macos-universal.app.tar.gz"),
-            ("linux-deb-amd64", "KuroCat-v6.6.0-linux-amd64.deb"),
-            ("linux-deb-arm64", "KuroCat-v6.6.0-linux-arm64.deb"),
-            ("linux-kylin-v10-deb-amd64", "KuroCat-v6.6.0-kylin-v10-amd64.deb"),
-            ("linux-kylin-v10-deb-arm64", "KuroCat-v6.6.0-kylin-v10-arm64.deb"),
+            ("windows-nsis", "KuroCat-5.1.7.2-x64-setup.exe"),
+            ("windows-portable", "KuroCat-v5.1.7.2-windows-x64.exe"),
+            ("macos-app", "KuroCat-v5.1.7.2-macos-universal.app.tar.gz"),
+            ("linux-deb-amd64", "KuroCat-v5.1.7.2-linux-amd64.deb"),
+            ("linux-deb-arm64", "KuroCat-v5.1.7.2-linux-arm64.deb"),
+            ("linux-kylin-v10-deb-amd64", "KuroCat-v5.1.7.2-kylin-v10-amd64.deb"),
+            ("linux-kylin-v10-deb-arm64", "KuroCat-v5.1.7.2-kylin-v10-arm64.deb"),
         ];
         for (kind, want_name) in expected {
-            let info = update_info_from_release(&payload, kind, "6.5.0").unwrap();
+            let info = update_info_from_release(&payload, kind, "5.1.7.1").unwrap();
             assert!(info.has_update, "{kind} should detect update");
             assert_eq!(info.asset_name.as_deref(), Some(want_name), "{kind} asset mismatch");
             assert_eq!(

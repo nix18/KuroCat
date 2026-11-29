@@ -56,7 +56,8 @@ jobs:
       - name: Package Windows installer & portable assets
         shell: pwsh
         run: |
-          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $pkgVer = if ($pkg.displayVersion) { $pkg.displayVersion } else { $pkg.version }
           $tag = if ("${{ inputs.release_tag }}") { "${{ inputs.release_tag }}" } elseif ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { "v$pkgVer" }
           $ver = $tag.TrimStart('v')
           $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
@@ -123,7 +124,7 @@ jobs:
             if [[ "${GITHUB_REF_NAME}" =~ ^v ]]; then
               TAG="${GITHUB_REF_NAME}"
             else
-              TAG="v$(node -p "require('./package.json').version")"
+              TAG="v$(node -p "const p = require('./package.json'); p.displayVersion || p.version")"
             fi
           fi
           APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/KuroCat.app"
@@ -239,7 +240,7 @@ jobs:
             if [[ "${GITHUB_REF_NAME}" =~ ^v ]]; then
               TAG="${GITHUB_REF_NAME}"
             else
-              TAG="v$(node -p "require('./package.json').version")"
+              TAG="v$(node -p "const p = require('./package.json'); p.displayVersion || p.version")"
             fi
           fi
           ARCH="${{ matrix.arch }}"
@@ -332,7 +333,7 @@ jobs:
             if [[ "${GITHUB_REF_NAME}" =~ ^v ]]; then
               TAG="${GITHUB_REF_NAME}"
             else
-              TAG="v$(node -p "require('./package.json').version")"
+              TAG="v$(node -p "const p = require('./package.json'); p.displayVersion || p.version")"
             fi
           fi
           chmod +x scripts/build-kylin-v10-deb.sh
