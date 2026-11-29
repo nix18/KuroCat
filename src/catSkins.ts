@@ -46,6 +46,17 @@ export interface CatContourResolved {
   bodyChubbiness: number;
 }
 
+export const ROSEWATCH_ID = 'rosewatch';
+export const NAILONG_ID = 'nailong';
+
+export function isStandingCustomBreed(id?: string): boolean {
+  return id === ROSEWATCH_ID || id === NAILONG_ID;
+}
+
+export function isIllustratedBreed(id?: string): boolean {
+  return id === 'dafeiyu' || id === ROSEWATCH_ID || id === NAILONG_ID;
+}
+
 export interface CatSkinConfig {
   id: string;
   name: string;
@@ -388,5 +399,25 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     eyeColorTop: '#2563eb',
     accentColor: '#5cc8ff',
     accentSideColor: '#2563eb',
+  },
+  {
+    id: ROSEWATCH_ID,
+    name: '铃兰·时光花园',
+    emoji: '💠',
+    builtin: true,
+    furColor: '#264d92',
+    eyeColorTop: '#634126',
+    accentColor: '#8abaff',
+    accentSideColor: '#4763a4',
+  },
+  {
+    id: NAILONG_ID,
+    name: '奶龙·疯帽子',
+    emoji: '🎩',
+    builtin: true,
+    furColor: '#f3be22',
+    eyeColorTop: '#33b85b',
+    accentColor: '#f5c542',
+    accentSideColor: '#9e4138',
   },
 ];

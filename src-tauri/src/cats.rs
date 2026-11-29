@@ -544,6 +544,28 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             accent_side_color: Some("#2563eb".to_string()),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "rosewatch".to_string(),
+            name: "铃兰·时光花园".to_string(),
+            emoji: Some("💠".to_string()),
+            builtin: true,
+            fur_color: "#264d92".to_string(),
+            eye_color_top: "#634126".to_string(),
+            accent_color: Some("#8abaff".to_string()),
+            accent_side_color: Some("#4763a4".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "nailong".to_string(),
+            name: "奶龙·疯帽子".to_string(),
+            emoji: Some("🎩".to_string()),
+            builtin: true,
+            fur_color: "#f3be22".to_string(),
+            eye_color_top: "#33b85b".to_string(),
+            accent_color: Some("#f5c542".to_string()),
+            accent_side_color: Some("#9e4138".to_string()),
+            ..Default::default()
+        },
     ]
 }
 

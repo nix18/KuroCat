@@ -801,6 +801,8 @@ export class KeyboardAndMouse3D {
   private boardH = 0.115;
   private capH = 0.056;
   private boardWidth = 2.4;
+  private boardDepth = 0.8;
+  private readonly mouseButtonAnchor = new THREE.Vector3();
 
   // Scratch objects (zero per-frame GC allocations)
   private readonly tmpPos = new THREE.Vector3();
@@ -1003,6 +1005,7 @@ export class KeyboardAndMouse3D {
       MH *
         (1 - (0.12 * z) / ML) *
         Math.sqrt(Math.max(0, 1 - (x / (MW * (1 - (0.07 * z) / ML))) ** 2 - (z / ML) ** 2));
+    this.mouseButtonAnchor.set(MW * 0.46, onTop(MW * 0.46, ML * 0.48) + 0.005, ML * 0.48);
 
     // Merge vertical & horizontal mouse seams into a single static draw call
     const seamMat = new THREE.MeshBasicMaterial({ color: '#8e9099', depthTest: true });
@@ -1973,6 +1976,7 @@ export class KeyboardAndMouse3D {
     const W = layout.totalUnits * U + 0.14;
     const D = layout.totalRows * U + 0.14;
     this.boardWidth = W;
+    this.boardDepth = D;
     this.boardH = mac ? 0.042 : 0.112;
     this.capH = mac ? 0.016 : layoutId === '108' ? 0.048 : layoutId === '98' ? 0.052 : 0.056;
 
@@ -2144,6 +2148,26 @@ export class KeyboardAndMouse3D {
 
   public getBoardWidth(): number {
     return this.boardWidth;
+  }
+
+  public getBoardDimensions(): {width: number; depth: number; deckY: number} {
+    return {width: this.boardWidth, depth: this.boardDepth, deckY: this.boardH};
+  }
+
+  public setMouseClearance(gap: number): void {
+    this.mouseHome.x = this.boardGroup.position.x - this.boardWidth / 2 - this.boardDepth * 0.046 - 0.178 - 0.11 - gap;
+  }
+
+  public mouseButtonWorld(button: 'left' | 'right', out = new THREE.Vector3()): THREE.Vector3 {
+    this.mouseShape.updateWorldMatrix(true, false);
+    out.copy(this.mouseButtonAnchor);
+    if (button === 'right') out.x *= -1;
+    return out.applyMatrix4(this.mouseShape.matrixWorld);
+  }
+
+  public mouseShellWorld(x: number, y: number, z: number): THREE.Vector3 {
+    this.mouseShape.updateWorldMatrix(true, false);
+    return new THREE.Vector3(x, y, z).applyMatrix4(this.mouseShape.matrixWorld);
   }
 
   public resolveKey(vk: number): KeyEntry3D | null {

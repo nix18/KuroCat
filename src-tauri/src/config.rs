@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn default_cat_breed() -> String {
-    "black".to_string()
+    "rosewatch".to_string()
 }
 
 fn default_lao_wu_handover() -> bool {
@@ -228,7 +228,7 @@ fn hotkey_key_to_win_vk(key: &str) -> Option<u32> {
 }
 
 fn default_autostart() -> bool {
-    true
+    false
 }
 
 fn default_mcp_port() -> u16 {
@@ -1225,7 +1225,7 @@ mod tests {
         assert!(!parsed.autostart_admin);
 
         let mut s = AppSettings::default();
-        assert!(s.autostart);
+        assert!(!s.autostart);
         assert!(!s.autostart_admin);
         // Existing user settings.json with explicit autostart=false must stay false across upgrades
         let existing_off = r#"{

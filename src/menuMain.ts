@@ -3,7 +3,8 @@ import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
-import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { isIllustratedBreed, DEFAULT_BUILTIN_CATS, ROSEWATCH_ID, type CatSkinConfig } from './catSkins';
+import { version as buildVersion } from '../package.json';
 import {
   isNameTagMaterial,
   resolveCatNameTagEntry,
@@ -187,9 +188,9 @@ let settings: AppSettings = {
   soundMuted: false,
   expressionHotkeys: true,
   pauseHotkey: 'Alt+Shift+P',
-  autostart: true,
+  autostart: false,
   autostartAdmin: false,
-  catBreed: 'black',
+  catBreed: ROSEWATCH_ID,
   laoWuHandover: true,
   mcpEnabled: true,
   mcpPort: 27420,
@@ -224,7 +225,7 @@ let resolvedBackendLocale: string | null = null;
 let sliderDragging = false;
 let opacitySliderDragging = false;
 let volumeSliderDragging = false;
-let currentAppVersion = '5.1.7';
+let currentAppVersion = buildVersion;
 let cachedUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 let activeTab: MenuTabId = 'appearance';
@@ -887,7 +888,7 @@ function syncUI(): void {
     btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
   });
 
-  const isDafeiyu = settings.catBreed === 'dafeiyu';
+  const isDafeiyu = isIllustratedBreed(settings.catBreed);
   const curBreedId = (settings.catBreed || 'black').trim();
   const activeTagEntry: CatNameTagEntry = resolveCatNameTagEntry(
     curBreedId,
@@ -897,7 +898,6 @@ function syncUI(): void {
   );
   const breedSwitched = lastSyncedTagBreed !== curBreedId;
   lastSyncedTagBreed = curBreedId;
-
   document.getElementById('style-card')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isDafeiyu);
   document.getElementById('treat-card')?.classList.toggle('hidden', isDafeiyu);
@@ -1126,7 +1126,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
       renderFooterUpdateState(t('menu.checking_short'), true);
       closeMenu();
       try {
-        await invoke('install_update', { info: cachedUpdateInfo });
+        await invoke('install_update');
       } catch {
         updateBusy = false;
         renderFooterUpdateState();
@@ -1134,7 +1134,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
       return;
     }
     if (cachedUpdateInfo.releaseUrl) {
-      void invoke('open_release_page', { url: cachedUpdateInfo.releaseUrl });
+      void invoke('open_release_page');
       closeMenu();
       return;
     }

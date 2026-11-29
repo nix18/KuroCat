@@ -10,6 +10,9 @@ export interface DaFeiYuLayout {
   kbWidth: number;
   kbHeight: number;
   kbTiltRad: number;
+  keyboardOffsetY?: number;
+  keyTravel?: (id: string) => number;
+  keyPoint?: (id: string) => {x: number; y: number};
   mouseBtnX: number;
   mouseBtnY: number;
   cursor: { x: number; y: number } | null;

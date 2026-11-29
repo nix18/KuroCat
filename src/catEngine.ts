@@ -19,8 +19,13 @@ import {
   type PadPoint,
 } from './trackpad';
 import { catAudio, sampleTailYowlMouth } from './audio';
-import { resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
+import { drawCatEmotionMark } from './catEmotionMarks';
+import { isIllustratedBreed, isStandingCustomBreed, NAILONG_ID, ROSEWATCH_ID, resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
 import { DaFeiYuRenderer, type DaFeiYuLayout } from './dafeiyuRenderer';
+import { RosewatchRenderer, type RosewatchTouchZone } from './rosewatchRenderer';
+import { NailongRenderer } from './nailongRenderer';
+import type { RosewatchDesk3D } from './rosewatchDesk3d';
+import { isRosewatchAction } from './rosewatchMotion';
 import { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
 import type { PetInteractionEvent, PetTapZone } from './petInteraction';
 import { TREAT_FLAVORS, type TreatFlavor, type TreatPhase, type TreatStatusSnapshot } from './treatTypes';
@@ -35,7 +40,7 @@ import { CatNameTag2D } from './catNameTag2d';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
-export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu';
+export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu' | typeof ROSEWATCH_ID | typeof NAILONG_ID;
 export {
   DEFAULT_TAIL_KEY_IDS,
   TAIL_KEY_PRESETS,
@@ -58,7 +63,7 @@ interface SmearFrame {
   alpha: number;
 }
 
-export type CatHitZone = 'nose' | 'chin' | 'tail' | 'head' | 'body' | null;
+export type CatHitZone = RosewatchTouchZone | 'tail' | null;
 export type PeekEdge = 'none' | 'left' | 'right';
 
 type PawMode = 'idle' | 'curled' | 'poke' | 'mouse' | 'gamepad' | 'privacy' | 'groom' | 'stretch' | 'knead' | 'scruff' | 'peek' | 'treat';
@@ -287,6 +292,7 @@ export class KuroCatEngine {
   public setTrackpad(enabled: boolean): void {
     if (this.pad.enabled === enabled) return;
     this.pad.setEnabled(enabled);
+    this.rosewatchDesk?.setTrackpad(enabled);
     this.syncLayoutPositions();
     this.wakeAction();
   }
@@ -294,11 +300,13 @@ export class KuroCatEngine {
     if (!this.pad.enabled) return;
     const now = performance.now();
     this.pad.setContacts(points, now);
+    this.rosewatchDesk?.setContacts(points);
     if (points.length) {
       this.wakeCat(now, 'abrupt', false);
       this.lastMouseMoveAt = now;
       this.leftPaw.mode = 'mouse';
       this.leftPaw.lastActiveAt = now;
+      this.standingAvatar?.onMouseAction(now);
     }
     this.wakeAction();
   }
@@ -334,6 +342,61 @@ export class KuroCatEngine {
   private chromaKeyBg: string | null = null;
   private embedded = false;
   private dafeiyu = new DaFeiYuRenderer();
+  private rosewatch = new RosewatchRenderer();
+  private nailong = new NailongRenderer();
+  private rosewatchDesk: RosewatchDesk3D | null = null;
+  private rosewatchDeskLoading = false;
+  private rosewatchFallback = false;
+  private rosewatchMouseButton: 'left' | 'right' = 'left';
+
+  private get standingAvatar(): RosewatchRenderer | NailongRenderer | null {
+    if (this.catBreed === ROSEWATCH_ID) return this.rosewatch;
+    if (this.catBreed === NAILONG_ID) return this.nailong;
+    return null;
+  }
+
+  private standingDeskY(): number {
+    if (this.catBreed === NAILONG_ID) return this.keyboardLayout === '108' ? 158 : 154;
+    return this.keyboardLayout === '108' ? 232 : 224;
+  }
+
+  private syncStandingDeskTheme(): void {
+    if (!this.rosewatchDesk) return;
+    if (this.catBreed === NAILONG_ID) {
+      this.rosewatchDesk.setAccentColors('#f5c542', '#c95446');
+    } else {
+      this.rosewatchDesk.setAccentColors('#8abaff', '#f5ae62');
+    }
+    this.rosewatchDesk.configure(
+      this.keyboardLayout,
+      this.keyboardOrientation,
+      this.logicalW,
+      this.logicalH,
+      this.whiteKeyboard,
+      this.standingDeskY(),
+    );
+  }
+
+  private loadRosewatchDesk(): void {
+    if (this.rosewatchDeskLoading || this.rosewatchDesk || this.rosewatchFallback) return;
+    this.rosewatchDeskLoading = true;
+    void import('./rosewatchDesk3d').then(({RosewatchDesk3D}) => {
+      if (!isStandingCustomBreed(this.catBreed)) return;
+      this.rosewatchDesk = new RosewatchDesk3D();
+      this.rosewatchDesk.setTrackpad(this.pad.enabled);
+      this.syncStandingDeskTheme();
+      this.wakeAction();
+    }).catch(() => {
+      this.rosewatchFallback = true;
+      this.wakeAction();
+    }).finally(() => { this.rosewatchDeskLoading = false; });
+  }
+
+  private get spriteRenderer() {
+    if (this.catBreed === ROSEWATCH_ID) return this.rosewatch;
+    if (this.catBreed === NAILONG_ID) return this.nailong;
+    return this.catBreed === 'dafeiyu' ? this.dafeiyu : null;
+  }
   private readonly nameTag2d = new CatNameTag2D();
   private catTail = {
     heldVks: new Set<number>(),
@@ -390,7 +453,7 @@ export class KuroCatEngine {
   public setPrivacyMode(active: boolean): void {
     this.wakeAction();
     this.privacyMode = active;
-    this.dafeiyu.onPrivacyModeChanged(active);
+    this.spriteRenderer?.onPrivacyModeChanged(active);
     if (active) {
       this.dizzyUntil = -10000;
       this.dizzyAmount = 0;
@@ -413,8 +476,8 @@ export class KuroCatEngine {
   public onPrivacyTyping(): void {
     this.privacyTypingAt = performance.now();
     this.wakeAction(this.privacyTypingAt);
-    if (this.catBreed === 'dafeiyu') {
-      this.dafeiyu.onPrivacyTyping();
+    if (this.spriteRenderer) {
+      this.spriteRenderer.onPrivacyTyping();
     } else {
       this.squashSpring.kick(0.65);
     }
@@ -476,9 +539,9 @@ export class KuroCatEngine {
     this.treatSwatUntil = -10000;
     this.treatAfterglowUntil = -10000;
     if (wasActive) {
-      this.wakeAction();
-      this.emitTreatStatus(true);
-    }
+    this.wakeAction();
+    this.emitTreatStatus(true);
+  }
   }
 
   public setTreatFlavor(flavor: TreatFlavor): void {
@@ -956,7 +1019,10 @@ export class KuroCatEngine {
         uniformScale,
       };
     }
-    const cssW = Math.max(1, window.innerWidth);
+    const cssW = Math.max(
+      1,
+      this.canvas.parentElement?.clientWidth || this.canvas.clientWidth || window.innerWidth,
+    );
     const dpr = cw / cssW;
     const fitScale = Math.min(cw / this.logicalW, ch / this.logicalH);
     const uniformScale = Math.min(fitScale, this.renderScale * dpr);
@@ -966,6 +1032,24 @@ export class KuroCatEngine {
       offsetX: cw - drawW,
       offsetY: ch - drawH,
       uniformScale,
+    };
+  }
+
+  /** Returns the rendered 2D pet viewport rect in CSS pixels relative to `#pet-stage`. */
+  public getContentViewportRect(): { offsetX: number; offsetY: number; width: number; height: number } {
+    const { offsetX, offsetY, uniformScale } = this.getViewportTransform();
+    const cssW = Math.max(
+      1,
+      this.embedded
+        ? (this.canvas.clientWidth || 420)
+        : (this.canvas.parentElement?.clientWidth || this.canvas.clientWidth || window.innerWidth),
+    );
+    const dpr = Math.max(0.5, this.canvas.width / cssW);
+    return {
+      offsetX: offsetX / dpr,
+      offsetY: offsetY / dpr,
+      width: (this.logicalW * uniformScale) / dpr,
+      height: (this.logicalH * uniformScale) / dpr,
     };
   }
 
@@ -1009,6 +1093,7 @@ export class KuroCatEngine {
     const lx = (canvasX - offsetX) / uniformScale;
     const ly = (canvasY - offsetY) / uniformScale;
 
+    if (this.rosewatchDesk) return this.rosewatchDesk.hitTestKey(lx, ly - this.peekAmount * 54);
     const dx = lx - this.kbCenterX;
     const dy = ly - (this.kbCenterY + this.kbBounce * 1.1 + this.deskHopY);
     const cos = Math.cos(-this.kbTiltRad);
@@ -1136,10 +1221,11 @@ export class KuroCatEngine {
 
   private computePeekTransform2D(): { tx: number; ty: number; rot: number; pivotX: number; pivotY: number } {
     const p = Math.max(0, Math.min(1, this.peekAmount));
-    const isDafeiyu = this.catBreed === 'dafeiyu';
+    const isDafeiyu = isIllustratedBreed(this.catBreed);
+    const isStanding = isStandingCustomBreed(this.catBreed);
     const headY = this.catTopY + 0.24 * this.catHeight;
-    const pivotX = isDafeiyu ? this.getDafeiyuPivotX() : this.catCenterX;
-    const pivotY = isDafeiyu ? 176 : headY;
+    const pivotX = isStanding ? this.logicalW / 2 : isDafeiyu ? this.getDafeiyuPivotX() : this.catCenterX;
+    const pivotY = isStanding ? (this.catBreed === NAILONG_ID ? 132 : 112) : isDafeiyu ? 176 : headY;
     if (p <= 0.001) {
       return { tx: 0, ty: 0, rot: 0, pivotX, pivotY };
     }
@@ -1151,7 +1237,7 @@ export class KuroCatEngine {
     const bottomEdge = (this.canvas.height - offsetY) / s;
     const midY = (topEdge + bottomEdge) * 0.5;
     const extraPop = this.peekHover * 14;
-    const edgeInset = isDafeiyu ? 64 : 44;
+    const edgeInset = isStanding ? 37 : isDafeiyu ? 64 : 44;
     const tiltRad = isDafeiyu ? 1.18 : 1.28;
 
     let goalTx = 0;
@@ -1241,6 +1327,9 @@ export class KuroCatEngine {
   }
 
   public hitTestCatZoneLogical(lx: number, ly: number): CatHitZone {
+    if (isStandingCustomBreed(this.catBreed)) {
+      return this.rosewatchTouchZone(lx, ly);
+    }
     if (this.catBreed === 'dafeiyu') {
       if (this.peekAmount > 0.35) {
         const pivotX = this.getDafeiyuPivotX();
@@ -1347,6 +1436,17 @@ export class KuroCatEngine {
   }
 
   public onCatTapAtClientPoint(clientX: number, clientY: number): CatHitZone {
+    const avatar = this.standingAvatar;
+    if (avatar) {
+      const pt = this.clientToLogical(clientX, clientY);
+      const zone = pt && this.rosewatchTouchZone(pt.x, pt.y);
+      if (pt && zone && !this.privacyMode) {
+        const now = performance.now();
+        this.petRosewatch(zone, pt.x, pt.y, 0.86, now);
+        avatar.reactToTap(zone, now);
+      }
+      return zone;
+    }
     const zone = this.hitTestCatZoneAtClientPoint(clientX, clientY);
     if (!zone || this.privacyMode) return zone;
     this.applyRemoteTap(zone);
@@ -1355,6 +1455,15 @@ export class KuroCatEngine {
 
   public applyRemoteTap(zone: PetTapZone): void {
     if (!zone || this.privacyMode) return;
+    const avatar = this.standingAvatar;
+    if (avatar) {
+      if (zone !== 'tail') {
+        const now = performance.now();
+        this.wakeCat(now, 'gentle');
+        avatar.reactToTap(zone, now);
+      }
+      return;
+    }
     if (zone === 'tail') {
       this.triggerTailPokeDemo();
     } else if (zone === 'nose' || zone === 'head' || zone === 'chin') {
@@ -1395,6 +1504,22 @@ export class KuroCatEngine {
     this.wakeAction(now);
   }
 
+  private petRosewatch(zone: RosewatchTouchZone, x: number, y: number, intensity: number, now: number): void {
+    this.standingAvatar?.petAt(zone, x, y, this.logicalW, intensity, now);
+    this.wakeCat(now, 'gentle');
+    this.wakeAt = -10000;
+    this.isCross = false;
+    this.annoy = 0;
+  }
+
+  private rosewatchTouchZone(x: number, y: number): RosewatchTouchZone | null {
+    const avatar = this.standingAvatar;
+    if (!avatar) return null;
+    const zone = avatar.touchZone(x, y, this.logicalW, this.peekAmount > 0.35);
+    if (zone && this.peekAmount < 0.2 && y > 180 && y < 260 && this.rosewatchDesk?.covers(x, y)) return null;
+    return zone;
+  }
+
   public setDragging(dragging: boolean, velX = 0): void {
     const now = performance.now();
     const wasActive = this.isDragging || now < this.scruffDemoUntil;
@@ -1412,6 +1537,7 @@ export class KuroCatEngine {
       this.tailYowlWidth = 1;
       this.scruffDragVelX = Math.max(-2.8, Math.min(2.8, velX));
       if (!wasActive) {
+        if (isStandingCustomBreed(this.catBreed)) this.mouseBadges.length = 0;
         this.resetScruffShakeDetector();
         this.scruffSpring.kick(2.6);
         this.scruffSwingSpring.kick((Math.random() < 0.5 ? -1 : 1) * 1.9);
@@ -1659,7 +1785,14 @@ export class KuroCatEngine {
       this.mouseBaseX = isBigFish ? 72 : 54;
       this.mouseBaseY = isBigFish ? 322 : 334;
     }
-    if (!this.mouseVisible && !this.tabletActive) {
+    if (isStandingCustomBreed(this.catBreed)) {
+      this.kbCenterX = this.logicalW / 2;
+      this.kbCenterY = this.catBreed === NAILONG_ID ? 288 : 220;
+      this.kbWidth = this.keyboardLayout === '108' ? 226 : 194;
+      this.kbHeight = this.keyboardLayout === '108' ? 58 : 49;
+      this.mouseBaseX = this.kbCenterX - this.kbWidth * (this.keyboardLayout === '108' ? 0.565 : 0.60);
+      this.mouseBaseY = this.catBreed === NAILONG_ID ? 284 : 215;
+    } else if (!this.mouseVisible && !this.tabletActive) {
       this.kbCenterX = this.logicalW * 0.5;
       this.catCenterX = isBigFish ? this.logicalW * 0.5 : this.logicalW * 0.5 - 6;
     } else if (this.pad.enabled && !this.tabletActive) {
@@ -1678,8 +1811,8 @@ export class KuroCatEngine {
     breedId: string,
     skin?: CatSkinConfig | null,
   ): { breed: CatBreed; customSkin: ResolvedSkin | null; species: 'cat' | 'other' } {
-    if (breedId === 'dafeiyu') {
-      return { breed: 'dafeiyu', customSkin: null, species: 'other' };
+    if (breedId === 'dafeiyu' || breedId === ROSEWATCH_ID || breedId === NAILONG_ID) {
+      return { breed: breedId, customSkin: null, species: 'other' };
     }
     if ((breedId === 'black' || breedId === 'ragdoll') && (!skin || skin.builtin)) {
       return { breed: breedId, customSkin: null, species: 'cat' };
@@ -1692,19 +1825,25 @@ export class KuroCatEngine {
   }
 
   public setCatAppearance(breedId: string, skin?: CatSkinConfig | null): void {
-    if (breedId !== 'dafeiyu' && this.catBreed === 'dafeiyu') {
-      this.dafeiyu.releaseSprites();
+    if (!isStandingCustomBreed(breedId) && this.rosewatchDesk) {
+      this.rosewatchDesk.dispose();
+      this.rosewatchDesk = null;
     }
+    if (breedId !== this.catBreed) this.spriteRenderer?.releaseSprites();
     const resolved = this.resolveAppearance(breedId, skin);
     this.catBreed = resolved.breed;
     this.customSkin = resolved.customSkin;
-    if (resolved.breed === 'dafeiyu') {
+    if (isIllustratedBreed(resolved.breed)) {
       catAudio.setPurrIntensity(0);
       if (this.treatActive) {
         this.stopTreatMode();
       }
     }
     this.syncLayoutPositions();
+    if (isStandingCustomBreed(breedId)) {
+      this.loadRosewatchDesk();
+      this.syncStandingDeskTheme();
+    }
     this.wakeAction();
   }
 
@@ -1835,6 +1974,7 @@ export class KuroCatEngine {
     this.keyboardOrientation = nextOrientation;
 
     this.syncLayoutPositions();
+    this.rosewatchDesk?.configure(this.keyboardLayout, this.keyboardOrientation, this.logicalW, this.logicalH, this.whiteKeyboard, this.standingDeskY());
 
     if (layoutChanged) {
       for (const anim of this.keyAnims.values()) {
@@ -1861,6 +2001,7 @@ export class KuroCatEngine {
     const ang = this.kbTiltRad + Math.PI;
     const c = Math.cos(ang);
     const s = Math.sin(ang);
+    const mouseContact = this.rosewatchDesk?.mousePoint(this.rosewatchMouseButton);
     const padPoint = this.padWorldPoint();
     let cursorPt: { x: number; y: number } | null = null;
     if (this.hasPointerPosition) {
@@ -1887,8 +2028,11 @@ export class KuroCatEngine {
       kbWidth: this.kbWidth,
       kbHeight: this.kbHeight,
       kbTiltRad: this.kbTiltRad,
-      mouseBtnX: this.pad.enabled && !this.tabletActive ? padPoint.x : mx + localBtnX * c - localBtnY * s,
-      mouseBtnY: this.pad.enabled && !this.tabletActive ? padPoint.y : my + localBtnX * s + localBtnY * c,
+      keyboardOffsetY: this.kbBounce * 1.1 + this.deskHopY,
+      keyTravel: this.rosewatchKeyTravel,
+      keyPoint: this.rosewatchDesk?.keyPoint,
+      mouseBtnX: mouseContact?.x ?? (this.pad.enabled && !this.tabletActive ? padPoint.x : mx + localBtnX * c - localBtnY * s),
+      mouseBtnY: mouseContact?.y ?? (this.pad.enabled && !this.tabletActive ? padPoint.y : my + localBtnX * s + localBtnY * c),
       cursor: cursorPt,
       mouseNX: this.lastMouseNX,
       mouseLeft: this.mouseVisible ? this.mouseLeftDown : false,
@@ -1915,6 +2059,7 @@ export class KuroCatEngine {
   // Mechanical keyboard deck below the sitting cat
   private kbCenterX = 214;
   private kbCenterY = 353;
+  private readonly rosewatchKeyTravel = (id: string): number => 2 * (this.standingAvatar?.keyPressure(id) ?? 0);
   private kbWidth = 266;
   private kbHeight = 74;
   private kbTiltRad = (3.4 * Math.PI) / 180;
@@ -2266,7 +2411,7 @@ export class KuroCatEngine {
   }
 
   public releaseCachedResources(): void {
-    this.dafeiyu.releaseSprites();
+    this.spriteRenderer?.releaseSprites();
     if (this.kbCacheCanvas) {
       this.kbCacheCanvas.width = 0;
       this.kbCacheCanvas.height = 0;
@@ -2346,6 +2491,7 @@ export class KuroCatEngine {
     if (hasActiveAction) return 'action';
 
     if (this.sleepAmount > 0.95) return 'sleep';
+    if (isStandingCustomBreed(this.catBreed)) return 'ambient';
 
     const hasAmbientMotion =
       now - this.lastAmbientAt < AMBIENT_RENDER_AFTER_MS ||
@@ -2635,6 +2781,7 @@ export class KuroCatEngine {
       return;
     }
     this.wakeCat(now, 'gentle');
+    if (isStandingCustomBreed(this.catBreed)) this.petEnergy = 0;
     this.wakeAt = -10000;
     this.curiousUntil = -10000;
     this.idleAct = null;
@@ -2712,6 +2859,18 @@ export class KuroCatEngine {
     const vk = 0x0d;
     this.onKeyDown(vk, false);
     window.setTimeout(() => this.onKeyUp(vk), 170);
+  }
+
+  public triggerRosewatchMotion(action: string): void {
+    const avatar = this.standingAvatar;
+    if (!avatar || !isRosewatchAction(action) || this.privacyMode) return;
+    const now = performance.now();
+    this.wakeCat(now, 'gentle');
+    this.curiousUntil = -10000;
+    this.petEnergy = 0;
+    this.isCross = false;
+    avatar.play(action, now);
+    this.wakeAction(now);
   }
 
   private startIdleVignette(kind: IdleFidget['kind'], dur: number, side: -1 | 1 = Math.random() < 0.5 ? -1 : 1): void {
@@ -3031,8 +3190,20 @@ export class KuroCatEngine {
     const activelyMousing =
       this.mouseLeftDown || this.mouseRightDown || now - this.lastMouseMoveAt < 320;
     const rawKeyPt = this.getKeyWorldCenter(spec);
+    const useTail = !isStandingCustomBreed(this.catBreed) &&
+      this.shouldUseTailForKey(spec, rawKeyPt, activelyMousing, prevAnyKeyAt, now);
+
+    const standing = this.standingAvatar;
+    if (standing) {
+      const keyPoint = this.rosewatchDesk?.keyPoint(spec.id) ?? rawKeyPt;
+      standing.onKeyDown(vk, spec.id, keyPoint, this.buildDaFeiYuLayout(), repeat);
+      if (this.showKeyBubbles) {
+        const label = formatBubbleForVk(vk, spec);
+        if (label) this.spawnBubble(label, spec.id === 'space', rawKeyPt.x, now);
+      }
+      return;
+    }
     this.nameTag2d.onTypingImpulse(rawKeyPt.x < this.kbCenterX ? -1 : 1);
-    const useTail = this.shouldUseTailForKey(spec, rawKeyPt, activelyMousing, prevAnyKeyAt, now);
 
     if (this.catBreed === 'dafeiyu') {
       const dafeiyuLayout = this.buildDaFeiYuLayout();
@@ -3199,7 +3370,7 @@ export class KuroCatEngine {
   }
 
   public onKeyUp(vk: number): void {
-    this.dafeiyu.onKeyUp(vk);
+    this.spriteRenderer?.onKeyUp(vk);
     this.heldKeys.delete(vk);
     if (this.catTail.heldVks.has(vk)) {
       this.catTail.heldVks.delete(vk);
@@ -3326,6 +3497,8 @@ export class KuroCatEngine {
   }
 
   public onMouseDown(button: string, point?: PadPoint): void {
+    if (isStandingCustomBreed(this.catBreed) && button === 'left' && this.cursorOverCat) return;
+    this.rosewatchMouseButton = button.toLowerCase().includes('right') ? 'right' : 'left';
     if (!this.mouseVisible && !this.tabletActive) return;
     if (this.pad.enabled && !this.tabletActive) this.pad.press(point);
     const now = performance.now();
@@ -3350,8 +3523,8 @@ export class KuroCatEngine {
 
     this.lastMouseMoveAt = now;
     this.lastMouseClickAt = now;
-    this.dafeiyu.resetLeftHandForMouse();
-    this.dafeiyu.onMouseAction(now);
+    this.spriteRenderer?.resetLeftHandForMouse();
+    this.spriteRenderer?.onMouseAction(now);
     this.leftPaw.mode = 'mouse';
     this.leftPaw.impactSquash = 0.72;
     this.leftPaw.lastActiveAt = now;
@@ -3382,8 +3555,8 @@ export class KuroCatEngine {
     this.mouseScrollFlash = 1;
     this.lastMouseMoveAt = now;
     this.lastMouseClickAt = now;
-    this.dafeiyu.resetLeftHandForMouse();
-    this.dafeiyu.onMouseAction(now);
+    this.spriteRenderer?.resetLeftHandForMouse();
+    this.spriteRenderer?.onMouseAction(now);
     this.leftPaw.mode = 'mouse';
     this.leftPaw.lastActiveAt = now;
   }
@@ -3438,7 +3611,16 @@ export class KuroCatEngine {
     const now = performance.now();
     const cursorDelta = Math.hypot(relX - this.cursorRelX, relY - this.cursorRelY);
     const hasPointerPosition = input === 'pointer';
-    const effectiveOverCat =
+    let px = relX * this.logicalW, py = relY * this.logicalH;
+    const rosewatch = isStandingCustomBreed(this.catBreed);
+    if (rosewatch && !this.embedded && this.peekAmount > 0.01) {
+      const {tx, ty, rot, pivotX, pivotY} = this.peekTransform;
+      const dx = px - (pivotX + tx), dy = py - (pivotY + ty);
+      px = pivotX + dx * Math.cos(rot) + dy * Math.sin(rot);
+      py = pivotY + dy * Math.cos(rot) - dx * Math.sin(rot);
+    }
+    const rosewatchZone = rosewatch && overCat ? this.rosewatchTouchZone(px, py) : null;
+    const effectiveOverCat = rosewatch ? rosewatchZone !== null :
       overCat || (hasPointerPosition && this.isCursorNearDafeiyuPeekHead(relX, relY));
     if (
       relX !== this.cursorRelX ||
@@ -3460,17 +3642,16 @@ export class KuroCatEngine {
     this.cursorRelY = relY;
     this.cursorOverCat = effectiveOverCat;
 
-    if (effectiveOverCat && !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil) {
+    if (effectiveOverCat && !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil && !(rosewatch && (this.privacyMode || this.isDragging))) {
       const now = performance.now();
-      const px = relX * this.logicalW;
-      const py = relY * this.logicalH;
       if (this.lastPetCursorX !== null && this.lastPetCursorY !== null) {
         const dx = px - this.lastPetCursorX;
         const dy = py - this.lastPetCursorY;
         const dist = Math.hypot(dx, dy);
         if (dist > 1.5 && dist < 80) {
           this.lastPetMoveAt = now;
-          const MIN_STROKE_PX = 14;
+          const MIN_STROKE_PX = rosewatchZone === 'nose' ? 7 :
+            rosewatchZone === 'chin' || rosewatchZone?.endsWith('Hand') || rosewatchZone?.endsWith('Foot') ? 10 : 14;
           const REQUIRED_STROKES = 2;
 
           if (this.petAnchorX === null || this.petAnchorY === null) {
@@ -3513,6 +3694,12 @@ export class KuroCatEngine {
 
           // Only unlock petting energy & purring after intentional back-and-forth / circular strokes (Fixes #13)
           if (this.petStrokeCount >= REQUIRED_STROKES) {
+            if (rosewatchZone) {
+              this.petRosewatch(rosewatchZone, px, py, Math.min(0.30, dist * 0.024), now);
+              this.lastPetCursorX = px;
+              this.lastPetCursorY = py;
+              return;
+            }
             const zone = this.hitTestCatZoneLogical(px, py);
             if (zone === 'chin') {
               this.chinScratchEnergy = Math.min(1.4, this.chinScratchEnergy + dist * 0.018);
@@ -3727,12 +3914,14 @@ export class KuroCatEngine {
       now - this.lastAnyKeyAt < 650 ||
       this.heldKeys.size > 0 ||
       this.catTail.heldVks.size > 0;
-    const isCatMode = this.catBreed !== 'dafeiyu';
+    const isCatMode = !isIllustratedBreed(this.catBreed);
+    const hasSleepAndMood = this.catBreed !== 'dafeiyu';
 
     // 1) Alive cat emotional states: sleep (loaf + Zzz), curious (laser-pointer eyes), annoy -> cross (airplane ears + tail desk-thump),
     //    rich idle vignettes (doze, yawn, stretch, groom, knead), scruffed drag, boop, chin scratch & tail poke!
     const previewWanted = !this.privacyMode && this.peekPreviewEdge !== 'none';
-    const scruffWanted = isCatMode && !this.privacyMode && !previewWanted && (this.isDragging || now < this.scruffDemoUntil);
+    const scruffWanted = (isCatMode || isStandingCustomBreed(this.catBreed)) && !this.privacyMode && !previewWanted &&
+      (this.isDragging || now < this.scruffDemoUntil);
     const peekWanted = !this.privacyMode && (previewWanted || (this.peekEdge !== 'none' && !scruffWanted));
     const peekGoal = previewWanted ? 0.90 : peekWanted ? 1.0 : 0.0;
     this.peekAmount = Math.max(0, Math.min(1.06, this.peekSpring.step(peekGoal, dt)));
@@ -3849,13 +4038,13 @@ export class KuroCatEngine {
       this.petEnergy >= 0.15 ||
       (this.pad.enabled && this.pad.points.length > 0) ||
       (this.idleAct !== null && ['doze', 'yawn', 'stretch', 'groom', 'knead'].includes(this.idleAct.kind));
-    if (isCatMode && !this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
+    if (hasSleepAndMood && !this.privacyMode && !this.asleep && !blockingSleep && idleMs > sleepAfterMs) {
       this.asleep = true;
       this.isCross = false;
       this.idleAct = null;
       this.nextZAt = now + 900;
     }
-    const wantSleep = isCatMode && this.asleep && !this.privacyMode && !scruffWanted ? 1 : 0;
+    const wantSleep = hasSleepAndMood && this.asleep && !this.privacyMode && !scruffWanted ? 1 : 0;
     this.sleepAmount += (wantSleep - this.sleepAmount) * (1 - Math.exp(-(wantSleep ? 1.5 : 6.5) * dt));
     if (this.sleepAmount < 0.002 && !wantSleep) this.sleepAmount = 0;
 
@@ -3896,7 +4085,7 @@ export class KuroCatEngine {
     const curiousClamped = Math.min(1, this.curiousAmount);
 
     // Annoyance accumulates from sustained furious typing (>8.5 CPS) or key mashing (in onKeyDown), cools down after 2.2s quiet
-    if (isCatMode && !this.privacyMode && !this.asleep && !scruffWanted) {
+    if (hasSleepAndMood && !this.privacyMode && !this.asleep && !scruffWanted) {
       const cps = this.recentKeyTimes.length / 0.95;
       if (cps > 8.5) {
         this.pokeAnnoy((cps - 8.5) * 0.055 * dt, now);
@@ -4269,8 +4458,25 @@ export class KuroCatEngine {
       : 0;
     this.earPerkSpring.step(earTarget, dt);
 
-    if (this.catBreed === 'dafeiyu') {
-      this.dafeiyu.update(dt, now, this.buildDaFeiYuLayout());
+    if (this.spriteRenderer) {
+      const standing = this.standingAvatar;
+      if (standing) {
+        const mouseContact = standing.isMouseContact();
+        this.rosewatchDesk?.update(dt, standing.contactKeys(), this.mouseLeftDown && mouseContact, this.mouseRightDown && mouseContact,
+          this.lastMouseNX, this.lastMouseNY, this.deskHopY, this.privacyMode);
+        standing.setBodyState({
+          curious: now < this.curiousUntil,
+          cross: this.isCross,
+          sleep: this.sleepAmount,
+          yawn: this.yawnAmount,
+          touch: Math.min(1, this.petEnergy * 0.35 + this.chinScratchEnergy),
+          boop: now < this.boopUntil,
+          dragging: !this.privacyMode && (this.isDragging || now < this.scruffDemoUntil),
+          dragLift: scruffClamped,
+          dragSwing: this.scruffSwing * 0.72,
+        });
+      }
+      this.spriteRenderer.update(dt, now, this.buildDaFeiYuLayout());
     } else {
       // Plan A Gamepad 3-limb coordination: route signature 2D cat tail onto 3rd+ simultaneous control!
       if (this.gamepadActive && !this.privacyMode && !this.asleep && this.peekAmount < 0.22) {
@@ -4890,10 +5096,13 @@ export class KuroCatEngine {
     const breath = Math.sin(this.breathPhase) * (1.0 + this.sleepAmount * 0.65);
     const purrShift = this.squintAmount > 0.4 ? Math.sin(this.elapsed * 22) * 0.45 * this.squintAmount : 0;
 
-    if (this.catBreed === 'dafeiyu') {
+    const sprite = this.spriteRenderer;
+    if (sprite) {
       const now = performance.now();
       const layout = this.buildDaFeiYuLayout();
       const peekP = Math.max(0, Math.min(1, this.peekAmount));
+      const isStanding = isStandingCustomBreed(this.catBreed);
+      const deskOpacity = isStanding ? 1 - Math.min(1, this.scruffAmount) * 0.82 : 1;
 
       // Layer 1: BigFish sprite & Live2D eyes (rotated out cleanly from the screen border while peeking)
       ctx.save();
@@ -4903,7 +5112,7 @@ export class KuroCatEngine {
         ctx.rotate(rot);
         ctx.translate(-pivotX, -pivotY);
       }
-      this.dafeiyu.renderBody(ctx, now, layout, peekP);
+      sprite.renderBody(ctx, now, layout, peekP);
       ctx.restore();
 
       // Layer 2: Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek Mode)
@@ -4913,12 +5122,13 @@ export class KuroCatEngine {
           ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
           ctx.translate(0, peekP * 54);
         }
-        if (this.mouseVisible) {
-          this.drawMiniMouse(ctx);
-        }
-        this.drawKeyboard(ctx);
-        if (this.mouseVisible) {
-          this.drawPadClick(ctx);
+        ctx.globalAlpha *= deskOpacity;
+        if (this.rosewatchDesk) {
+          this.rosewatchDesk.draw(ctx);
+        } else if (!isStanding || this.rosewatchFallback) {
+          if (this.mouseVisible) this.drawMiniMouse(ctx);
+          this.drawKeyboard(ctx);
+          if (this.mouseVisible) this.drawPadClick(ctx);
         }
         ctx.restore();
       }
@@ -4926,6 +5136,11 @@ export class KuroCatEngine {
       // Layer 3: Keyboard arms & whale slap fade smoothly out as she hides on the screen edge
       if (peekP < 0.35) {
         ctx.save();
+        if (this.rosewatchDesk) {
+          this.rosewatchDesk.clipHardwareFronts(ctx, peekP > 0.01 ? peekP * 54 : 0);
+        } else if (isStanding) {
+          this.clipRosewatchKeyboardFront(ctx, peekP > 0.01 ? peekP * 54 : 0);
+        }
         if (peekP > 0.004) {
           const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;
           ctx.translate(pivotX + tx, pivotY + ty);
@@ -4935,7 +5150,7 @@ export class KuroCatEngine {
         if (peekP > 0.01) {
           ctx.globalAlpha = Math.max(0, 1 - peekP * 3.0);
         }
-        this.dafeiyu.renderForeground(ctx, this.lastDt, now, layout);
+        sprite.renderForeground(ctx, this.lastDt, now, layout);
         if (this.treatPopScale > 0.01) {
           this.drawTreatStick2D(ctx);
         }
@@ -4952,7 +5167,7 @@ export class KuroCatEngine {
         const midY = (topEdge + bottomEdge) * 0.5;
         const isLeft = this.peekVisualEdge === 'left';
         const edgeX = isLeft ? leftEdge : rightEdge;
-        this.dafeiyu.renderEdgePeekHands(ctx, edgeX, midY, isLeft, peekP, now);
+        sprite.renderEdgePeekHands(ctx, edgeX, midY, isLeft, peekP, now);
       }
 
       // Layer 5: Keycap bubbles & mouse click badges (hidden while peeking)
@@ -5105,27 +5320,7 @@ export class KuroCatEngine {
       ctx.rotate(-0.14);
       ctx.scale(sc, sc);
       ctx.globalAlpha = Math.min(1, this.crossAmount * 1.1);
-      ctx.lineCap = 'round';
-      const drawVein = (color: string, width: number) => {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        const r = 5.2;
-        const off = 6.0;
-        ctx.beginPath();
-        ctx.arc(-off, -off, r, 0.05 * Math.PI, 0.45 * Math.PI);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(off, -off, r, 0.55 * Math.PI, 0.95 * Math.PI);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(off, off, r, 1.05 * Math.PI, 1.45 * Math.PI);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(-off, off, r, 1.55 * Math.PI, 1.95 * Math.PI);
-        ctx.stroke();
-      };
-      drawVein('#fbfaf3', 5.2);
-      drawVein('#e2483d', 2.6);
+      drawCatEmotionMark(ctx, 'anger', 14);
       ctx.restore();
     }
 
@@ -5187,19 +5382,7 @@ export class KuroCatEngine {
         const alpha = u < 0.45 ? 1 : Math.max(0, 1 - (u - 0.45) / 0.55);
         ctx.globalAlpha = alpha;
         ctx.translate(fx.x, fx.y);
-        ctx.beginPath();
-        for (let i = 0; i < 16; i++) {
-          const a = (i / 16) * Math.PI * 2;
-          const rad = i % 2 === 0 ? s : s * 0.46;
-          if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
-          else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
-        }
-        ctx.closePath();
-        ctx.fillStyle = '#fbfaf3';
-        ctx.strokeStyle = '#1d1d1b';
-        ctx.lineWidth = 2.0;
-        ctx.fill();
-        ctx.stroke();
+        drawCatEmotionMark(ctx, 'bang', s);
       } else if (fx.kind === 'dust') {
         const r = fx.size * (0.65 + 0.85 * u);
         ctx.globalAlpha = 0.85 * (1 - u);
@@ -5217,15 +5400,7 @@ export class KuroCatEngine {
         ctx.globalAlpha = alpha;
         ctx.translate(fx.x + swayX, fx.y);
         ctx.scale(sc, sc);
-        ctx.font = '800 18px "Comic Sans MS", "Segoe UI", system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.lineJoin = 'round';
-        ctx.lineWidth = 4.2;
-        ctx.strokeStyle = '#1d1d1b';
-        ctx.strokeText('Z', 0, 0);
-        ctx.fillStyle = '#fbfaf3';
-        ctx.fillText('Z', 0, 0);
+        drawCatEmotionMark(ctx, 'z', 18);
       } else if (fx.kind === 'heart') {
         const swayX = Math.sin(age * 0.0055) * 5.0;
         const pop = Math.min(1, u / 0.18);
@@ -5234,37 +5409,14 @@ export class KuroCatEngine {
         ctx.globalAlpha = alpha;
         ctx.translate(fx.x + swayX, fx.y);
         ctx.scale(sc, sc);
-        const r = fx.size * 0.55;
-        ctx.beginPath();
-        ctx.moveTo(0, r * 0.9);
-        ctx.bezierCurveTo(-r * 1.45, -r * 0.1, -r * 1.1, -r * 1.35, 0, -r * 0.45);
-        ctx.bezierCurveTo(r * 1.1, -r * 1.35, r * 1.45, -r * 0.1, 0, r * 0.9);
-        ctx.closePath();
-        ctx.fillStyle = '#ffcb52';
-        ctx.strokeStyle = '#241f1c';
-        ctx.lineWidth = 1.9;
-        ctx.lineJoin = 'round';
-        ctx.fill();
-        ctx.stroke();
+        drawCatEmotionMark(ctx, 'heart', fx.size);
       } else if (fx.kind === 'sparkle') {
         const pop = Math.sin(u * Math.PI);
         const s = fx.size * (0.4 + 0.75 * pop);
         ctx.globalAlpha = Math.max(0, pop);
         ctx.translate(fx.x, fx.y);
         ctx.rotate(u * 0.75);
-        ctx.beginPath();
-        for (let i = 0; i < 8; i++) {
-          const a = (i / 8) * Math.PI * 2;
-          const rad = i % 2 === 0 ? s : s * 0.28;
-          if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
-          else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
-        }
-        ctx.closePath();
-        ctx.fillStyle = '#fff5b8';
-        ctx.strokeStyle = '#332e22';
-        ctx.lineWidth = 1.35;
-        ctx.fill();
-        ctx.stroke();
+        drawCatEmotionMark(ctx, 'sparkle', s);
       } else if (fx.kind === 'sneeze') {
         const sc = 0.55 + u * 0.8;
         ctx.globalAlpha = Math.max(0, (1 - u) * 0.92);
@@ -7461,6 +7613,22 @@ export class KuroCatEngine {
     ctx.restore();
   }
 
+  private clipRosewatchKeyboardFront(ctx: CanvasRenderingContext2D, peekOffset: number): void {
+    const y = this.kbCenterY + this.kbBounce * 1.1 + this.deskHopY + peekOffset;
+    const cos = Math.cos(this.kbTiltRad), sin = Math.sin(this.kbTiltRad);
+    const width = this.kbWidth * 1.035 / 2;
+    const edge = this.kbHeight / 2;
+    const clip = new Path2D();
+    clip.rect(-this.logicalW, -this.logicalH, this.logicalW * 3, this.logicalH * 3);
+    const left = -width, right = width;
+    clip.moveTo(this.kbCenterX + left * cos - (edge - 0.8) * sin, y + left * sin + (edge - 0.8) * cos);
+    clip.lineTo(this.kbCenterX + right * cos - (edge - 0.8) * sin, y + right * sin + (edge - 0.8) * cos);
+    clip.lineTo(this.kbCenterX + right * cos - (edge + 5.8) * sin, y + right * sin + (edge + 5.8) * cos);
+    clip.lineTo(this.kbCenterX + left * cos - (edge + 5.8) * sin, y + left * sin + (edge + 5.8) * cos);
+    clip.closePath();
+    ctx.clip(clip, 'evenodd');
+  }
+
   private drawKeyboard(ctx: CanvasRenderingContext2D): void {
     const layout = getKeyboardLayout(this.keyboardLayout);
     const isCatFacing = this.keyboardOrientation === 'cat';
@@ -7516,18 +7684,26 @@ export class KuroCatEngine {
       if (press > 0.14) {
         topColor = this.customSkin
           ? this.customSkin.accentColor
-          : this.catBreed === 'dafeiyu'
-            ? '#5cc8ff'
-            : this.catBreed === 'ragdoll'
-              ? '#7ac7ff'
-              : '#d2f244';
+          : this.catBreed === NAILONG_ID
+            ? '#f5c542'
+            : this.catBreed === ROSEWATCH_ID
+              ? '#8abaff'
+              : this.catBreed === 'dafeiyu'
+                ? '#5cc8ff'
+                : this.catBreed === 'ragdoll'
+                  ? '#7ac7ff'
+                  : '#d2f244';
         sideColor = this.customSkin
           ? this.customSkin.accentSideColor
-          : this.catBreed === 'dafeiyu'
-            ? '#2563eb'
-            : this.catBreed === 'ragdoll'
-              ? '#4690d8'
-              : '#8cb014';
+          : this.catBreed === NAILONG_ID
+            ? '#9e4138'
+            : this.catBreed === ROSEWATCH_ID
+              ? '#4763a4'
+              : this.catBreed === 'dafeiyu'
+                ? '#2563eb'
+                : this.catBreed === 'ragdoll'
+                  ? '#4690d8'
+                  : '#8cb014';
       } else if (isTailSelected) {
         topColor = pickerAccentTop;
         sideColor = pickerAccentSide;
@@ -7617,9 +7793,9 @@ export class KuroCatEngine {
     };
 
     const pickerAccentTop =
-      this.catBreed === 'dafeiyu' ? '#5cc8ff' : this.catBreed === 'ragdoll' ? '#7ac7ff' : '#c8f538';
+      this.catBreed === NAILONG_ID ? '#f5c542' : this.catBreed === ROSEWATCH_ID ? '#8abaff' : this.catBreed === 'dafeiyu' ? '#5cc8ff' : this.catBreed === 'ragdoll' ? '#7ac7ff' : '#c8f538';
     const pickerAccentSide =
-      this.catBreed === 'dafeiyu' ? '#2563eb' : this.catBreed === 'ragdoll' ? '#4690d8' : '#8cb014';
+      this.catBreed === NAILONG_ID ? '#9e4138' : this.catBreed === ROSEWATCH_ID ? '#4763a4' : this.catBreed === 'dafeiyu' ? '#2563eb' : this.catBreed === 'ragdoll' ? '#4690d8' : '#8cb014';
 
     if (!this.tailPickerActive) {
       // Cache the entire static keyboard (chassis + Gaussian shadowBlur + all 65/108 unpressed keycaps & legends)
@@ -7676,7 +7852,7 @@ export class KuroCatEngine {
         ctx.drawImage(this.kbCacheCanvas, -cacheLogW * 0.5, -cacheLogH * 0.5, cacheLogW, cacheLogH);
         for (const key of layout.keys) {
           const anim = this.keyAnims.get(key.id);
-          const press = anim ? anim.pressAmount : 0;
+          const press = this.standingAvatar ? this.standingAvatar.keyPressure(key.id) : (anim?.pressAmount ?? 0);
           if (press > 0.01) {
             drawSingleKey(ctx, key, press, false, false, pickerAccentTop, pickerAccentSide);
           }

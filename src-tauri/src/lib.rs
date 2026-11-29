@@ -396,7 +396,7 @@ fn resize_window_anchored_bottom_right(
         }
         Some((new_x, new_y))
     } else {
-        None
+    None
     };
     bubble_headroom::notify_resize_settled(win.app_handle());
     result
@@ -617,21 +617,21 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             let _ = win.show();
             #[cfg(target_os = "macos")]
             {
-                update_macos_window_visible_cache(true);
+            update_macos_window_visible_cache(true);
                 macos_keep_open_menu_above_pet(app);
             }
             #[cfg(target_os = "linux")]
             {
-                if let Some((x, y)) = saved_position {
-                    let _ = win.set_position(PhysicalPosition::new(x, y));
-                }
+            if let Some((x, y)) = saved_position {
+                let _ = win.set_position(PhysicalPosition::new(x, y));
+            }
                 linux_keep_open_menu_above_pet(app);
             }
             #[cfg(windows)]
             {
-                if on_top {
-                    win_gentle_reassert_topmost(&win);
-                }
+            if on_top {
+                win_gentle_reassert_topmost(&win);
+            }
                 win_keep_open_menu_above_pet(app);
             }
         } else {
@@ -664,7 +664,7 @@ pub fn set_pet_always_on_top_with_yield(
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         {
-            macos_window::configure_fullscreen(&win, on_top, yield_on_fullscreen);
+        macos_window::configure_fullscreen(&win, on_top, yield_on_fullscreen);
             if on_top {
                 macos_keep_open_menu_above_pet(app);
             }
@@ -950,7 +950,7 @@ fn schedule_side_menu_idle_destroy(app: AppHandle) {
                 if let Some(menu_win) = handle.get_webview_window("menu") {
                     // Fully destroy the hidden 2nd WebView2 renderer process on the main thread
                     // after atomically re-verifying it was not reopened.
-                    let _ = menu_win.destroy();
+            let _ = menu_win.destroy();
                     let _ = done_tx.send(true);
                     return;
                 }
@@ -1047,7 +1047,7 @@ async fn trim_idle_memory() {
     #[cfg(windows)]
     {
         let _ = tauri::async_runtime::spawn_blocking(|| {
-            win_trim_process_tree_working_set(false);
+    win_trim_process_tree_working_set(false);
         })
         .await;
     }
@@ -1346,164 +1346,164 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
 async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        if *state.settings.lock().unwrap() != patch {
-            handover_stage::cancel(&app);
-        }
-        patch.scale = patch.scale.clamp(0.20, 1.50);
-        patch.opacity = config::normalize_opacity(patch.opacity);
-        patch.sound_volume = config::normalize_sound_volume(patch.sound_volume);
-        let clean_breed = sanitize_cat_id(&patch.cat_breed);
-        patch.cat_breed = if cat_exists(&clean_breed) {
-            clean_breed
-        } else {
-            "black".to_string()
-        };
-        if patch.mcp_port == 0 {
-            patch.mcp_port = 27420;
-        }
-        if patch.obs_port == 0 {
-            patch.obs_port = 27421;
-        }
-        if !patch.obs_enabled {
-            patch.obs_hide_pet = false;
-        }
-        if !patch.live_capture_enabled {
-            patch.live_hide_pet = false;
-        }
-        patch.live_chroma_color = config::normalize_live_chroma_color(&patch.live_chroma_color);
-        patch.keyboard_layout = normalize_keyboard_layout(&patch.keyboard_layout);
-        patch.keyboard_orientation = normalize_keyboard_orientation(&patch.keyboard_orientation);
-        patch.tail_key_mode = normalize_tail_key_mode(&patch.tail_key_mode);
-        patch.tail_key_ids = normalize_tail_key_ids(&patch.tail_key_ids);
-        patch.render_mode = config::normalize_render_mode(&patch.render_mode);
-        patch.collar_color = config::normalize_collar_color(&patch.collar_color);
+    if *state.settings.lock().unwrap() != patch {
+        handover_stage::cancel(&app);
+    }
+    patch.scale = patch.scale.clamp(0.20, 1.50);
+    patch.opacity = config::normalize_opacity(patch.opacity);
+    patch.sound_volume = config::normalize_sound_volume(patch.sound_volume);
+    let clean_breed = sanitize_cat_id(&patch.cat_breed);
+    patch.cat_breed = if cat_exists(&clean_breed) {
+        clean_breed
+    } else {
+        "black".to_string()
+    };
+    if patch.mcp_port == 0 {
+        patch.mcp_port = 27420;
+    }
+    if patch.obs_port == 0 {
+        patch.obs_port = 27421;
+    }
+    if !patch.obs_enabled {
+        patch.obs_hide_pet = false;
+    }
+    if !patch.live_capture_enabled {
+        patch.live_hide_pet = false;
+    }
+    patch.live_chroma_color = config::normalize_live_chroma_color(&patch.live_chroma_color);
+    patch.keyboard_layout = normalize_keyboard_layout(&patch.keyboard_layout);
+    patch.keyboard_orientation = normalize_keyboard_orientation(&patch.keyboard_orientation);
+    patch.tail_key_mode = normalize_tail_key_mode(&patch.tail_key_mode);
+    patch.tail_key_ids = normalize_tail_key_ids(&patch.tail_key_ids);
+    patch.render_mode = config::normalize_render_mode(&patch.render_mode);
+    patch.collar_color = config::normalize_collar_color(&patch.collar_color);
         patch.cat_name_tags = config::normalize_cat_name_tags(patch.cat_name_tags);
-        patch.headphone_mode = config::normalize_headphone_mode(&patch.headphone_mode);
-        patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
-        patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
-        patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
-        patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
-        patch.language = config::normalize_language(&patch.language);
-        patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
-        patch.treat_flavor = config::normalize_treat_flavor(&patch.treat_flavor);
+    patch.headphone_mode = config::normalize_headphone_mode(&patch.headphone_mode);
+    patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
+    patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
+    patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
+    patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
+    patch.language = config::normalize_language(&patch.language);
+    patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
+    patch.treat_flavor = config::normalize_treat_flavor(&patch.treat_flavor);
 
-        let (
-            prev_autostart,
-            prev_autostart_admin,
-            prev_scale,
-            prev_layout,
-            prev_hide_pet,
-            prev_live_enabled,
-            prev_language,
-            prev_pause_hotkey,
+    let (
+        prev_autostart,
+        prev_autostart_admin,
+        prev_scale,
+        prev_layout,
+        prev_hide_pet,
+        prev_live_enabled,
+        prev_language,
+        prev_pause_hotkey,
             prev_always_on_top,
             prev_yield_on_fullscreen,
-        ) = {
-            let s = state.settings.lock().unwrap();
-            (
-                s.autostart,
-                s.autostart_admin,
-                s.scale,
-                s.keyboard_layout.clone(),
-                should_hide_desktop_pet(&s),
-                s.live_capture_enabled,
-                s.language.clone(),
-                s.pause_hotkey.clone(),
+    ) = {
+        let s = state.settings.lock().unwrap();
+        (
+            s.autostart,
+            s.autostart_admin,
+            s.scale,
+            s.keyboard_layout.clone(),
+            should_hide_desktop_pet(&s),
+            s.live_capture_enabled,
+            s.language.clone(),
+            s.pause_hotkey.clone(),
                 s.always_on_top,
                 s.yield_on_fullscreen,
-            )
-        };
-        patch.autostart_admin = cfg!(windows) && patch.autostart && patch.autostart_admin;
-        // Elevated autostart transitions are owned by the async `set_autostart_mode` command so UAC never blocks
-        // unrelated setting writes; only apply non-elevated legacy `autostart` toggles inline here.
-        if patch.autostart_admin != prev_autostart_admin || prev_autostart_admin {
+        )
+    };
+    patch.autostart_admin = cfg!(windows) && patch.autostart && patch.autostart_admin;
+    // Elevated autostart transitions are owned by the async `set_autostart_mode` command so UAC never blocks
+    // unrelated setting writes; only apply non-elevated legacy `autostart` toggles inline here.
+    if patch.autostart_admin != prev_autostart_admin || prev_autostart_admin {
+        patch.autostart = prev_autostart;
+        patch.autostart_admin = prev_autostart_admin;
+    } else if patch.autostart != prev_autostart {
+        if set_windows_autostart(patch.autostart).is_err() {
             patch.autostart = prev_autostart;
-            patch.autostart_admin = prev_autostart_admin;
-        } else if patch.autostart != prev_autostart {
-            if set_windows_autostart(patch.autostart).is_err() {
-                patch.autostart = prev_autostart;
-            }
         }
+    }
 
-        state.mcp_enabled.store(patch.mcp_enabled, Ordering::Relaxed);
-        input_hook::set_expression_hotkeys_enabled(patch.expression_hotkeys);
-        if patch.pause_hotkey != prev_pause_hotkey {
-            input_hook::set_pause_hotkey(&patch.pause_hotkey);
-        }
-        obs::sync_obs_server(&app, patch.obs_enabled, patch.obs_port);
+    state.mcp_enabled.store(patch.mcp_enabled, Ordering::Relaxed);
+    input_hook::set_expression_hotkeys_enabled(patch.expression_hotkeys);
+    if patch.pause_hotkey != prev_pause_hotkey {
+        input_hook::set_pause_hotkey(&patch.pause_hotkey);
+    }
+    obs::sync_obs_server(&app, patch.obs_enabled, patch.obs_port);
 
-        let next_hide_pet = should_hide_desktop_pet(&patch);
-        if next_hide_pet != prev_hide_pet && !state.paused_guard.load(Ordering::Relaxed) {
-            set_pet_visible(&app, !next_hide_pet);
-        }
+    let next_hide_pet = should_hide_desktop_pet(&patch);
+    if next_hide_pet != prev_hide_pet && !state.paused_guard.load(Ordering::Relaxed) {
+        set_pet_visible(&app, !next_hide_pet);
+    }
 
         let size_changed =
             (patch.scale - prev_scale).abs() > 0.005 || patch.keyboard_layout != prev_layout;
-        #[cfg(windows)]
-        if win_needs_win7_ulw() {
-            win7_layered::set_opacity(patch.opacity);
-        }
+    #[cfg(windows)]
+    if win_needs_win7_ulw() {
+        win7_layered::set_opacity(patch.opacity);
+    }
         if patch.always_on_top != prev_always_on_top
             || patch.yield_on_fullscreen != prev_yield_on_fullscreen
         {
-            set_pet_always_on_top_with_yield(&app, patch.always_on_top, patch.yield_on_fullscreen);
+    set_pet_always_on_top_with_yield(&app, patch.always_on_top, patch.yield_on_fullscreen);
         }
-        if let Some(win) = app.get_webview_window("main") {
-            if size_changed {
-                if let Some((nx, ny)) =
-                    resize_window_anchored_bottom_right(&win, &patch.keyboard_layout, patch.scale)
-                {
-                    patch.x = Some(nx);
-                    patch.y = Some(ny);
-                }
+    if let Some(win) = app.get_webview_window("main") {
+        if size_changed {
+            if let Some((nx, ny)) =
+                resize_window_anchored_bottom_right(&win, &patch.keyboard_layout, patch.scale)
+            {
+                patch.x = Some(nx);
+                patch.y = Some(ny);
             }
         }
+    }
 
         let to_save = {
-            let mut s = state.settings.lock().unwrap();
-            #[cfg(target_os = "macos")]
-            {
-                // Display placement is changed by the native menu and window drag, not by web settings.
-                patch.display_id = s.display_id.clone();
-                if patch.display_id.is_some() || !size_changed {
-                    patch.x = s.x;
-                    patch.y = s.y;
-                }
+        let mut s = state.settings.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            // Display placement is changed by the native menu and window drag, not by web settings.
+            patch.display_id = s.display_id.clone();
+            if patch.display_id.is_some() || !size_changed {
+                patch.x = s.x;
+                patch.y = s.y;
             }
-            #[cfg(windows)]
-            {
-                patch.windows_display_id = s.windows_display_id.clone();
-                if !size_changed {
-                    patch.x = s.x;
-                    patch.y = s.y;
-                }
+        }
+        #[cfg(windows)]
+        {
+            patch.windows_display_id = s.windows_display_id.clone();
+            if !size_changed {
+                patch.x = s.x;
+                patch.y = s.y;
             }
-            *s = patch.clone();
+        }
+        *s = patch.clone();
             s.clone()
         };
         save_settings(&to_save);
 
-        let live_needs_sync = patch.live_capture_enabled != prev_live_enabled
-            || (patch.live_capture_enabled && patch.keyboard_layout != prev_layout)
-            || (patch.live_capture_enabled && app.get_webview_window("live").is_none());
-        if live_needs_sync {
-            sync_live_capture_window(&app, patch.live_capture_enabled, &patch.keyboard_layout);
-        }
-        let _ = app.emit("kuro-settings", patch.clone());
-        if patch.language != prev_language {
-            tray::refresh_tray_language(&app);
-        } else if patch.pause_hotkey != prev_pause_hotkey {
-            tray::refresh_tray_menu(&app);
+    let live_needs_sync = patch.live_capture_enabled != prev_live_enabled
+        || (patch.live_capture_enabled && patch.keyboard_layout != prev_layout)
+        || (patch.live_capture_enabled && app.get_webview_window("live").is_none());
+    if live_needs_sync {
+        sync_live_capture_window(&app, patch.live_capture_enabled, &patch.keyboard_layout);
+    }
+    let _ = app.emit("kuro-settings", patch.clone());
+    if patch.language != prev_language {
+        tray::refresh_tray_language(&app);
+    } else if patch.pause_hotkey != prev_pause_hotkey {
+        tray::refresh_tray_menu(&app);
         } else {
             let patch_for_tray = patch.clone();
             let _ = app.run_on_main_thread(move || {
                 tray::sync_checkmarks(&patch_for_tray);
             });
-        }
-        if size_changed {
-            reposition_context_menu_if_open(&app);
-        }
-        patch
+    }
+    if size_changed {
+        reposition_context_menu_if_open(&app);
+    }
+    patch
     })
     .await
     .map_err(|e| e.to_string())
@@ -2074,18 +2074,18 @@ async fn open_context_menu_with_anchor(
                                 return;
                             }
                             if let Some(w) = handle.get_webview_window("menu") {
-                                #[cfg(windows)]
-                                if win_is_menu_still_focused(&w) {
-                                    return;
-                                }
+                            #[cfg(windows)]
+                            if win_is_menu_still_focused(&w) {
+                                return;
+                            }
                                 #[cfg(target_os = "macos")]
                                 if macos_window::is_menu_still_focused(&w) {
                                     return;
                                 }
-                                let _ = w.hide();
-                            }
+                            let _ = w.hide();
+                        }
                             *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
-                            state.menu_open.store(false, Ordering::Relaxed);
+                        state.menu_open.store(false, Ordering::Relaxed);
                             schedule_side_menu_idle_destroy(handle.clone());
                         });
                     }
@@ -2095,8 +2095,8 @@ async fn open_context_menu_with_anchor(
                     let handle = app_ev.clone();
                     let _ = app_ev.run_on_main_thread(move || {
                         if let Some(w) = handle.get_webview_window("menu") {
-                            let _ = w.hide();
-                        }
+                        let _ = w.hide();
+                    }
                         let state = handle.state::<AppState>();
                         *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
                         state.menu_open.store(false, Ordering::Relaxed);
@@ -2119,8 +2119,8 @@ async fn open_context_menu_with_anchor(
     #[cfg(target_os = "macos")]
     {
         if tray_anchor.is_none() {
-            let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
-            let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
+    let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+    let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
         }
         macos_window::present_menu_window(&app, &menu_win, tray_anchor);
     }
@@ -2136,9 +2136,9 @@ async fn open_context_menu_with_anchor(
             let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
             let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
         }
-        let _ = menu_win.set_always_on_top(true);
-        let _ = menu_win.show();
-        let _ = menu_win.set_focus();
+    let _ = menu_win.set_always_on_top(true);
+    let _ = menu_win.show();
+    let _ = menu_win.set_focus();
         #[cfg(windows)]
         if tray_anchor.is_some() {
             let handle = app.clone();
@@ -2295,8 +2295,8 @@ async fn close_context_menu(app: AppHandle) {
 async fn open_tail_picker_from_menu(app: AppHandle) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
         close_context_menu_inner(&app);
-        set_pet_visible(&app, true);
-        let _ = app.emit("kuro-open-tail-picker", ());
+    set_pet_visible(&app, true);
+    let _ = app.emit("kuro-open-tail-picker", ());
     })
     .await;
 }
@@ -2306,7 +2306,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     let state = app.state::<AppState>();
     let resolved_flavor = {
         let mut s = state.settings.lock().unwrap();
-        if s.cat_breed == "dafeiyu" {
+        if matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong") {
             state.treat_active.store(false, Ordering::Relaxed);
             return;
         }
@@ -2331,7 +2331,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
 #[tauri::command]
 async fn start_treat_feed_from_menu(app: AppHandle, flavor: Option<String>) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        trigger_treat_feed_internal(&app, flavor);
+    trigger_treat_feed_internal(&app, flavor);
     })
     .await;
 }
@@ -2348,17 +2348,17 @@ async fn record_treat_fed(
 ) -> Result<AppSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let updated = {
-            let mut s = state.settings.lock().unwrap();
-            if let Some(f) = flavor {
-                s.treat_flavor = config::normalize_treat_flavor(&f);
-            }
-            s.treat_fed_count = s.treat_fed_count.saturating_add(1);
-            s.clone()
-        };
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        if let Some(f) = flavor {
+            s.treat_flavor = config::normalize_treat_flavor(&f);
+        }
+        s.treat_fed_count = s.treat_fed_count.saturating_add(1);
+        s.clone()
+    };
         save_settings(&updated);
-        let _ = app.emit("kuro-settings", updated.clone());
-        updated
+    let _ = app.emit("kuro-settings", updated.clone());
+    updated
     })
     .await
     .map_err(|e| e.to_string())
@@ -2464,8 +2464,8 @@ async fn save_tail_picker_selection(
             settings.tail_key_ids = updated.tail_key_ids.clone();
             updated = settings.clone();
         }
-        let _ = app.emit("kuro-settings", updated.clone());
-        Ok(updated)
+    let _ = app.emit("kuro-settings", updated.clone());
+    Ok(updated)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3023,17 +3023,17 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
 #[tauri::command]
 async fn set_dragging(app: AppHandle, dragging: bool) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        if dragging {
-            handover_stage::cancel(&app);
-        }
-        #[cfg(windows)]
-        if !dragging && WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if !dragging && MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
+    if dragging {
+        handover_stage::cancel(&app);
+    }
+    #[cfg(windows)]
+    if !dragging && WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if !dragging && MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
         app.state::<AppState>()
             .dragging
             .store(dragging, Ordering::Release);
@@ -3056,20 +3056,20 @@ fn clear_peek_state(app: &AppHandle) {
 #[tauri::command]
 async fn set_peek_edge(app: AppHandle, edge: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        handover_stage::cancel(&app);
-        let clean = match edge.as_str() {
-            "left" | "right" => edge,
-            _ => "none".to_string(),
-        };
+    handover_stage::cancel(&app);
+    let clean = match edge.as_str() {
+        "left" | "right" => edge,
+        _ => "none".to_string(),
+    };
         let state = app.state::<AppState>();
-        if let Ok(mut guard) = state.peek_preview_edge.lock() {
-            *guard = "none".to_string();
-        }
-        if let Ok(mut guard) = state.peek_edge.lock() {
-            *guard = clean.clone();
-        }
-        let _ = app.emit("kuro-peek-preview", "none");
-        let _ = app.emit("kuro-peek-edge", clean);
+    if let Ok(mut guard) = state.peek_preview_edge.lock() {
+        *guard = "none".to_string();
+    }
+    if let Ok(mut guard) = state.peek_edge.lock() {
+        *guard = clean.clone();
+    }
+    let _ = app.emit("kuro-peek-preview", "none");
+    let _ = app.emit("kuro-peek-edge", clean);
     })
     .await;
 }
@@ -3350,25 +3350,25 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
 #[tauri::command]
 async fn sync_peek_edge_after_drag(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(windows)]
-        if WIN_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
-            return app
-                .state::<AppState>()
-                .peek_edge
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "none".to_string());
-        }
-        #[cfg(target_os = "macos")]
-        if MACOS_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
-            return app
-                .state::<AppState>()
-                .peek_edge
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| "none".to_string());
-        }
-        finalize_peek_edge_for_app(&app)
+    #[cfg(windows)]
+    if WIN_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
+        return app
+            .state::<AppState>()
+            .peek_edge
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "none".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    if MACOS_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
+        return app
+            .state::<AppState>()
+            .peek_edge
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "none".to_string());
+    }
+    finalize_peek_edge_for_app(&app)
     })
     .await
     .map_err(|e| e.to_string())
@@ -3637,15 +3637,15 @@ async fn check_for_update() -> Result<updater::UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app, info))
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app))
         .await
         .map_err(|e| format!("安装更新任务异常: {}", e))?
 }
 
 #[tauri::command]
-fn open_release_page(url: String) {
-    updater::open_url_in_browser(&url);
+fn open_release_page() {
+    updater::open_url_in_browser(updater::REPO_RELEASES_PAGE);
 }
 
 #[derive(serde::Serialize)]
@@ -3697,12 +3697,12 @@ fn diagnose_macos_input() {
 #[tauri::command]
 async fn restart_as_admin(app: AppHandle) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(windows)]
-        if !win_is_elevated() {
-            win_restart_as_admin(app);
-        }
-        #[cfg(not(windows))]
-        let _ = app;
+    #[cfg(windows)]
+    if !win_is_elevated() {
+        win_restart_as_admin(app);
+    }
+    #[cfg(not(windows))]
+    let _ = app;
     })
     .await;
 }
@@ -3808,10 +3808,10 @@ fn get_pause_hotkey_status() -> String {
 async fn quit_app(app: AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        shutdown_pet_windows();
+    shutdown_pet_windows();
         if let Some(w) = handle.get_webview_window("live") {
-            let _ = w.destroy();
-        }
+        let _ = w.destroy();
+    }
         handle.exit(0);
     });
 }
@@ -4544,7 +4544,7 @@ fn win_process_exe_name_by_pid(pid: u32) -> String {
                     .min_by_key(|(_, (_, _, ts))| *ts)
                 {
                     guard.swap_remove(oldest_idx);
-                }
+    }
             }
             guard.push((pid, resolved.clone(), now));
         }
@@ -5790,6 +5790,22 @@ fn is_over_interactive_silhouette(rx: f64, ry: f64, layout: &str, peek_edge: &st
     (over_cat || over_tail || over_desk, over_cat)
 }
 
+fn rosewatch_silhouette(rx: f64, ry: f64, layout: &str) -> (bool, bool) {
+    let (width, height) = base_dimensions(layout);
+    let x = (rx - 0.5) * width;
+    let y = ry * height;
+    let oval = |cx: f64, cy: f64, w: f64, h: f64| {
+        ((x - cx) / w).powi(2) + ((y - cy) / h).powi(2) <= 1.0
+    };
+    // A broad desktop envelope lets the renderer resolve the moving arms, head and feet precisely.
+    let over_pet = oval(0.0, 78.0, 77.0, 80.0)
+        || oval(0.0, 178.0, 128.0, 109.0)
+        || oval(0.0, 280.0, 141.0, 96.0)
+        || oval(0.0, 359.0, 94.0, 73.0);
+    let over_gear = oval(-15.0, 224.0, 107.0, 35.0);
+    (over_pet || over_gear, over_pet)
+}
+
 #[cfg(any(not(target_os = "linux"), test))]
 fn tail_picker_captures_cursor(
     bounds: Option<TailPickerBounds>,
@@ -6351,20 +6367,22 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage) = {
+            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_rosewatch, is_2d_stage) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
                     "98" => "98",
                     _ => "65",
                 };
-                let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu";
+                let is_standing = matches!(s.cat_breed.as_str(), "rosewatch" | "nailong");
+                let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu" || is_standing;
                 (
                     s.click_through_locked,
                     s.always_on_top,
                     s.yield_on_fullscreen,
                     layout,
                     s.scale.clamp(0.20, 1.50),
+                    is_standing,
                     use_2d,
                 )
             };
@@ -6637,10 +6655,10 @@ fn start_hit_test_loop(
             let win_log_w = (w / sf).max(1.0);
             let win_log_h = (h / sf).max(1.0);
             let (pet_rx, pet_ry) = if is_2d_stage {
-                let pet_w_frac = ((bw * cur_scale) / win_log_w).clamp(0.05, 1.0);
-                let pet_h_frac = ((bh * cur_scale) / win_log_h).clamp(0.05, 1.0);
-                let pet_x0 = 1.0 - pet_w_frac;
-                let pet_y0 = 1.0 - pet_h_frac;
+            let pet_w_frac = ((bw * cur_scale) / win_log_w).clamp(0.05, 1.0);
+            let pet_h_frac = ((bh * cur_scale) / win_log_h).clamp(0.05, 1.0);
+            let pet_x0 = 1.0 - pet_w_frac;
+            let pet_y0 = 1.0 - pet_h_frac;
                 ((rx - pet_x0) / pet_w_frac, (ry - pet_y0) / pet_h_frac)
             } else {
                 (rx, ry)
@@ -6657,6 +6675,8 @@ fn start_hit_test_loop(
                 } else {
                     (false, false)
                 }
+            } else if inside_pet && is_rosewatch {
+                rosewatch_silhouette(pet_rx, pet_ry, layout_str)
             } else if inside_pet {
                 is_over_interactive_silhouette(pet_rx, pet_ry, layout_str, &cur_peek)
             } else {
