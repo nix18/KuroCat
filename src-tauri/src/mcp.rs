@@ -101,6 +101,18 @@ fn normalize_action(raw: &str) -> Option<&'static str> {
         "sleep" | "nap" | "zzz" => Some("sleep"),
         "wake" | "wakeup" => Some("wake"),
         "tail_pat" | "tail" | "slap" => Some("tail_pat"),
+        "stand" => Some("stand"),
+        "crouch" => Some("crouch"),
+        "jump" => Some("jump"),
+        "twist" => Some("twist"),
+        "walk" => Some("walk"),
+        "dance" => Some("dance"),
+        "finger_dance" => Some("finger_dance"),
+        "wave" => Some("wave"),
+        "kick" => Some("kick"),
+        "shy" => Some("shy"),
+        "delight" => Some("delight"),
+        "pout" => Some("pout"),
         _ => None,
     }
 }
@@ -1719,12 +1731,71 @@ fn cat_skin_properties_schema() -> Value {
     Value::Object(map)
 }
 
+const CHARACTER_ADAPTER_SKILL_MD: &str =
+    include_str!("../../skills/kurocat-character-adapter/SKILL.md");
+const CHARACTER_ADAPTER_SKILL_URI: &str = "kurocat://skills/character-adapter";
+
+fn character_adapter_skill_payload() -> Value {
+    json!({
+        "name": "kurocat-character-adapter",
+        "uri": CHARACTER_ADAPTER_SKILL_URI,
+        "repoPath": "skills/kurocat-character-adapter/SKILL.md",
+        "summary": "End-to-end methodology for adapting a new custom 2.5D illustrated character (anime, plush, mascot) or parametric cat breed into KuroCat.",
+        "standingExamples": ["rosewatch", "nailong"],
+        "keyFiles": [
+            "skills/kurocat-character-adapter/SKILL.md",
+            "src/springPhysics.ts",
+            "src/rosewatchRenderer.ts",
+            "src/nailongRenderer.ts",
+            "src/catSkins.ts",
+            "src/catEngine.ts",
+            "src/agentCompanion.ts",
+            "src-tauri/src/cats.rs",
+            "src-tauri/src/lib.rs",
+            "src-tauri/src/tray.rs"
+        ],
+        "markdown": CHARACTER_ADAPTER_SKILL_MD
+    })
+}
+
+fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": "adapt-kurocat-character",
+            "description": "Load the full KuroCat 2.5D character adaptation skill (sprite atlas packing, unified rig hierarchy, Spring1D physics, 3D desk framing, status bubble anchoring, and full-stack integration checklist).",
+            "arguments": [
+                {
+                    "name": "characterName",
+                    "description": "Optional name or ID of the new character to adapt (e.g. 'nailong', 'miku').",
+                    "required": false
+                },
+                {
+                    "name": "style",
+                    "description": "Optional art style hint ('anime', 'plush', 'mascot', or 'cat-breed').",
+                    "required": false
+                }
+            ]
+        }
+    ])
+}
+
+fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": CHARACTER_ADAPTER_SKILL_URI,
+            "name": "KuroCat Character Adapter Skill",
+            "description": "Complete methodology for adapting new custom 2.5D illustrated characters and parametric cat skins into KuroCat.",
+            "mimeType": "text/markdown"
+        }
+    ])
+}
+
 fn tool_definitions() -> Value {
     let skin_props = cat_skin_properties_schema();
     json!([
         {
             "name": "list_cats",
-            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', and custom cats) and show which skin is currently active on screen.",
+            "description": "List all available KuroCat skins (built-in cats, 'dafeiyu', standing 2.5D characters like 'rosewatch'/'nailong', and custom cats) and show which skin is currently active on screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1734,6 +1805,15 @@ fn tool_definitions() -> Value {
         {
             "name": "get_cat_schema",
             "description": "Get the full Cat Skin JSON schema — including patterns, faceShape, earShape (incl. folded/floppy/tall), full eye/pupil/heterochromia/nose/mouth/eyebrow/whisker/blush sculpting, spots[], and Tiger / Tibetan Fox / Scottish Fold examples.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_character_adapter_skill",
+            "description": "Get the complete KuroCat Character Adapter Skill (SKILL.md) methodology for rapidly adapting new custom 2.5D characters (anime, plush, mascots) — covering eyeless sprite atlases, sleeve-seated limbs, Spring1D secondary physics, RosewatchDesk3D framing, status bubble anchoring, and full-stack integration.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1896,7 +1976,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["happy", "pet", "angry", "boop", "chin", "dizzy", "curious", "sleep", "wake", "tail_pat"],
+                        "enum": ["happy", "pet", "angry", "boop", "chin", "dizzy", "curious", "sleep", "wake", "tail_pat", "stand", "crouch", "jump", "twist", "walk", "dance", "finger_dance", "wave", "kick", "shy", "delight", "pout"],
                         "description": "Expression or animation to play immediately."
                     },
                     "text": { "type": "string", "description": "Optional floating bubble message to show with the action." },
@@ -1943,6 +2023,7 @@ fn execute_tool(
             }))
         }
         "get_cat_schema" => ok_text(cat_schema_guide()),
+        "get_character_adapter_skill" => ok_text(character_adapter_skill_payload()),
         "upsert_cat" => {
             let Some(cat_val) = args.get("cat") else {
                 return err_text("Missing required 'cat' object argument.");
@@ -2093,7 +2174,9 @@ fn execute_tool(
             }
             let nt_opt = args.get("nameTagText").and_then(|v| v.as_str());
             let nm_opt = args.get("nameTagMaterial").and_then(|v| v.as_str());
-            if (nt_opt.is_some() || nm_opt.is_some()) && s.cat_breed != "dafeiyu" {
+            if (nt_opt.is_some() || nm_opt.is_some())
+                && !matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong")
+            {
                 let breed_id = s.cat_breed.clone();
                 let eff_locale = crate::i18n::effective_locale(&s.language);
                 let entry = s.cat_name_tags.entry(breed_id.clone()).or_insert_with(|| {
@@ -2242,7 +2325,7 @@ fn execute_tool(
                 Some("MCP")
             };
             let Some(ev) = parse_hook_payload(args, default_src, None, None) else {
-                return err_text("Invalid 'action'. Expected one of: happy, pet, angry, boop, chin, dizzy, curious, sleep, wake, tail_pat.");
+                return err_text("Invalid 'action'. Expected one of: happy, pet, angry, boop, chin, dizzy, curious, sleep, wake, tail_pat, stand, crouch, jump, twist, walk, dance, finger_dance, wave, kick, shy, delight, pout.");
             };
             on_agent_event(ev.clone());
             ok_text(json!({
@@ -2282,13 +2365,15 @@ pub fn handle_jsonrpc(
             Ok(json!({
                 "protocolVersion": ver,
                 "capabilities": {
-                    "tools": { "listChanged": false }
+                    "tools": { "listChanged": false },
+                    "prompts": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": "Use get_cat_schema to inspect the custom cat skin format (including faceShape, jawSquareness, earShape, eyeSquint, and spots[]), upsert_cat or patch_cat to customize the live desktop pet in 2D & 3D, and set_agent_status / trigger_action to animate the pet as a real-time AI coding companion."
+                "instructions": "Use get_cat_schema to inspect the custom cat skin format (including faceShape, jawSquareness, earShape, eyeSquint, and spots[]), upsert_cat or patch_cat to customize the live desktop pet in 2D & 3D, get_character_adapter_skill (or prompt 'adapt-kurocat-character' / resource 'kurocat://skills/character-adapter') to adapt new custom 2.5D illustrated characters, and set_agent_status / trigger_action to animate the pet as a real-time AI coding companion."
             }))
         }
         "ping" => Ok(json!({})),
@@ -2297,6 +2382,65 @@ pub fn handle_jsonrpc(
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             Ok(execute_tool(tool_name, &args, on_change, on_agent_event))
+        }
+        "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+        "prompts/get" => {
+            let prompt_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if prompt_name != "adapt-kurocat-character" {
+                Err((-32602, format!("Unknown prompt: {}", prompt_name)))
+            } else {
+                let args = params.get("arguments");
+                let char_name = args
+                    .and_then(|a| a.get("characterName"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let style = args
+                    .and_then(|a| a.get("style"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut prefix = String::new();
+                if char_name.is_some() || style.is_some() {
+                    prefix.push_str("Target character brief:\n");
+                    if let Some(n) = char_name {
+                        prefix.push_str(&format!("- Character: {}\n", n));
+                    }
+                    if let Some(st) = style {
+                        prefix.push_str(&format!("- Style: {}\n", st));
+                    }
+                    prefix.push('\n');
+                }
+                Ok(json!({
+                    "description": "KuroCat 2.5D character adaptation workflow and checklist",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": format!("{}{}", prefix, CHARACTER_ADAPTER_SKILL_MD)
+                            }
+                        }
+                    ]
+                }))
+            }
+        }
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            if uri != CHARACTER_ADAPTER_SKILL_URI {
+                Err((-32602, format!("Unknown resource URI: {}", uri)))
+            } else {
+                Ok(json!({
+                    "contents": [
+                        {
+                            "uri": CHARACTER_ADAPTER_SKILL_URI,
+                            "mimeType": "text/markdown",
+                            "text": CHARACTER_ADAPTER_SKILL_MD
+                        }
+                    ]
+                }))
+            }
         }
         _ => Err((-32601, format!("Method not found: {}", method))),
     };
@@ -3009,6 +3153,7 @@ mod tests {
         for expected in [
             "list_cats",
             "get_cat_schema",
+            "get_character_adapter_skill",
             "upsert_cat",
             "patch_cat",
             "switch_cat",
@@ -3037,5 +3182,68 @@ mod tests {
                 .expect("valid JSON output");
         let cats = payload["cats"].as_array().expect("cats array");
         assert!(!cats.iter().any(|c| c["id"] == "shiba-inu" || c["id"] == "golden-retriever"));
+    }
+
+    #[test]
+    fn mcp_exposes_character_adapter_skill_via_tool_prompt_and_resource() {
+        let noop = || {};
+        let noop_ev = |_ev: AgentCompanionEvent| {};
+
+        let tool_resp = handle_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "get_character_adapter_skill", "arguments": {} }
+            }),
+            &noop,
+            &noop_ev,
+        )
+        .expect("tool response");
+        assert_eq!(tool_resp["result"]["isError"], json!(false));
+        let tool_payload: Value =
+            serde_json::from_str(tool_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("valid skill json");
+        assert_eq!(tool_payload["name"], json!("kurocat-character-adapter"));
+        assert!(tool_payload["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("STANDING_CHARACTER_HEAD_TOP"));
+
+        let prompt_resp = handle_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "prompts/get",
+                "params": {
+                    "name": "adapt-kurocat-character",
+                    "arguments": { "characterName": "miku", "style": "anime" }
+                }
+            }),
+            &noop,
+            &noop_ev,
+        )
+        .expect("prompt response");
+        let prompt_text = prompt_resp["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("prompt text");
+        assert!(prompt_text.contains("Character: miku"));
+        assert!(prompt_text.contains("Spring1D"));
+
+        let res_resp = handle_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": CHARACTER_ADAPTER_SKILL_URI }
+            }),
+            &noop,
+            &noop_ev,
+        )
+        .expect("resource response");
+        let res_text = res_resp["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("resource text");
+        assert!(res_text.contains("kurocat-character-adapter"));
     }
 }
