@@ -1948,9 +1948,12 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             Err(e) => IpcReply::Error(e),
         },
         "open_release_page" => {
-            if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
-                updater::open_url_in_browser(url);
-            }
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(updater::REPO_RELEASES_PAGE);
+            updater::open_url_in_browser(url);
             json_ok(Value::Null)
         }
         "begin_handover_stage" => {

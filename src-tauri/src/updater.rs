@@ -709,10 +709,10 @@ fn update_info_from_release(raw_json: &str, install_kind: &str, current_version:
         .map_err(|e| format!("解析最新版本信息失败: {}", e))?;
     let version = rel.tag_name.strip_prefix("rosewatch-v")
         .or_else(|| rel.tag_name.strip_prefix('v'))
-        .ok_or_else(|| "铃兰发布标签缺少版本号".to_string())?;
+        .ok_or_else(|| "发布标签缺少版本号".to_string())?;
     let version_fields: Vec<_> = version.split('.').collect();
     if !(2..=3).contains(&version_fields.len()) || version_fields.iter().any(|field| field.parse::<u64>().is_err() || !field.bytes().all(|c| c.is_ascii_digit())) {
-        return Err("铃兰发布标签的版本号无效".to_string());
+        return Err("发布标签的版本号无效".to_string());
     }
     let prefix = format!("{REPO_RELEASES}/download/{}/", rel.tag_name);
     rel.assets.retain(|asset| {
@@ -1174,7 +1174,7 @@ pub fn perform_update_install(app: &AppHandle) -> Result<(), String> {
 
     if info.download_url.is_none() {
         open_url_in_browser(&info.release_url);
-        emit_progress(app, "available", "已在浏览器打开铃兰发布页", Some(info));
+        emit_progress(app, "available", "已在浏览器打开本仓库发布页", Some(info));
         return Ok(());
     }
 
@@ -1441,6 +1441,70 @@ mod tests {
         assert_eq!(host2, "127.0.0.1");
         assert_eq!(port2, 8080);
         assert_eq!(path2, "/dl?v=1");
+    }
+
+    #[test]
+    fn all_platform_release_assets_match_fork_repo_urls() {
+        let tag = "v6.6.0";
+        let digest = "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950";
+        let files = [
+            "KuroCat-6.6.0-x64-setup.exe",
+            "KuroCat-v6.6.0-windows-x64.exe",
+            "KuroCat-win-x64-v6.6.0.zip",
+            "KuroCat-v6.6.0-macos-universal.app.tar.gz",
+            "KuroCat-v6.6.0-macos-universal.dmg",
+            "KuroCat-v6.6.0-linux-amd64.deb",
+            "KuroCat-v6.6.0-linux-amd64.AppImage",
+            "KuroCat-v6.6.0-linux-arm64.deb",
+            "KuroCat-v6.6.0-linux-arm64.AppImage",
+            "KuroCat-v6.6.0-kylin-v10-amd64.deb",
+            "KuroCat-v6.6.0-kylin-v10-arm64.deb",
+        ];
+        let mut assets: Vec<serde_json::Value> = files
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("{REPO_RELEASES}/download/{tag}/{name}"),
+                    "digest": digest,
+                })
+            })
+            .collect();
+        // Inject a spoofed upstream asset with higher priority to verify foreign origins are rejected.
+        assets.insert(
+            0,
+            serde_json::json!({
+                "name": "KuroCat-v6.6.0-macos-universal.app.tar.gz",
+                "browser_download_url": format!("https://github.com/qianyiai/KuroCat/releases/download/{tag}/KuroCat-v6.6.0-macos-universal.app.tar.gz"),
+                "digest": digest,
+            }),
+        );
+        let payload = serde_json::json!({
+            "tag_name": tag,
+            "assets": assets,
+        })
+        .to_string();
+
+        let expected = [
+            ("windows-nsis", "KuroCat-6.6.0-x64-setup.exe"),
+            ("windows-portable", "KuroCat-v6.6.0-windows-x64.exe"),
+            ("macos-app", "KuroCat-v6.6.0-macos-universal.app.tar.gz"),
+            ("linux-deb-amd64", "KuroCat-v6.6.0-linux-amd64.deb"),
+            ("linux-deb-arm64", "KuroCat-v6.6.0-linux-arm64.deb"),
+            ("linux-kylin-v10-deb-amd64", "KuroCat-v6.6.0-kylin-v10-amd64.deb"),
+            ("linux-kylin-v10-deb-arm64", "KuroCat-v6.6.0-kylin-v10-arm64.deb"),
+        ];
+        for (kind, want_name) in expected {
+            let info = update_info_from_release(&payload, kind, "6.5.0").unwrap();
+            assert!(info.has_update, "{kind} should detect update");
+            assert_eq!(info.asset_name.as_deref(), Some(want_name), "{kind} asset mismatch");
+            assert_eq!(
+                info.download_url.as_deref(),
+                Some(format!("{REPO_RELEASES}/download/{tag}/{want_name}").as_str()),
+                "{kind} download_url must point strictly to this fork"
+            );
+            assert_eq!(info.release_url, format!("{REPO_RELEASES}/tag/{tag}"));
+        }
     }
 
     #[test]
