@@ -268,7 +268,9 @@ export function bodyMotionArm(
 export function torsoOffset(x: number, y: number, motion: BodyMotion): { x: number; y: number } {
   const dx = x - 278;
   const dy = y - 307;
-  const yawX = Math.cos(motion.yaw) * dx + motion.yaw * 0.17 * dy;
+  // Out-of-plane turn is capped so head, shoulders and bodice stay one flat connected figure
+  const yaw = Math.max(-0.16, Math.min(0.16, motion.yaw));
+  const yawX = Math.cos(yaw) * dx + yaw * 0.17 * dy;
   const sin = Math.sin(motion.lean);
   const cos = Math.cos(motion.lean);
   return { x: cos * yawX - sin * dy - dx, y: sin * yawX + cos * dy - dy };

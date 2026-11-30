@@ -48,13 +48,19 @@ export interface CatContourResolved {
 
 export const ROSEWATCH_ID = 'rosewatch';
 export const NAILONG_ID = 'nailong';
+export const NAILONG_CLASSIC_ID = 'nailong_classic';
+
+/** True for both Nailong outfits (Mad Hatter and the clothes-free classic). */
+export function isNailongFamily(id?: string): id is typeof NAILONG_ID | typeof NAILONG_CLASSIC_ID {
+  return id === NAILONG_ID || id === NAILONG_CLASSIC_ID;
+}
 
 export function isStandingCustomBreed(id?: string): boolean {
-  return id === ROSEWATCH_ID || id === NAILONG_ID;
+  return id === ROSEWATCH_ID || isNailongFamily(id);
 }
 
 export function isIllustratedBreed(id?: string): boolean {
-  return id === 'dafeiyu' || id === ROSEWATCH_ID || id === NAILONG_ID;
+  return id === 'dafeiyu' || id === ROSEWATCH_ID || isNailongFamily(id);
 }
 
 export interface CatSkinConfig {
@@ -419,5 +425,15 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     eyeColorTop: '#33b85b',
     accentColor: '#f5c542',
     accentSideColor: '#9e4138',
+  },
+  {
+    id: NAILONG_CLASSIC_ID,
+    name: '奶龙·经典原版',
+    emoji: '🐲',
+    builtin: true,
+    furColor: '#f3be22',
+    eyeColorTop: '#33b85b',
+    accentColor: '#f5c542',
+    accentSideColor: '#c98a14',
   },
 ];

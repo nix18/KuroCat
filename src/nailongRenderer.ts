@@ -1,9 +1,10 @@
 import type { WebGLRenderer } from 'three';
 import type { DaFeiYuLayout } from './dafeiyuRenderer';
 import { drawCatEmotionMark, type CatEmotionMark } from './catEmotionMarks';
-import type { NailongPoseInput, NailongStage3D } from './nailong3d';
+import type { NailongPoseInput, NailongStage3D, NailongVariant } from './nailong3d';
 import { nailongParts } from './nailongParts';
 import atlasUrl from './assets/nailong/parts.webp';
+import classicTorsoUrl from './assets/nailong/classic_torso.webp';
 import {
   getRosewatchDragMotion,
   getRosewatchMotion,
@@ -188,9 +189,28 @@ export class NailongRenderer {
   private lastDt = 1 / 60;
   private sharedRenderer: WebGLRenderer | null = null;
   private stage3d: NailongStage3D | null = null;
-  private stage3dCtor: (new (atlas: HTMLImageElement) => NailongStage3D) | null = null;
+  private stage3dCtor: (new (atlas: HTMLImageElement, variant: NailongVariant, classicTorso: HTMLImageElement | null) => NailongStage3D) | null = null;
   private stage3dLoading = false;
   private stage3dFailed = false;
+  private variant: NailongVariant = 'mad_hatter';
+  private classicImg: HTMLImageElement | null = null;
+
+  /** Switches between the Mad Hatter outfit and the clothes-free classic Nailong (rebuilds the 3D stage lazily). */
+  public setVariant(variant: NailongVariant): void {
+    if (variant === this.variant) return;
+    this.variant = variant;
+    this.stage3d?.dispose();
+    this.stage3d = null;
+  }
+
+  private classicReady(): boolean {
+    if (!this.classicImg) {
+      this.classicImg = new Image();
+      this.classicImg.decoding = 'async';
+      this.classicImg.src = classicTorsoUrl;
+    }
+    return this.classicImg.complete && this.classicImg.naturalWidth > 0;
+  }
 
   /** Connects the shared offscreen WebGLRenderer from `RosewatchDesk3D` (or `null` for 2D fallback). */
   public setSharedRenderer(renderer: WebGLRenderer | null): void {
@@ -310,6 +330,7 @@ export class NailongRenderer {
     this.stage3d?.dispose();
     this.stage3d = null;
     this.atlas = null;
+    this.classicImg = null;
     this.arms = { left: newArm('left'), right: newArm('right') };
     this.inputAt = this.mouseAt = this.privacyAt = -10000;
     this.waveAt = this.jumpAt = -10000;
@@ -1517,9 +1538,9 @@ export class NailongRenderer {
     ctx.restore();
 
     // 1) Primary Three.js WebGL 3D Curved ArtMesh pass on unscaled logical ctx
-    if (this.sharedRenderer && !this.stage3d && this.stage3dCtor && this.atlas) {
+    if (this.sharedRenderer && !this.stage3d && this.stage3dCtor && this.atlas && (this.variant !== 'classic' || this.classicReady())) {
       try {
-        this.stage3d = new this.stage3dCtor(this.atlas);
+        this.stage3d = new this.stage3dCtor(this.atlas, this.variant, this.variant === 'classic' ? this.classicImg : null);
       } catch {
         this.stage3dFailed = true;
       }
@@ -1588,11 +1609,15 @@ export class NailongRenderer {
       this.drawMouth(ctx);
       ctx.save();
       ctx.translate(clamp(this.gaze.x * 0.35 + liveYaw * 10, -8, 8), clamp(this.gaze.y * 0.25, -2.5, 2.5));
-      this.drawHatAssembly(ctx, now);
+      if (this.variant !== 'classic') this.drawHatAssembly(ctx, now);
       ctx.restore();
       ctx.restore();
 
-      this.drawCylindricalTorso2D(ctx, liveYaw * 1.35, 36);
+      if (this.variant === 'classic' && this.classicReady() && this.classicImg) {
+        ctx.drawImage(this.classicImg, 100.3, 112.0, 299.3, 334.0);
+      } else {
+        this.drawCylindricalTorso2D(ctx, liveYaw * 1.35, 36);
+      }
 
       for (const side of SIDES) {
         if (!this.arms[side].overDesk) {
@@ -1613,7 +1638,7 @@ export class NailongRenderer {
             ctx.closePath();
           }
           ctx.clip();
-          this.part(ctx, 'torso');
+          if (this.variant !== 'classic') this.part(ctx, 'torso');
           ctx.restore();
         }
       }
@@ -1624,7 +1649,7 @@ export class NailongRenderer {
       ctx.rotate(this.bowtieSpring.value * 0.32);
       ctx.scale(1 + this.bowtieSpring.value * 0.1, 1 - this.bowtieSpring.value * 0.07);
       ctx.translate(-250, -264);
-      this.part(ctx, 'bowtie');
+      if (this.variant !== 'classic') this.part(ctx, 'bowtie');
       ctx.restore();
 
       ctx.restore();

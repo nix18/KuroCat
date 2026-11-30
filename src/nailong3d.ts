@@ -1,42 +1,29 @@
 import * as THREE from 'three';
-import { nailongParts } from './nailongParts';
 import type { BodyMotion } from './rosewatchMotion';
-import { project, type Side } from './rosewatchRig';
-import { Spring1D } from './springPhysics';
+import { project } from './rosewatchRig';
+import { StandingArtMeshStage } from './standingArtMesh3d';
 import {
-  ArtSpritePart3D,
-  createSpriteTexture,
-  FaceCanvasDecal,
-  PlushArmTube3D,
-  RELIEF_KIND,
-  StandingArtMeshStage,
-  type ReliefKind,
-} from './standingArtMesh3d';
-import {
-  buildNailongNeckShieldCanvas,
-  buildNailongSleeveCuffCanvas,
-  paintNailongFaceDecal,
+  buildNailongUnifiedBaseCanvas,
+  NAILONG_UNIFIED_RECT,
+  paintNailongUnifiedFace,
 } from './standingFaceDecal2d';
+import { FLAT, flatPitch, flatYaw, sleeveRotation } from './standingFlatSpace';
+import { SkinnedArtMesh3D, type SkinBonePose, type SkinBoneRest } from './standingSkinnedMesh3d';
+
+/** `mad_hatter` = tailored blue jacket + top hat; `classic` = clothes-free internet-classic Nailong. */
+export type NailongVariant = 'mad_hatter' | 'classic';
 
 const ART_CENTER = 250;
 const ART_TOP = 8;
 const ART_SCALE = 0.77;
-const NECK_PIVOT = { x: 250, y: 224, z: 0 } as const;
-const TORSO_PIVOT = { x: 250, y: 344, z: 0 } as const;
-const TORSO_DEPTH = 38;
-const HAT_PIVOT = { x: 252, y: 126 } as const;
-const FEATHER_PIN = { x: 294, y: 68 } as const;
-const WATCH_PIN = { x: 298, y: 94 } as const;
-const TAIL_PIN = { x: 310, y: 342, z: -18 } as const;
-const BOWTIE_PIN = { x: 250, y: 264, z: 34 } as const;
-const SLEEVE_SOCKET = { left: { x: 148.0, y: 281.5 }, right: { x: 351.7, y: 281.5 } } as const;
-const SLEEVE_MOUTH = { left: { x: 135.0, y: 290.0 }, right: { x: 364.7, y: 290.0 } } as const;
 const RIM_COLOR = '#ffe694';
 const SHADOW_TINT = '#7a4e18';
-const HAT_SHADOW_TINT = '#232d4b';
 
 const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
-const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
+const smoothstep = (e0: number, e1: number, x: number): number => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
 const qInt = (v: number, s: number): number => Math.round(v * s);
 
 /** Per-arm 3D pose state passed from `NailongRenderer` into `NailongStage3D`. */
@@ -53,416 +40,287 @@ export interface NailongArmPoseInput {
 
 /** Per-frame kinematic and expression snapshot driving `NailongStage3D`. */
 export interface NailongPoseInput {
-  dt: number;
-  now: number;
-  logicalW: number;
-  logicalH: number;
-  bodyShiftX: number;
-  bodyShiftY: number;
-  motion: BodyMotion;
-  gazeX: number;
-  gazeY: number;
-  idleSway: number;
-  breath: number;
-  squashValue: number;
-  headTilt: number;
-  headNod: number;
-  bowed: number;
-  privacyBow: number;
-  privacyMode: boolean;
-  dragLift: number;
-  working: number;
-  shy: number;
-  huff: number;
-  cheering: number;
-  openLaugh: number;
-  surprisedFace: number;
-  startled: number;
-  yawn: number;
-  eyeClosure: number;
-  petAmount: number;
-  sparkleLagX: number;
-  sparkleLagY: number;
-  hatLift: number;
-  hatTilt: number;
-  featherTarget: number;
-  watchAngle: number;
-  bowtieWave: number;
-  tailAngle: number;
+  dt: number; now: number; logicalW: number; logicalH: number;
+  bodyShiftX: number; bodyShiftY: number; motion: BodyMotion;
+  gazeX: number; gazeY: number; idleSway: number; breath: number; squashValue: number;
+  headTilt: number; headNod: number; bowed: number; privacyBow: number; privacyMode: boolean;
+  dragLift: number; working: number; shy: number; huff: number; cheering: number;
+  openLaugh: number; surprisedFace: number; startled: number; yawn: number; eyeClosure: number;
+  petAmount: number; sparkleLagX: number; sparkleLagY: number;
+  hatLift: number; hatTilt: number; featherTarget: number; watchAngle: number;
+  bowtieWave: number; tailAngle: number;
   arms: { left: NailongArmPoseInput; right: NailongArmPoseInput };
 }
 
-function toCanvasTex(c: HTMLCanvasElement): THREE.CanvasTexture {
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.generateMipmaps = false;
-  return tex;
+interface RigAnchors {
+  neckY: number;
+  leftShoulder: { x: number; y: number };
+  rightShoulder: { x: number; y: number };
+  leftRestPaw: { x: number; y: number };
+  rightRestPaw: { x: number; y: number };
+  armpitSlope: number;
+  legSplitY: number;
+}
+
+const MAD_HATTER_ANCHORS: RigAnchors = {
+  neckY: 224,
+  leftShoulder: { x: 164, y: 268 },
+  rightShoulder: { x: 336, y: 268 },
+  leftRestPaw: { x: 100, y: 326 },
+  rightRestPaw: { x: 400, y: 326 },
+  armpitSlope: 0.2,
+  legSplitY: 364,
+};
+
+const CLASSIC_ANCHORS: RigAnchors = {
+  neckY: 236,
+  leftShoulder: { x: 182, y: 268 },
+  rightShoulder: { x: 318, y: 268 },
+  leftRestPaw: { x: 108, y: 336 },
+  rightRestPaw: { x: 392, y: 336 },
+  armpitSlope: 0.25,
+  legSplitY: 376,
+};
+
+function createBonePose(): SkinBonePose {
+  return { rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 };
 }
 
 /**
- * Boutique Velveteen Plush 3D Curved ArtMesh Stage for Mad Hatter Nailong (奶龙·疯帽子).
- * Renders spherical belly/snout relief, cylindrical top hat with radial parallax,
- * collar-locked neck cylinder, 3D sleeve cuff sockets, and twist-free plush tube arms.
+ * Single-image 2.5D Linear Blend Skinning (LBS) stage for Nailong (`mad_hatter` & `classic`).
+ * Renders the entire character (head, neck, torso, sleeves/arms, paws, legs, tail) on ONE continuous
+ * subdivided mesh driven by a 7-bone hierarchy in flat space (`FLAT`), guaranteeing zero neck tearing,
+ * zero shoulder gaps, and zero sleeve/forearm clipping across every animation.
  */
 export class NailongStage3D {
   private readonly stage = new StandingArtMeshStage(ART_CENTER, ART_TOP, ART_SCALE);
-  private readonly atlas: HTMLImageElement;
-  private readonly atlasTex: THREE.Texture;
-  private readonly neckTex: THREE.CanvasTexture;
-  private readonly cuffTex: { left: THREE.CanvasTexture; right: THREE.CanvasTexture };
-  private readonly faceDecal = new FaceCanvasDecal(nailongParts.head[2], nailongParts.head[3]);
-
-  private readonly pelvisGroup = new THREE.Group();
-  private readonly hipGroups = { left: new THREE.Group(), right: new THREE.Group() };
-  private readonly torsoRigGroup = new THREE.Group();
-  private readonly torsoScaleGroup = new THREE.Group();
-  private readonly fgTorsoRigGroup = new THREE.Group();
-  private readonly fgTorsoScaleGroup = new THREE.Group();
-  private readonly tailPivotGroup = new THREE.Group();
-  private readonly bowtieGroup = new THREE.Group();
-  private readonly headGroup = new THREE.Group();
-  private readonly hatGroup = new THREE.Group();
-  private readonly featherPivotGroup = new THREE.Group();
-  private readonly watchPivotGroup = new THREE.Group();
-
-  private readonly legLeft: ArtSpritePart3D;
-  private readonly legRight: ArtSpritePart3D;
-  private readonly tail: ArtSpritePart3D;
-  private readonly neckBridge: ArtSpritePart3D;
-  private readonly torso: ArtSpritePart3D;
-  private readonly cuffs: { left: ArtSpritePart3D; right: ArtSpritePart3D };
-  private readonly bowtie: ArtSpritePart3D;
-  private readonly head: ArtSpritePart3D;
-  private readonly hat: ArtSpritePart3D;
-  private readonly feather: ArtSpritePart3D;
-  private readonly watch: ArtSpritePart3D;
-  private readonly arms3d: { left: PlushArmTube3D; right: PlushArmTube3D };
-  private readonly allParts: ArtSpritePart3D[];
-
-  private readonly featherMidSpring = new Spring1D(0);
-  private readonly featherTipSpring = new Spring1D(0);
-  private readonly armStart = new THREE.Vector3();
-  private readonly armExit = new THREE.Vector3();
-  private readonly armCtrl = new THREE.Vector3();
-  private readonly armEnd = new THREE.Vector3();
+  private readonly classic: boolean;
+  private readonly anchors: RigAnchors;
+  private readonly baseCanvas: HTMLCanvasElement;
+  private readonly liveCanvas: HTMLCanvasElement;
+  private readonly liveCtx: CanvasRenderingContext2D | null;
+  private readonly liveTex: THREE.CanvasTexture;
+  private readonly skinned: SkinnedArtMesh3D;
+  private readonly bones: readonly SkinBoneRest[];
+  private readonly poses: SkinBonePose[];
+  private lastFaceSig = '';
   private hasForegroundArms = false;
 
-  constructor(atlas: HTMLImageElement) {
-    this.atlas = atlas;
-    this.atlasTex = createSpriteTexture(atlas);
-    this.neckTex = toCanvasTex(buildNailongNeckShieldCanvas());
-    this.cuffTex = {
-      left: toCanvasTex(buildNailongSleeveCuffCanvas(atlas, 'left')),
-      right: toCanvasTex(buildNailongSleeveCuffCanvas(atlas, 'right')),
-    };
-    const texW = atlas.naturalWidth, texH = atlas.naturalHeight;
+  constructor(atlas: HTMLImageElement, variant: NailongVariant = 'mad_hatter', classicFull: HTMLImageElement | null = null) {
+    this.classic = variant === 'classic' && classicFull !== null;
+    this.anchors = this.classic ? CLASSIC_ANCHORS : MAD_HATTER_ANCHORS;
+    const a = this.anchors;
 
-    const makePart = (
-      name: keyof typeof nailongParts, segX: number, segY: number,
-      reliefKind: ReliefKind, reliefDepth: number, shadowTint = SHADOW_TINT,
-    ): ArtSpritePart3D => {
-      const [sx, sy, sw, sh] = nailongParts[name];
-      const p = new ArtSpritePart3D({
-        map: this.atlasTex, segX, segY, reliefKind, reliefDepth,
-        halfSize: [sw * 0.25, sh * 0.25], rimColor: RIM_COLOR, shadowTint,
-      });
-      p.ctrl.setAtlasRegion(sx, sy, sw, sh, texW, texH);
-      return p;
-    };
+    this.baseCanvas = buildNailongUnifiedBaseCanvas(atlas, this.classic ? classicFull : null);
+    this.liveCanvas = document.createElement('canvas');
+    this.liveCanvas.width = this.baseCanvas.width;
+    this.liveCanvas.height = this.baseCanvas.height;
+    this.liveCtx = this.liveCanvas.getContext('2d');
+    this.liveCtx?.drawImage(this.baseCanvas, 0, 0);
 
-    const legLw = nailongParts.leg[2] * 0.5, legLh = nailongParts.leg[3] * 0.5;
-    this.legLeft = makePart('leg', 10, 14, RELIEF_KIND.RIBBON_LIMB, 12);
-    this.legRight = makePart('leg', 10, 14, RELIEF_KIND.RIBBON_LIMB, 12);
-    this.legLeft.setArtRect(-legLw * 0.5, -12, legLw, legLh, 0, 0, 0);
-    this.legRight.setArtRect(-legLw * 0.5, -12, legLw, legLh, 0, 0, 0);
-    this.legLeft.ctrl.setDeform({ mirrorU: true });
+    this.liveTex = new THREE.CanvasTexture(this.liveCanvas);
+    this.liveTex.colorSpace = THREE.SRGBColorSpace;
+    this.liveTex.minFilter = THREE.LinearFilter;
+    this.liveTex.magFilter = THREE.LinearFilter;
+    this.liveTex.generateMipmaps = false;
 
-    this.tail = makePart('tail', 12, 10, RELIEF_KIND.RIBBON_LIMB, 14);
-    this.neckBridge = new ArtSpritePart3D({
-      map: this.neckTex, segX: 12, segY: 10, reliefKind: RELIEF_KIND.ELLIPSOID,
-      reliefDepth: 26, halfSize: [64, 28], rimColor: RIM_COLOR, shadowTint: SHADOW_TINT,
-    });
-    this.torso = makePart('torso', 20, 20, RELIEF_KIND.ELLIPSOID, TORSO_DEPTH);
-
-    const [, , tsw, tsh, tax, tay] = nailongParts.torso;
-    const makeCuff = (side: Side): ArtSpritePart3D => {
-      const c = new ArtSpritePart3D({
-        map: this.cuffTex[side], segX: 20, segY: 20, reliefKind: RELIEF_KIND.ELLIPSOID,
-        reliefDepth: TORSO_DEPTH, halfSize: [tsw * 0.25, tsh * 0.25], rimColor: RIM_COLOR, shadowTint: SHADOW_TINT,
-      });
-      c.ctrl.material.depthTest = false;
-      c.ctrl.material.depthWrite = false;
-      c.setArtRect(tax, tay, tsw * 0.5, tsh * 0.5, TORSO_PIVOT.x, TORSO_PIVOT.y, 0);
-      return c;
-    };
-    this.cuffs = { left: makeCuff('left'), right: makeCuff('right') };
-    this.bowtie = makePart('bowtie', 12, 10, RELIEF_KIND.ELLIPSOID, 12);
-
-    const [, , hw, hh, hx, hy] = nailongParts.head;
-    this.head = new ArtSpritePart3D({
-      map: this.faceDecal.texture, segX: 20, segY: 20, reliefKind: RELIEF_KIND.HEAD_SNOUT,
-      reliefDepth: 26, snoutDepth: 18, snoutCenterY: 0.56, halfSize: [hw * 0.25, hh * 0.25],
-      rimColor: RIM_COLOR, shadowTint: SHADOW_TINT,
-    });
-    this.head.setArtRect(hx, hy, hw * 0.5, hh * 0.5, NECK_PIVOT.x, NECK_PIVOT.y, 0);
-
-    this.hat = makePart('hat', 16, 16, RELIEF_KIND.CYLINDER_HAT, 28, HAT_SHADOW_TINT);
-    this.feather = makePart('feather', 10, 14, RELIEF_KIND.RIBBON_LIMB, 6);
-    this.watch = makePart('watch', 10, 12, RELIEF_KIND.ELLIPSOID, 9);
-
-    const place = (part: ArtSpritePart3D, name: keyof typeof nailongParts, ox: number, oy: number): void => {
-      const [, , sw, sh, ax, ay] = nailongParts[name];
-      part.setArtRect(ax, ay, sw * 0.5, sh * 0.5, ox, oy, 0);
-    };
-    place(this.tail, 'tail', TAIL_PIN.x, TAIL_PIN.y);
-    this.neckBridge.setArtRect(186, 208, 128, 56, TORSO_PIVOT.x, TORSO_PIVOT.y, 0);
-    place(this.torso, 'torso', TORSO_PIVOT.x, TORSO_PIVOT.y);
-    place(this.bowtie, 'bowtie', BOWTIE_PIN.x, BOWTIE_PIN.y);
-    place(this.hat, 'hat', HAT_PIVOT.x, HAT_PIVOT.y);
-    place(this.feather, 'feather', FEATHER_PIN.x, FEATHER_PIN.y);
-    place(this.watch, 'watch', WATCH_PIN.x, WATCH_PIN.y);
-
-    for (const side of ['left', 'right'] as const) {
-      this.hipGroups[side].rotation.order = 'YXZ';
-      this.hipGroups[side].add(side === 'left' ? this.legLeft.mesh : this.legRight.mesh);
-      this.pelvisGroup.add(this.hipGroups[side]);
-    }
-    this.tailPivotGroup.add(this.tail.mesh);
-    this.bowtieGroup.add(this.bowtie.mesh);
-    this.torsoScaleGroup.add(this.neckBridge.mesh, this.torso.mesh, this.cuffs.left.mesh, this.cuffs.right.mesh);
-    this.torsoRigGroup.rotation.order = 'YXZ';
-    this.torsoRigGroup.add(this.tailPivotGroup, this.torsoScaleGroup, this.bowtieGroup);
-
-    this.fgTorsoRigGroup.rotation.order = 'YXZ';
-    this.fgTorsoRigGroup.add(this.fgTorsoScaleGroup);
-    this.stage.fgRoot.add(this.fgTorsoRigGroup);
-
-    this.featherPivotGroup.add(this.feather.mesh);
-    this.watchPivotGroup.add(this.watch.mesh);
-    this.hatGroup.add(this.featherPivotGroup, this.hat.mesh, this.watchPivotGroup);
-    this.headGroup.rotation.order = 'YXZ';
-    this.headGroup.add(this.head.mesh, this.hatGroup);
-
-    this.arms3d = { left: new PlushArmTube3D(), right: new PlushArmTube3D() };
-    for (const side of ['left', 'right'] as const) {
-      this.arms3d[side].group.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (mesh.isMesh && mesh.material instanceof THREE.ShaderMaterial) {
-          mesh.material.uniforms.uShadowTint?.value.set(SHADOW_TINT);
-        }
-      });
-      this.stage.bodyRoot.add(this.arms3d[side].group);
-    }
-
-    this.stage.bodyRoot.add(this.pelvisGroup, this.torsoRigGroup, this.headGroup);
-    this.allParts = [
-      this.legLeft, this.legRight, this.tail, this.neckBridge, this.torso,
-      this.cuffs.left, this.cuffs.right, this.bowtie, this.head, this.hat, this.feather, this.watch,
+    // 7-bone hierarchy: 0 pelvis -> 1 torso -> (2 head, 3 leftArm, 4 rightArm) & 0 -> (5 leftLeg, 6 rightLeg)
+    this.bones = [
+      { name: 'pelvis', parent: -1, pivotX: 250, pivotY: 432 },
+      { name: 'torso', parent: 0, pivotX: 250, pivotY: 344 },
+      { name: 'head', parent: 1, pivotX: 250, pivotY: a.neckY },
+      { name: 'leftArm', parent: 1, pivotX: a.leftShoulder.x, pivotY: a.leftShoulder.y },
+      { name: 'rightArm', parent: 1, pivotX: a.rightShoulder.x, pivotY: a.rightShoulder.y },
+      { name: 'leftLeg', parent: 0, pivotX: 210, pivotY: a.legSplitY },
+      { name: 'rightLeg', parent: 0, pivotX: 290, pivotY: a.legSplitY },
     ];
+    this.poses = this.bones.map(() => createBonePose());
+
+    const armCapsuleWeight = (
+      artX: number, artY: number,
+      sh: { x: number; y: number }, paw: { x: number; y: number },
+    ): number => {
+      const ax = paw.x - sh.x, ay = paw.y - sh.y;
+      const len = Math.hypot(ax, ay) || 1;
+      const ux = ax / len, uy = ay / len;
+      const dx = artX - sh.x, dy = artY - sh.y;
+      const along = dx * ux + dy * uy;
+      const perp = Math.abs(dx * uy - dy * ux);
+      const maxPerp = this.classic ? 27 : 24;
+      return smoothstep(-5, 14, along)
+        * smoothstep(len + 38, len + 22, along)
+        * smoothstep(maxPerp + 6, maxPerp - 6, perp);
+    };
+
+    const sampleWeights = (artX: number, artY: number): readonly number[] => {
+      // Smooth neck blend: 1.0 rigid head above neckY-16, fading cleanly into torso over 32px
+      const headW = smoothstep(a.neckY + 14, a.neckY - 16, artY);
+
+      // Exact arm-capsule weighting excludes belly hips and tail so raising arms never pulls flanks
+      const leftArmW = armCapsuleWeight(artX, artY, a.leftShoulder, a.leftRestPaw) * (1 - headW);
+      const rightArmW = armCapsuleWeight(artX, artY, a.rightShoulder, a.rightRestPaw) * (1 - headW);
+
+      // Smooth hip-to-foot blend split cleanly across centerline x=250
+      const legBand = smoothstep(a.legSplitY - 12, a.legSplitY + 20, artY);
+      const leftSide = smoothstep(256, 244, artX);
+      const leftLegW = legBand * leftSide;
+      const rightLegW = legBand * (1 - leftSide);
+
+      const used = Math.min(1, headW + leftArmW + rightArmW + leftLegW + rightLegW);
+      const torsoW = (1 - used) * smoothstep(a.legSplitY + 18, a.legSplitY - 14, artY);
+      const pelvisW = Math.max(0, 1 - used - torsoW);
+      return [pelvisW, torsoW, headW, leftArmW, rightArmW, leftLegW, rightLegW];
+    };
+
+    const sampleFgMask = (artX: number, artY: number): number => {
+      // Softly mask only the paw tips so they can appear over the 3D keyboard when typing
+      const armBandY = smoothstep(240, 260, artY) * smoothstep(374, 350, artY);
+      const dL = Math.hypot(artX - a.leftRestPaw.x, artY - a.leftRestPaw.y);
+      const dR = Math.hypot(artX - a.rightRestPaw.x, artY - a.rightRestPaw.y);
+      return Math.max(smoothstep(34, 18, dL), smoothstep(34, 18, dR)) * armBandY;
+    };
+
+    this.skinned = new SkinnedArtMesh3D({
+      map: this.liveTex,
+      artRect: NAILONG_UNIFIED_RECT,
+      segX: 48,
+      segY: 56,
+      bones: this.bones,
+      sampleWeights,
+      sampleFgMask,
+      reliefDepth: 22 * FLAT.relief,
+      rimColor: RIM_COLOR,
+      shadowTint: SHADOW_TINT,
+    });
+    this.stage.bodyRoot.add(this.skinned.mesh);
+    this.stage.fgRoot.add(this.skinned.fgMesh);
   }
 
-  private sampleTorsoWorld(
-    ax: number, ay: number, extraZ: number, focal: number, midY: number,
-    sx: number, sy: number, sz: number, cyaw: number, syaw: number, cl: number, sl: number,
-    out: THREE.Vector3,
-  ): void {
-    const [, , tsw, tsh, tax, tay] = nailongParts.torso;
-    const hw = tsw * 0.25, hh = tsh * 0.25, cx = tax + hw, cy = tay + hh;
-    const u = clamp((ax - cx) / hw, -1, 1), v = clamp((ay - tay) / (tsh * 0.5), 0, 1);
-    const surfZ = TORSO_DEPTH * Math.sqrt(Math.max(0, 1 - 0.84 * u * u)) * (0.4 + 0.6 * Math.sin(Math.PI * v));
-    const rest = (focal - surfZ) / focal;
-    const px = ((cx - TORSO_PIVOT.x) + (ax - cx) * rest) * sx;
-    const py = ((TORSO_PIVOT.y - cy) + (cy - ay) * rest) * sy;
-    const pz = (surfZ + extraZ) * sz;
-    const x1 = px * cl + py * sl, y1 = -px * sl + py * cl;
-    out.set(x1 * cyaw + pz * syaw, y1 + (midY - TORSO_PIVOT.y), -x1 * syaw + pz * cyaw);
-  }
-
-  /** Synchronizes 3D curved mesh transforms, springs, conformal face decal, and plush tube arms. */
+  /** Synchronizes flat-space 7-bone skeletal pose and dirty-throttled face expression overlay. */
   public syncPose(p: NailongPoseInput): void {
     this.stage.syncViewport(p.logicalW, p.logicalH, p.bodyShiftX, p.bodyShiftY);
-    const focal = this.stage.focalLength, midY = this.stage.artMidY;
-    for (const part of this.allParts) part.ctrl.material.uniforms.uFocal.value = focal;
 
-    const bodyYaw = Math.tanh((p.motion.yaw * 0.92 + p.gazeX * 0.032 + p.idleSway * 0.035) / 0.42) * 0.42;
-    const headYaw = Math.tanh((bodyYaw * 1.06 + p.gazeX * 0.048 - p.shy * 0.12 + p.huff * 0.09) / 0.45) * 0.45;
-    const headPitch = clamp(p.gazeY * 0.042 + p.headNod * 0.011 + p.bowed * 0.22 + p.privacyBow * 0.18, -0.2, 0.26);
-    const lean = p.motion.lean * 0.65 + p.idleSway * 0.022 + p.gazeX * 0.003;
-    const headRoll = lean + clamp(p.headTilt, -0.14, 0.14);
+    const bodyYaw = flatYaw(p.motion.yaw * 0.85 + p.gazeX * 0.03 + p.idleSway * 0.03, FLAT.bodyYaw);
+    const bodyPitch = flatPitch(p.gazeY * 0.03 + p.headNod * 0.008 + p.bowed * 0.14 + p.privacyBow * 0.12);
+    const lean = clamp(p.motion.lean * 0.58 + p.idleSway * 0.022 + p.gazeX * 0.003, -0.16, 0.16);
+    const headTilt = clamp(p.headTilt, -0.16, 0.16);
+    const squash = clamp(p.squashValue * 0.065, -0.08, 0.09);
 
-    const squash = clamp(p.squashValue * 0.075, -0.09, 0.11);
-    const sx = 1 + squash + p.breath * 0.014;
-    const sy = 1 - squash * 0.9 - p.breath * 0.01;
-    const sz = 1 + squash * 0.06;
+    // 0) Pelvis: grounded squash & breathing bounce
+    const pelvis = this.poses[0];
+    pelvis.rot = 0;
+    pelvis.tx = 0;
+    pelvis.ty = 0;
+    pelvis.scaleX = 1 + squash + p.breath * 0.012;
+    pelvis.scaleY = 1 - squash * 0.85 - p.breath * 0.01;
+    pelvis.z = 0;
 
-    // 1) Independent grounded pelvis legs (decoupled from torso lean & squash)
-    this.pelvisGroup.position.set(0, midY - 342, 0);
-    const pelvisYaw = bodyYaw * 0.45;
-    const legZ = { left: 0, right: 0 };
+    // 1) Torso: upper-body dance sway & lean
+    const torso = this.poses[1];
+    torso.rot = lean;
+    torso.tx = p.idleSway * 1.6;
+    torso.ty = p.bowed * 3.5;
+    torso.scaleX = 1;
+    torso.scaleY = 1;
+    torso.z = 0;
+
+    // 2) Head: tilt + nod smoothly blended across neck weights (zero tearing)
+    const head = this.poses[2];
+    head.rot = headTilt + clamp(p.hatTilt * 0.25, -0.06, 0.06);
+    head.tx = clamp(p.gazeX * 0.75, -4, 4);
+    head.ty = clamp(p.headNod * 0.55 + p.bowed * 5 + p.privacyBow * 4 - p.hatLift * 0.2, -5, 9);
+    head.scaleX = 1;
+    head.scaleY = 1;
+    head.z = 2 * FLAT.z;
+
+    // 3 & 4) Left & Right Arms: whole sleeve + forearm + paw rotates cleanly from shoulder pivot
+    const a = this.anchors;
+    for (const side of ['left', 'right'] as const) {
+      const left = side === 'left';
+      const armIn = p.arms[side];
+      const bone = this.poses[left ? 3 : 4];
+      const pivot = left ? a.leftShoulder : a.rightShoulder;
+      const restPaw = left ? a.leftRestPaw : a.rightRestPaw;
+      const restLen = Math.hypot(restPaw.x - pivot.x, restPaw.y - pivot.y) || 84;
+
+      const dx = armIn.tipX - pivot.x;
+      const dyUp = pivot.y - armIn.tipY;
+      const dist = Math.hypot(dx, dyUp);
+      const rawDelta = dist > 4
+        ? sleeveRotation(pivot, restPaw, dx / dist, dyUp / dist)
+        : 0;
+      // Keep arm swings in-plane and anatomical so shoulder skinning stays silky smooth without armpit fold
+      const delta = left ? clamp(rawDelta, -0.52, 1.58) : clamp(rawDelta, -1.58, 0.52);
+      const lenScale = clamp(dist / restLen, 0.92, 1.08);
+
+      bone.rot = delta - lean * 0.5;
+      bone.tx = 0;
+      bone.ty = 0;
+      bone.scaleX = lenScale;
+      bone.scaleY = lenScale;
+      bone.z = clamp(armIn.depthZ * 0.6, -8, 16) * FLAT.z;
+    }
+
+    // 5 & 6) Left & Right Legs: step lift, toe-tap & drag dangle fused to lower belly
     for (const side of ['left', 'right'] as const) {
       const left = side === 'left', sign = left ? -1 : 1;
+      const bone = this.poses[left ? 5 : 6];
       const projFoot = project(p.motion[side]);
-      const lift = clamp((680 - projFoot.y) * 0.45, -18, 44);
-      const stepX = clamp((projFoot.x - (left ? 257 : 301)) * 0.45, -26, 26);
-      const footZ = clamp(p.motion[side].z * 0.88, -18, 42);
-      const dragDangle = p.dragLift * Math.sin(p.now * 0.009 + (left ? 0 : 1.4)) * 0.18;
+      const lift = clamp((680 - projFoot.y) * 0.32, -8, 22);
+      const stepX = clamp((projFoot.x - (left ? 257 : 301)) * 0.3, -14, 14);
+      const dragDangle = p.dragLift * Math.sin(p.now * 0.009 + (left ? 0 : 1.4)) * 0.14;
       const tapPhase = clamp((((p.now + (left ? 0 : 3200)) % 7600) - 6900) / 700, 0, 1);
-      const toeTap = Math.sin(tapPhase * Math.PI) * (1 - Math.max(p.working, p.bowed)) * 6;
+      const toeTap = Math.sin(tapPhase * Math.PI) * (1 - Math.max(p.working, p.bowed)) * 4.5;
 
-      const hipX = sign * 40 * Math.cos(pelvisYaw) + stepX;
-      const hipY = lift * 0.65 + toeTap * 0.5;
-      const hipZ = -sign * 14 * Math.sin(pelvisYaw) + footZ * 0.72;
-      legZ[side] = hipZ;
-
-      const legRoll = (left ? 0.08 : -0.08) + dragDangle + sign * lift * 0.008;
-      const legPitch = clamp(-footZ * 0.009, -0.34, 0.14);
-      this.hipGroups[side].position.set(hipX, hipY, hipZ);
-      this.hipGroups[side].rotation.set(legPitch, pelvisYaw * 0.75, -legRoll);
-      const legPart = left ? this.legLeft : this.legRight;
-      legPart.setPose(0, 0, 0, 16, { mirrorU: left, tipShift: stepX * 0.24 + dragDangle * 10 });
-      legPart.ctrl.setPoseHint(pelvisYaw * 0.75, legPitch);
+      bone.rot = dragDangle + sign * lift * 0.006;
+      bone.tx = stepX * 0.65;
+      bone.ty = -(lift * 0.55 + toeTap * 0.45);
+      bone.scaleX = 1;
+      bone.scaleY = 1;
+      bone.z = clamp(p.motion[side].z * 0.4, -6, 12) * FLAT.z;
     }
-    const leftInFront = legZ.left >= legZ.right;
-    this.legLeft.mesh.renderOrder = leftInFront ? 18 : 14;
-    this.legRight.mesh.renderOrder = leftInFront ? 14 : 18;
-    this.legLeft.ctrl.setDeform({ depthShade: leftInFront ? 0 : clamp((legZ.right - legZ.left) * 0.018, 0, 0.34) });
-    this.legRight.ctrl.setDeform({ depthShade: leftInFront ? clamp((legZ.left - legZ.right) * 0.018, 0, 0.34) : 0 });
 
-    // 2) Flexible dino tail + unified pivot-scaled torso & collar throat shield + bowtie
-    this.torsoRigGroup.position.set(0, midY - TORSO_PIVOT.y, TORSO_PIVOT.z);
-    this.torsoRigGroup.rotation.set(0, bodyYaw, -lean);
-    this.torsoScaleGroup.scale.set(sx, sy, sz);
-    this.fgTorsoRigGroup.position.copy(this.torsoRigGroup.position);
-    this.fgTorsoRigGroup.rotation.copy(this.torsoRigGroup.rotation);
-    this.fgTorsoScaleGroup.scale.set(sx, sy, sz);
-
-    this.tailPivotGroup.position.set(TAIL_PIN.x - TORSO_PIVOT.x, TORSO_PIVOT.y - TAIL_PIN.y, TAIL_PIN.z);
-    this.tailPivotGroup.scale.setScalar((focal - TAIL_PIN.z) / focal);
-    this.tailPivotGroup.rotation.set(0, -bodyYaw * 0.16, -p.tailAngle);
-    this.tail.setPose(0, 0, 0, 12, {
-      midShift: p.tailAngle * 9, tipShift: p.tailAngle * 20, waveAmp: 2.2, wavePhase: p.now * 0.0058, depthShade: 0.14,
-    });
-    this.tail.ctrl.setPoseHint(bodyYaw, 0);
-
-    this.neckBridge.setPose(0, 0, 0, 33);
-    this.neckBridge.ctrl.setPoseHint(bodyYaw, headPitch * 0.25);
-    this.torso.setPose(0, 0, 0, 35);
-    this.torso.ctrl.setPoseHint(bodyYaw, headPitch * 0.25);
-
-    const btRest = (focal - BOWTIE_PIN.z) / focal;
-    this.bowtieGroup.position.set(0, (TORSO_PIVOT.y - BOWTIE_PIN.y) * sy, BOWTIE_PIN.z * sz);
-    this.bowtieGroup.scale.set(btRest * (1 + p.bowtieWave * 0.1), btRest * (1 - p.bowtieWave * 0.07), 1);
-    this.bowtie.setPose(0, 0, p.bowtieWave * 0.32, 48);
-    this.bowtie.ctrl.setPoseHint(bodyYaw, headPitch * 0.3);
-
-    // 3) Collar-locked spherical head + +18px snout bulge + conformal face decal
-    const neckLocalY = (TORSO_PIVOT.y - NECK_PIVOT.y) * sy;
-    const cyaw = Math.cos(bodyYaw), syaw = Math.sin(bodyYaw);
-    const cl = Math.cos(lean), sl = Math.sin(lean);
-    const nx1 = neckLocalY * sl, ny1 = neckLocalY * cl;
-    const headZ = -nx1 * syaw + NECK_PIVOT.z * cyaw;
-    const headFocal = Math.max(240, focal - headZ);
-
-    this.headGroup.position.set(nx1 * cyaw + NECK_PIVOT.z * syaw, ny1 + (midY - TORSO_PIVOT.y), headZ);
-    this.headGroup.rotation.set(headPitch, headYaw, -headRoll);
-    this.headGroup.scale.setScalar(headFocal / focal);
-    for (const hp of [this.head, this.hat, this.feather, this.watch]) hp.ctrl.material.uniforms.uFocal.value = headFocal;
-
-    this.updateFaceDecal(p);
-    this.head.setPose(0, 0, 0, 34);
-    this.head.ctrl.setPoseHint(headYaw, headPitch);
-
-    // 4) Cylindrical Mad Hatter top hat + dual-spring white feather + brass pocket watch
-    this.hatGroup.position.set(HAT_PIVOT.x - NECK_PIVOT.x, NECK_PIVOT.y - HAT_PIVOT.y - p.hatLift, 0);
-    this.hatGroup.rotation.set(0, 0, -p.hatTilt);
-    this.hat.setPose(0, 0, 0, 54);
-    this.hat.ctrl.setPoseHint(headYaw, headPitch);
-
-    const fMid = this.featherMidSpring.step(p.featherTarget * 0.52, p.dt, 92, 8.2);
-    const fTip = this.featherTipSpring.step(p.featherTarget, p.dt, 54, 5.2);
-    this.featherPivotGroup.position.set(FEATHER_PIN.x - HAT_PIVOT.x, HAT_PIVOT.y - FEATHER_PIN.y, -14);
-    this.featherPivotGroup.scale.setScalar((headFocal + 14) / headFocal);
-    this.featherPivotGroup.rotation.set(0, 0, -(0.22 + fMid * 0.008));
-    this.feather.setPose(0, 0, 0, 50, {
-      midShift: fMid * 0.42, tipShift: fTip * 0.85, waveAmp: 2.1, wavePhase: p.now * 0.0046, flare: 0.04, depthShade: 0.1,
-    });
-    this.feather.ctrl.setPoseHint(headYaw, headPitch);
-
-    this.watchPivotGroup.position.set(WATCH_PIN.x - HAT_PIVOT.x, HAT_PIVOT.y - WATCH_PIN.y, 18);
-    this.watchPivotGroup.scale.setScalar((headFocal - 18) / headFocal);
-    this.watchPivotGroup.rotation.set(0, 0, -p.watchAngle);
-    this.watch.setPose(0, 0, 0, 56);
-    this.watch.ctrl.setPoseHint(headYaw, headPitch);
-
-    // 5) Flicker-free 3D cubic-Bezier plush arms emerging from 3D sleeve cuff sockets
-    this.hasForegroundArms = false;
-    for (const side of ['left', 'right'] as const) {
-      const sign = side === 'left' ? -1 : 1;
-      const armIn = p.arms[side];
-      const tube = this.arms3d[side];
-      const cuff = this.cuffs[side];
-      const targetArmParent = armIn.overDesk ? this.stage.fgRoot : this.stage.bodyRoot;
-      const targetCuffParent = armIn.overDesk ? this.fgTorsoScaleGroup : this.torsoScaleGroup;
-      if (tube.group.parent !== targetArmParent) targetArmParent.add(tube.group);
-      if (cuff.mesh.parent !== targetCuffParent) targetCuffParent.add(cuff.mesh);
-      if (armIn.overDesk) this.hasForegroundArms = true;
-
-      const sock = SLEEVE_SOCKET[side], mouth = SLEEVE_MOUTH[side];
-      this.sampleTorsoWorld(sock.x, sock.y, -2, focal, midY, sx, sy, sz, cyaw, syaw, cl, sl, this.armStart);
-      this.sampleTorsoWorld(mouth.x, mouth.y, 6, focal, midY, sx, sy, sz, cyaw, syaw, cl, sl, this.armExit);
-
-      const rawX = armIn.tipX - ART_CENTER, rawY = midY - armIn.tipY;
-      const tipZ = armIn.device ? mix(this.armExit.z + 6, armIn.depthZ, armIn.reach) : armIn.depthZ;
-      const ray = armIn.device ? (focal - tipZ) / focal : 1;
-      const endX = armIn.device ? (rawX + p.bodyShiftX) * ray - p.bodyShiftX : rawX;
-      const endY = armIn.device ? (rawY - p.bodyShiftY) * ray + p.bodyShiftY : rawY;
-
-      const dx = endX - this.armStart.x, dy = endY - this.armStart.y, dz = tipZ - this.armStart.z;
-      const len = Math.hypot(dx, dy, dz);
-      const k = len > 112 ? 112 / len : 1;
-      this.armEnd.set(this.armStart.x + dx * k, this.armStart.y + dy * k, this.armStart.z + dz * k);
-
-      this.armCtrl.set(
-        mix(this.armExit.x, this.armEnd.x, 0.45) + sign * 12,
-        mix(this.armExit.y, this.armEnd.y, 0.48) - 6,
-        mix(this.armExit.z, this.armEnd.z, 0.55) + 10,
-      );
-
-      const order = p.privacyMode ? 62 : 58;
-      const farShade = clamp((side === 'right' ? bodyYaw : -bodyYaw) * 0.42, 0, 0.16);
-      cuff.setPose(0, 0, 0, order);
-      cuff.ctrl.setPoseHint(bodyYaw, headPitch * 0.25);
-      tube.updateCurve(this.armStart, this.armCtrl, this.armEnd, 11.8, 11.4, order, farShade, this.armExit);
-    }
+    this.hasForegroundArms = p.arms.left.overDesk || p.arms.right.overDesk;
+    this.updateFaceTexture(p);
+    this.skinned.syncBones(
+      this.poses,
+      ART_CENTER,
+      this.stage.artMidY,
+      this.stage.focalLength,
+      bodyYaw,
+      bodyPitch,
+      p.arms.left.overDesk,
+      p.arms.right.overDesk,
+    );
   }
 
-  private updateFaceDecal(p: NailongPoseInput): void {
+  private updateFaceTexture(p: NailongPoseInput): void {
+    if (!this.liveCtx) return;
     const blush = Math.max(p.shy, p.petAmount * 0.75, p.cheering * 0.55, p.openLaugh * 0.45);
     const sig = `${qInt(p.gazeX, 25)}|${qInt(p.gazeY, 25)}|${qInt(p.eyeClosure, 40)}|${qInt(p.surprisedFace, 30)}|${qInt(p.cheering, 30)}|${qInt(p.openLaugh, 30)}|${qInt(p.huff, 30)}|${qInt(p.startled, 30)}|${qInt(p.yawn, 30)}|${qInt(blush, 25)}|${qInt(p.sparkleLagX, 20)}|${qInt(p.sparkleLagY, 20)}|${Math.floor(p.now * 0.018) % 24}`;
-    this.faceDecal.update(sig, (ctx, w, h) => paintNailongFaceDecal(ctx, w, h, this.atlas, p));
+    if (sig === this.lastFaceSig) return;
+    this.lastFaceSig = sig;
+    paintNailongUnifiedFace(this.liveCtx, this.baseCanvas, p);
+    this.liveTex.needsUpdate = true;
   }
 
-  /** Renders the background 3D character pass directly into the logical 2D canvas viewport. */
+  /** Renders the unified single-mesh character pass directly into the logical 2D canvas viewport. */
   public renderBody(renderer: THREE.WebGLRenderer, ctx: CanvasRenderingContext2D, w: number, h: number): boolean {
     return this.stage.renderPass(renderer, ctx, false, w, h);
   }
 
-  /** Renders over-desk 3D plush arms on top of the 3D keyboard/mouse deck when active. */
+  /** Renders soft paw-tip overlay pass on top of the 3D keyboard/mouse deck when hands are over desk. */
   public renderForeground(renderer: THREE.WebGLRenderer, ctx: CanvasRenderingContext2D, w: number, h: number): boolean {
     return !this.hasForegroundArms || this.stage.renderPass(renderer, ctx, true, w, h);
   }
 
-  /** Releases all WebGL geometries, shaders, and offscreen textures. */
+  /** Releases WebGL geometry, shaders, and offscreen texture. */
   public dispose(): void {
-    for (const part of this.allParts) part.dispose();
-    this.arms3d.left.dispose();
-    this.arms3d.right.dispose();
-    this.faceDecal.dispose();
-    this.atlasTex.dispose();
-    this.neckTex.dispose();
-    this.cuffTex.left.dispose();
-    this.cuffTex.right.dispose();
+    this.skinned.dispose();
+    this.liveTex.dispose();
+    this.baseCanvas.width = 1;
+    this.baseCanvas.height = 1;
+    this.liveCanvas.width = 1;
+    this.liveCanvas.height = 1;
   }
 }

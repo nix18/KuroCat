@@ -16,6 +16,8 @@ let reliefMod;
 let rigMod;
 let stageMod;
 let motionMod;
+let flatMod;
+let skinnedMod;
 
 function assertFinitePoint3(pt, label) {
   assert.ok(Number.isFinite(pt.x), `${label}.x 应为有限数，实际为 ${pt.x}`);
@@ -42,6 +44,8 @@ before(async () => {
       path.join(projectRoot, 'src/rosewatchRig.ts'),
       path.join(projectRoot, 'src/standingArtMesh3d.ts'),
       path.join(projectRoot, 'src/rosewatchMotion.ts'),
+      path.join(projectRoot, 'src/standingFlatSpace.ts'),
+      path.join(projectRoot, 'src/standingSkinnedMesh3d.ts'),
     ],
     outdir: tmpDir,
     bundle: true,
@@ -67,6 +71,8 @@ before(async () => {
   rigMod = await import(pathToFileURL(path.join(tmpDir, 'rosewatchRig.mjs')).href);
   stageMod = await import(pathToFileURL(path.join(tmpDir, 'standingArtMesh3d.mjs')).href);
   motionMod = await import(pathToFileURL(path.join(tmpDir, 'rosewatchMotion.mjs')).href);
+  flatMod = await import(pathToFileURL(path.join(tmpDir, 'standingFlatSpace.mjs')).href);
+  skinnedMod = await import(pathToFileURL(path.join(tmpDir, 'standingSkinnedMesh3d.mjs')).href);
 });
 
 after(() => {
@@ -1076,5 +1082,95 @@ describe('src/rosewatchMotion.ts', () => {
       const solvedDrag = solveArm(side, dragArm);
       assertFinitePoint3(solvedDrag.end, `dragArm.${side}.end`);
     }
+  });
+});
+
+describe('src/standingFlatSpace.ts', () => {
+  it('flatYaw 在小角度近似线性、在大角度饱和于 ±max 且单调奇对称；flatPitch 硬限幅', () => {
+    const { FLAT, flatYaw, flatPitch } = flatMod;
+    assert.ok(Math.abs(flatYaw(0.02, FLAT.bodyYaw) - 0.02) < 1e-3, '小角度应近似线性');
+    for (const raw of [0.3, 0.8, 3, 100]) {
+      assert.ok(Math.abs(flatYaw(raw, FLAT.bodyYaw)) <= FLAT.bodyYaw + 1e-9, `body yaw(${raw}) 不得超过 ${FLAT.bodyYaw}`);
+      assert.ok(Math.abs(flatYaw(raw, FLAT.headYaw)) <= FLAT.headYaw + 1e-9, `head yaw(${raw}) 不得超过 ${FLAT.headYaw}`);
+      assert.equal(flatYaw(-raw, FLAT.bodyYaw), -flatYaw(raw, FLAT.bodyYaw), '应关于零点奇对称');
+    }
+    assert.ok(flatYaw(0.2, FLAT.bodyYaw) < flatYaw(0.4, FLAT.bodyYaw), '应单调递增');
+    assert.equal(flatPitch(5), FLAT.pitch);
+    assert.equal(flatPitch(-5), -FLAT.pitch);
+    assert.equal(flatPitch(0.03), 0.03);
+    assert.ok(FLAT.relief < 1 && FLAT.z < 1, '浮雕与 Z 位移应被压缩');
+  });
+
+  it('sleeveRotation 使衣袖静止轴线旋转后严格指向手臂方向（袖管与小臂同轴，不穿模）', () => {
+    const { sleeveRotation } = flatMod;
+    const pivot = { x: 160, y: 268 };
+    const restMouth = { x: 139, y: 289 };
+    const rest = { x: restMouth.x - pivot.x, y: restMouth.y - pivot.y };
+    const dirs = [[-1, -1], [-1, 0.2], [0, 1], [1, 0.4], [1, -1], [0.1, -1], [-0.3, 1]];
+    for (const [dx, dyUp] of dirs) {
+      const delta = sleeveRotation(pivot, restMouth, dx, dyUp);
+      assert.ok(delta >= -Math.PI && delta <= Math.PI, `delta 应落在 [-π, π]，实际 ${delta}`);
+      // 屏幕坐标系 (Y 向下) 顺时针旋转 delta
+      const rx = rest.x * Math.cos(delta) - rest.y * Math.sin(delta);
+      const ry = rest.x * Math.sin(delta) + rest.y * Math.cos(delta);
+      const len = Math.hypot(rx, ry), want = Math.hypot(dx, dyUp);
+      assert.ok(Math.abs(rx / len - dx / want) < 1e-9 && Math.abs(ry / len - -dyUp / want) < 1e-9, `旋转后轴线应指向 (${dx}, ${dyUp})`);
+    }
+    // 目标方向恰为静止轴线时无需旋转
+    assert.ok(Math.abs(sleeveRotation(pivot, restMouth, rest.x, -rest.y)) < 1e-9);
+  });
+
+  it('torsoOffset 对偏航封顶 ±0.16，使头/肩偏移与扁平躯干保持连接', () => {
+    const { torsoOffset, getRosewatchMotion } = motionMod;
+    const base = getRosewatchMotion('stand', 0);
+    const small = torsoOffset(278, 172, { ...base, yaw: 0.16, lean: 0 });
+    const huge = torsoOffset(278, 172, { ...base, yaw: 0.9, lean: 0 });
+    assert.deepEqual(huge, small, '超过上限的偏航不应继续增加肩颈偏移');
+    assert.ok(Math.abs(huge.x) < 4.5, `颈部偏移应被压缩在数像素内，实际 ${huge.x}`);
+  });
+});
+
+describe('src/standingSkinnedMesh3d.ts', () => {
+  it('SkinnedArtMesh3D 顶点骨骼权重严格归一化为 1.0，零姿态下恒等映射，父子骨骼层级旋转精确叠加', () => {
+    const { SkinnedArtMesh3D } = skinnedMod;
+    const bones = [
+      { name: 'torso', parent: -1, pivotX: 250, pivotY: 340 },
+      { name: 'head', parent: 0, pivotX: 250, pivotY: 224 },
+      { name: 'leftArm', parent: 0, pivotX: 164, pivotY: 268 },
+    ];
+    const rig = new SkinnedArtMesh3D({
+      map: new THREE.Texture(),
+      artRect: [40, 0, 420, 460],
+      segX: 12,
+      segY: 16,
+      bones,
+      sampleWeights: (x, y) => [1, y < 224 ? 3 : 0.1, x < 164 ? 4 : 0],
+      sampleFgMask: (x) => (x < 120 ? 1 : 0),
+    });
+
+    const wgts = rig.mesh.geometry.attributes.aBoneWgt;
+    for (let i = 0; i < wgts.count; i++) {
+      const sum = wgts.getX(i) + wgts.getY(i) + wgts.getZ(i) + wgts.getW(i);
+      assert.ok(Math.abs(sum - 1) < 1e-5, `顶点 ${i} 骨骼权重和应为 1.0，实际 ${sum}`);
+    }
+
+    const identity = bones.map(() => ({ rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 }));
+    rig.syncBones(identity, 250, 230, 1400, 0, 0, false, false);
+    const idPt = rig.transformPointByBone(2, 100, 326);
+    assert.ok(Math.abs(idPt.x - 100) < 1e-5 && Math.abs(idPt.y - 326) < 1e-5, '零姿态应恒等映射');
+
+    // 父骨骼平移 (+10, -5) 且子骨骼顺时针旋转 90° (π/2)
+    const posed = [
+      { rot: 0, tx: 10, ty: -5, scaleX: 1, scaleY: 1, z: 0 },
+      { rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 },
+      { rot: Math.PI / 2, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 },
+    ];
+    rig.syncBones(posed, 250, 230, 1400, 0.1, 0.05, true, false);
+    // 左臂尖端相对枢轴 (-64, 0) 顺时针旋转 90° -> (0, -64)，叠加父平移 (+10, -5) -> (174, 199)
+    const tip = rig.transformPointByBone(2, 100, 268);
+    assert.ok(Math.abs(tip.x - 174) < 1e-4 && Math.abs(tip.y - 199) < 1e-4, `期望 (174, 199)，实际 (${tip.x}, ${tip.y})`);
+    assert.equal(rig.fgMesh.material.uniforms.uFgActive.value.x, 1);
+    assert.equal(rig.fgMesh.material.uniforms.uFgActive.value.y, 0);
+    rig.dispose();
   });
 });

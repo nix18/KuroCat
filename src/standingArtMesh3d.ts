@@ -139,6 +139,14 @@ const PLUSH_FRAG = /* glsl */ `
   }
 `;
 
+/** Optional palette overrides for `PlushArmTube3D` (defaults: charcoal paw for the Mad Hatter outfit). */
+export interface PlushArmTubeOptions {
+  rootColor?: string;
+  tipColor?: string;
+  pawColor?: string;
+  toeColor?: string;
+}
+
 /** Dynamic 3D tapered Bezier plush tube arm + sculpted 3-toe paw for Nailong. */
 export class PlushArmTube3D {
   public readonly group = new THREE.Group();
@@ -171,14 +179,14 @@ export class PlushArmTube3D {
   private readonly upScratch = new THREE.Vector3();
   private readonly rotQScratch = new THREE.Quaternion();
 
-  constructor() {
+  constructor(opts: PlushArmTubeOptions = {}) {
     const ringCount = this.tubularSegs + 1, vertCount = ringCount * this.radialSegs;
     this.positions = new Float32Array(vertCount * 3);
     this.normals = new Float32Array(vertCount * 3);
     this.colors = new Float32Array(vertCount * 3);
 
-    const cuffGold = new THREE.Color('#d89a18'), brightYellow = new THREE.Color('#f4c22d');
-    const warmGold = new THREE.Color('#e6aa22'), greyTip = new THREE.Color('#5c5e68'), tmp = new THREE.Color();
+    const cuffGold = new THREE.Color(opts.rootColor ?? '#d89a18'), brightYellow = new THREE.Color('#f4c22d');
+    const warmGold = new THREE.Color('#e6aa22'), greyTip = new THREE.Color(opts.tipColor ?? '#5c5e68'), tmp = new THREE.Color();
     for (let i = 0; i < ringCount; i++) {
       const t = i / this.tubularSegs;
       if (t < 0.24) tmp.copy(cuffGold).lerp(brightYellow, t / 0.24);
@@ -223,14 +231,14 @@ export class PlushArmTube3D {
     this.pawMat = makeMat(true);
     this.proxMesh = new THREE.Mesh(this.proxGeo, this.proxMat);
     this.distMesh = new THREE.Mesh(this.distGeo, this.distMat);
-    this.colorizeSphere(this.rootCapGeo, '#d89a18');
+    this.colorizeSphere(this.rootCapGeo, opts.rootColor ?? '#d89a18');
     this.rootCapMesh = new THREE.Mesh(this.rootCapGeo, this.proxMat);
-    this.colorizeSphere(this.pawGeo, '#5a5c66');
+    this.colorizeSphere(this.pawGeo, opts.pawColor ?? '#5a5c66');
     this.pawMesh = new THREE.Mesh(this.pawGeo, this.pawMat);
     for (const m of [this.proxMesh, this.distMesh, this.rootCapMesh, this.pawMesh]) m.frustumCulled = false;
     this.group.add(this.proxMesh, this.distMesh, this.rootCapMesh, this.pawMesh);
 
-    this.colorizeSphere(this.toeGeo, '#6a6d78');
+    this.colorizeSphere(this.toeGeo, opts.toeColor ?? '#6a6d78');
     for (let k = 0; k < 3; k++) {
       const toe = new THREE.Mesh(this.toeGeo, this.pawMat);
       toe.frustumCulled = false;
@@ -249,6 +257,7 @@ export class PlushArmTube3D {
   public updateCurve(
     start: THREE.Vector3, ctrl: THREE.Vector3, end: THREE.Vector3,
     rootRadius: number, tipRadius: number, renderOrder: number, depthShade = 0, exitCtrl?: THREE.Vector3,
+    proxOrder?: number,
   ): void {
     const writeDepth = depthShade <= 0.1;
     this.proxMat.uniforms.uDepthShade.value = depthShade;
@@ -256,8 +265,9 @@ export class PlushArmTube3D {
     this.pawMat.uniforms.uDepthShade.value = depthShade;
     this.distMat.depthWrite = writeDepth;
     this.pawMat.depthWrite = writeDepth;
-    this.rootCapMesh.renderOrder = renderOrder - 1;
-    this.proxMesh.renderOrder = renderOrder - 1;
+    const pOrd = proxOrder ?? renderOrder - 1;
+    this.rootCapMesh.renderOrder = pOrd;
+    this.proxMesh.renderOrder = pOrd;
     this.distMesh.renderOrder = renderOrder + 2;
     this.pawMesh.renderOrder = renderOrder + 3;
 

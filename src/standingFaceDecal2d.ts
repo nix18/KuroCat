@@ -8,40 +8,16 @@ const mix = (a: number, b: number, t: number): number => a + (b - a) * t;
 
 /** Expression parameters for compositing Rosewatch's 2x conformal face decal. */
 export interface RosewatchFaceParams {
-  now: number;
-  gazeX: number;
-  gazeY: number;
-  liveYaw: number;
-  eyeClosure: number;
-  surprisedFace: number;
-  cheering: number;
-  bowed: number;
-  puzzled: number;
-  huff: number;
-  shy: number;
-  petAmount: number;
-  hoverWarmth: number;
-  yawn: number;
-  sparkleX: number;
-  sparkleY: number;
+  now: number; gazeX: number; gazeY: number; liveYaw: number; eyeClosure: number;
+  surprisedFace: number; cheering: number; bowed: number; puzzled: number; huff: number;
+  shy: number; petAmount: number; hoverWarmth: number; yawn: number; sparkleX: number; sparkleY: number;
 }
 
 /** Expression parameters for compositing Nailong's 2x conformal face decal. */
 export interface NailongFaceParams {
-  now: number;
-  gazeX: number;
-  gazeY: number;
-  eyeClosure: number;
-  surprisedFace: number;
-  cheering: number;
-  openLaugh: number;
-  huff: number;
-  startled: number;
-  shy: number;
-  petAmount: number;
-  yawn: number;
-  sparkleLagX: number;
-  sparkleLagY: number;
+  now: number; gazeX: number; gazeY: number; eyeClosure: number; surprisedFace: number;
+  cheering: number; openLaugh: number; huff: number; startled: number; shy: number;
+  petAmount: number; yawn: number; sparkleLagX: number; sparkleLagY: number; classicFade?: boolean;
 }
 
 /**
@@ -222,99 +198,138 @@ export function getSeamlessNailongHeadBase(atlas: HTMLImageElement): HTMLCanvasE
   return c;
 }
 
-/** Builds a 2x opaque collar-cavity plush throat shield (`artRect = [186, 208, 128, 56]`). */
-export function buildNailongNeckShieldCanvas(): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 112;
-  const ctx = c.getContext('2d');
-  if (!ctx) return c;
-  ctx.scale(2, 2);
-  ctx.translate(-186, -208);
-  ctx.beginPath();
-  ctx.moveTo(196, 210);
-  ctx.lineTo(304, 210);
-  ctx.quadraticCurveTo(311, 224, 313, 256);
-  ctx.lineTo(187, 256);
-  ctx.quadraticCurveTo(189, 224, 196, 210);
-  ctx.closePath();
+/** Shared 1x art-space bounding rect `[ax, ay, width, height]` of Nailong's single-image skeletal sheet. */
+export const NAILONG_UNIFIED_RECT = [40, 0, 420, 460] as const;
 
-  const hGrad = ctx.createLinearGradient(196, 224, 304, 224);
-  hGrad.addColorStop(0, '#ddb63c');
-  hGrad.addColorStop(0.38, '#e3ac2a');
-  hGrad.addColorStop(0.68, '#d79d21');
-  hGrad.addColorStop(1, '#b18023');
-  ctx.fillStyle = hGrad;
-  ctx.fill();
+/** Classic full-body A-pose placement inside `NAILONG_UNIFIED_RECT` (head top ~112, feet bottom ~446). */
+export const NAILONG_CLASSIC_ART_RECT = [100.3, 112.0, 299.3, 334.0] as const;
+
+/** Draws one plush forearm + 3-toed charcoal paw emerging from a Mad Hatter sleeve mouth in 1x art coords. */
+function drawMadHatterForearm(ctx: CanvasRenderingContext2D, side: 'left' | 'right'): void {
+  const left = side === 'left';
+  const sx = left ? 146 : 353.7, sy = 282;
+  const ex = left ? 100 : 399.7, ey = 326;
+  const dx = ex - sx, dy = ey - sy;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  const nx = -uy * (left ? -1 : 1), ny = ux * (left ? -1 : 1);
 
   ctx.save();
-  ctx.clip();
-  const vGrad = ctx.createLinearGradient(250, 212, 250, 256);
-  vGrad.addColorStop(0, 'rgba(255, 232, 160, 0.08)');
-  vGrad.addColorStop(0.45, 'rgba(130, 76, 12, 0)');
-  vGrad.addColorStop(1, 'rgba(112, 62, 8, 0.28)');
-  ctx.fillStyle = vGrad;
-  ctx.fillRect(186, 208, 128, 56);
+  ctx.lineCap = 'round';
+  const grad = ctx.createLinearGradient(sx + nx * 11, sy + ny * 11, sx - nx * 11, sy - ny * 11);
+  grad.addColorStop(0, '#f7d154');
+  grad.addColorStop(0.45, '#ecb322');
+  grad.addColorStop(1, '#b87612');
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = 22;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.lineTo(ex, ey);
+  ctx.stroke();
+
+  // Soft paw + 3 cute charcoal velveteen toes
+  const pawGrad = ctx.createRadialGradient(ex - 2, ey - 3, 2, ex, ey, 14);
+  pawGrad.addColorStop(0, '#787b86');
+  pawGrad.addColorStop(0.65, '#585b66');
+  pawGrad.addColorStop(1, '#3d404a');
+  ctx.fillStyle = pawGrad;
+  ctx.beginPath();
+  ctx.arc(ex, ey, 12.2, 0, Math.PI * 2);
+  ctx.fill();
+  for (let k = -1; k <= 1; k++) {
+    const tx = ex + ux * (k === 0 ? 11.2 : 9.4) + nx * (k * 6.8);
+    const ty = ey + uy * (k === 0 ? 11.2 : 9.4) + ny * (k * 6.8);
+    ctx.beginPath();
+    ctx.arc(tx, ty, 4.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
-  return c;
 }
 
 /**
- * Extracts the upper/front blue felt sleeve cuff from Nailong's `torso` atlas sprite
- * (`503x386`) with sub-pixel separation from the golden inner sleeve cavity.
+ * Builds the single continuous 2x (`840x920`) base sprite sheet for Nailong's unified skeletal mesh.
+ * - `classicFull != null`: uses the single-image clothes-free studio plush A-pose asset directly.
+ * - `classicFull == null`: composites the intact Mad Hatter outfit (legs, tail, seamless head, uncut
+ *   torso & sleeves, forearms/paws tucked inside cuff mouths, bowtie, hat, feather, pocket watch).
  */
-export function buildNailongSleeveCuffCanvas(atlas: HTMLImageElement, side: 'left' | 'right'): HTMLCanvasElement {
-  const [tsx, tsy, tsw, tsh, tax, tay] = nailongParts.torso;
+export function buildNailongUnifiedBaseCanvas(
+  atlas: HTMLImageElement,
+  classicFull: HTMLImageElement | null,
+): HTMLCanvasElement {
+  const [rx, ry, rw, rh] = NAILONG_UNIFIED_RECT;
   const c = document.createElement('canvas');
-  c.width = tsw;
-  c.height = tsh;
+  c.width = rw * 2;
+  c.height = rh * 2;
   const ctx = c.getContext('2d');
   if (!ctx) return c;
+  ctx.scale(2, 2);
+  ctx.translate(-rx, -ry);
 
-  const x0 = side === 'left' ? 0 : tsw - 102;
-  const y0 = 88, boxW = 102, boxH = 112;
-  ctx.drawImage(atlas, tsx + x0, tsy + y0, boxW, boxH, x0, y0, boxW, boxH);
-
-  const img = ctx.getImageData(x0, y0, boxW, boxH);
-  const d = img.data;
-  for (let py = 0; py < boxH; py++) {
-    const artY = tay + (y0 + py) * 0.5;
-    const t = clamp((artY - 274.8) / 27.2, 0, 1);
-    const rimLeft = artY <= 274.8 ? 124.0 : 132.2 + 16.5 * Math.pow(t, 0.72);
-    const topFade = clamp((artY - 252) / 3, 0, 1) * clamp((302.8 - artY) / 1.8, 0, 1);
-    for (let px = 0; px < boxW; px++) {
-      const idx = (py * boxW + px) * 4;
-      if (d[idx + 3] === 0) continue;
-      const artX = tax + (x0 + px) * 0.5;
-      const geom = side === 'left'
-        ? clamp((artX - rimLeft) / 1.2, 0, 1) * clamp((168.5 - artX) / 2.5, 0, 1)
-        : clamp((499.7 - rimLeft - artX) / 1.2, 0, 1) * clamp((artX - 331.2) / 2.5, 0, 1);
-      const nearMouth = side === 'left' ? artX < 151.5 : artX > 348.2;
-      const felt = nearMouth && artY >= 275.2 ? clamp((d[idx + 2] - d[idx] + 14) / 34, 0, 1) : 1;
-      d[idx + 3] = Math.round(d[idx + 3] * topFade * geom * felt);
-    }
+  if (classicFull) {
+    const [cx, cy, cw, ch] = NAILONG_CLASSIC_ART_RECT;
+    ctx.drawImage(classicFull, cx, cy, cw, ch);
+    return c;
   }
-  ctx.putImageData(img, x0, y0);
+
+  const drawPart = (name: keyof typeof nailongParts): void => {
+    const [sx, sy, sw, sh, ax, ay] = nailongParts[name];
+    ctx.drawImage(atlas, sx, sy, sw, sh, ax, ay, sw * 0.5, sh * 0.5);
+  };
+
+  // 1) Tail (lowered to right hip below right-arm capsule) + symmetric grounded legs behind the jacket hem
+  const [tSx, tSy, tSw, tSh, tAx, tAy] = nailongParts.tail;
+  ctx.drawImage(atlas, tSx, tSy, tSw, tSh, tAx, tAy + 22, tSw * 0.5, tSh * 0.5);
+  const [lsx, lsy, lsw, lsh] = nailongParts.leg;
+  const legW = lsw * 0.5, legH = lsh * 0.5;
+  ctx.save();
+  ctx.translate(210, 342);
+  ctx.scale(-1, 1);
+  ctx.drawImage(atlas, lsx, lsy, lsw, lsh, -legW * 0.5, -12, legW, legH);
+  ctx.restore();
+  ctx.drawImage(atlas, lsx, lsy, lsw, lsh, 290 - legW * 0.5, 330, legW, legH);
+
+  // 2) Seamless eyeless head seated cleanly behind the white collar
+  const [, , hsw, hsh, hx, hy] = nailongParts.head;
+  ctx.drawImage(getSeamlessNailongHeadBase(atlas), hx, hy, hsw * 0.5, hsh * 0.5);
+
+  // 3) Original uncut torso with intact blue sleeves + golden forearms emerging from cuff mouths
+  drawPart('torso');
+  drawMadHatterForearm(ctx, 'left');
+  drawMadHatterForearm(ctx, 'right');
+
+  // Re-stamp upper front sleeve cuff lips cleanly over the forearm roots so cuffs wrap around arms
+  const [tsx, tsy, tsw, tsh, tax, tay] = nailongParts.torso;
+  for (const side of ['left', 'right'] as const) {
+    const left = side === 'left';
+    ctx.save();
+    ctx.beginPath();
+    if (left) {
+      ctx.moveTo(158, 250);
+      ctx.lineTo(130, 274);
+      ctx.quadraticCurveTo(140, 286, 152, 294);
+      ctx.lineTo(164, 286);
+    } else {
+      ctx.moveTo(341.7, 250);
+      ctx.lineTo(369.7, 274);
+      ctx.quadraticCurveTo(359.7, 286, 347.7, 294);
+      ctx.lineTo(335.7, 286);
+    }
+    ctx.closePath();
+    ctx.clip();
+    ctx.drawImage(atlas, tsx, tsy, tsw, tsh, tax, tay, tsw * 0.5, tsh * 0.5);
+    ctx.restore();
+  }
+
+  // 4) Bowtie, feather, top hat, and brass pocket watch
+  drawPart('bowtie');
+  drawPart('feather');
+  drawPart('hat');
+  drawPart('watch');
   return c;
 }
 
-/**
- * Paints Nailong's 2x eyeless head sprite plus blush, emerald jewel eyes, and
- * expressive mouth onto the conformal 3D spherical + snout-bulged face decal canvas.
- */
-export function paintNailongFaceDecal(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  atlas: HTMLImageElement,
-  p: NailongFaceParams,
-): void {
-  const [, , , , hx, hy] = nailongParts.head;
-  ctx.drawImage(getSeamlessNailongHeadBase(atlas), 0, 0, w, h);
-
-  ctx.scale(2, 2);
-  ctx.translate(-hx, -hy);
-
+/** Paints Nailong's blush, emerald jewel eyes, and expressive mouth in 1x art space on any canvas. */
+export function paintNailongFaceOverlay(ctx: CanvasRenderingContext2D, p: NailongFaceParams): void {
   const blush = Math.max(p.shy, p.petAmount * 0.75, p.cheering * 0.55, p.openLaugh * 0.45);
   if (blush >= 0.04) {
     const bxOff = clamp(p.gazeX * 0.2, -1.4, 1.4), byOff = clamp(p.gazeY * 0.16, -1.2, 1.2);
@@ -444,5 +459,26 @@ export function paintNailongFaceDecal(
     ctx.quadraticCurveTo(0, 6.5 + lift, 15, -1 - lift * 0.4);
     ctx.stroke();
   }
+  ctx.restore();
+}
+
+/** Repaints only the face crop on Nailong's unified live texture canvas from the cached base sheet. */
+export function paintNailongUnifiedFace(
+  ctx: CanvasRenderingContext2D,
+  base: HTMLCanvasElement,
+  p: NailongFaceParams,
+): void {
+  const [rx, ry] = NAILONG_UNIFIED_RECT;
+  // Face crop in 1x art coords: x=[184..316], y=[142..232] -> 2x pixels
+  const fx = (184 - rx) * 2, fy = (142 - ry) * 2, fw = 132 * 2, fh = 90 * 2;
+  ctx.save();
+  ctx.clearRect(fx, fy, fw, fh);
+  ctx.drawImage(base, fx, fy, fw, fh, fx, fy, fw, fh);
+  ctx.beginPath();
+  ctx.rect(fx, fy, fw, fh);
+  ctx.clip();
+  ctx.scale(2, 2);
+  ctx.translate(-rx, -ry);
+  paintNailongFaceOverlay(ctx, p);
   ctx.restore();
 }

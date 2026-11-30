@@ -121,6 +121,7 @@ const STANDING_CHARACTER_HEAD_TOP: Record<string, { normal: [number, number, num
   // [65%/macbook, 98%, 108%]
   rosewatch: { normal: [0.082, 0.080, 0.078], peek: 0.255 },
   nailong: { normal: [0.058, 0.056, 0.054], peek: 0.255 },
+  nailong_classic: { normal: [0.215, 0.212, 0.21], peek: 0.3 },
 };
 
 /**

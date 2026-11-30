@@ -566,6 +566,17 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             accent_side_color: Some("#9e4138".to_string()),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "nailong_classic".to_string(),
+            name: "奶龙·经典原版".to_string(),
+            emoji: Some("🐲".to_string()),
+            builtin: true,
+            fur_color: "#f3be22".to_string(),
+            eye_color_top: "#33b85b".to_string(),
+            accent_color: Some("#f5c542".to_string()),
+            accent_side_color: Some("#c98a14".to_string()),
+            ..Default::default()
+        },
     ]
 }
 

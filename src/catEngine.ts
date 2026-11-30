@@ -20,7 +20,7 @@ import {
 } from './trackpad';
 import { catAudio, sampleTailYowlMouth } from './audio';
 import { drawCatEmotionMark } from './catEmotionMarks';
-import { isIllustratedBreed, isStandingCustomBreed, NAILONG_ID, ROSEWATCH_ID, resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
+import { isIllustratedBreed, isNailongFamily, isStandingCustomBreed, NAILONG_CLASSIC_ID, NAILONG_ID, ROSEWATCH_ID, resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
 import { DaFeiYuRenderer, type DaFeiYuLayout } from './dafeiyuRenderer';
 import { RosewatchRenderer, type RosewatchTouchZone } from './rosewatchRenderer';
 import { NailongRenderer } from './nailongRenderer';
@@ -40,7 +40,7 @@ import { CatNameTag2D } from './catNameTag2d';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
-export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu' | typeof ROSEWATCH_ID | typeof NAILONG_ID;
+export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu' | typeof ROSEWATCH_ID | typeof NAILONG_ID | typeof NAILONG_CLASSIC_ID;
 export {
   DEFAULT_TAIL_KEY_IDS,
   TAIL_KEY_PRESETS,
@@ -351,18 +351,18 @@ export class KuroCatEngine {
 
   private get standingAvatar(): RosewatchRenderer | NailongRenderer | null {
     if (this.catBreed === ROSEWATCH_ID) return this.rosewatch;
-    if (this.catBreed === NAILONG_ID) return this.nailong;
+    if (isNailongFamily(this.catBreed)) return this.nailong;
     return null;
   }
 
   private standingDeskY(): number {
-    if (this.catBreed === NAILONG_ID) return this.keyboardLayout === '108' ? 158 : 154;
+    if (isNailongFamily(this.catBreed)) return this.keyboardLayout === '108' ? 158 : 154;
     return this.keyboardLayout === '108' ? 232 : 224;
   }
 
   private syncStandingDeskTheme(): void {
     if (!this.rosewatchDesk) return;
-    if (this.catBreed === NAILONG_ID) {
+    if (isNailongFamily(this.catBreed)) {
       this.rosewatchDesk.setAccentColors('#f5c542', '#c95446');
     } else {
       this.rosewatchDesk.setAccentColors('#8abaff', '#f5ae62');
@@ -397,7 +397,7 @@ export class KuroCatEngine {
 
   private get spriteRenderer() {
     if (this.catBreed === ROSEWATCH_ID) return this.rosewatch;
-    if (this.catBreed === NAILONG_ID) return this.nailong;
+    if (isNailongFamily(this.catBreed)) return this.nailong;
     return this.catBreed === 'dafeiyu' ? this.dafeiyu : null;
   }
   private readonly nameTag2d = new CatNameTag2D();
@@ -1228,7 +1228,7 @@ export class KuroCatEngine {
     const isStanding = isStandingCustomBreed(this.catBreed);
     const headY = this.catTopY + 0.24 * this.catHeight;
     const pivotX = isStanding ? this.logicalW / 2 : isDafeiyu ? this.getDafeiyuPivotX() : this.catCenterX;
-    const pivotY = isStanding ? (this.catBreed === NAILONG_ID ? 132 : 112) : isDafeiyu ? 176 : headY;
+    const pivotY = isStanding ? (isNailongFamily(this.catBreed) ? 132 : 112) : isDafeiyu ? 176 : headY;
     if (p <= 0.001) {
       return { tx: 0, ty: 0, rot: 0, pivotX, pivotY };
     }
@@ -1790,11 +1790,11 @@ export class KuroCatEngine {
     }
     if (isStandingCustomBreed(this.catBreed)) {
       this.kbCenterX = this.logicalW / 2;
-      this.kbCenterY = this.catBreed === NAILONG_ID ? 288 : 220;
+      this.kbCenterY = isNailongFamily(this.catBreed) ? 288 : 220;
       this.kbWidth = this.keyboardLayout === '108' ? 226 : 194;
       this.kbHeight = this.keyboardLayout === '108' ? 58 : 49;
       this.mouseBaseX = this.kbCenterX - this.kbWidth * (this.keyboardLayout === '108' ? 0.565 : 0.60);
-      this.mouseBaseY = this.catBreed === NAILONG_ID ? 284 : 215;
+      this.mouseBaseY = isNailongFamily(this.catBreed) ? 284 : 215;
     } else if (!this.mouseVisible && !this.tabletActive) {
       this.kbCenterX = this.logicalW * 0.5;
       this.catCenterX = isBigFish ? this.logicalW * 0.5 : this.logicalW * 0.5 - 6;
@@ -1814,7 +1814,7 @@ export class KuroCatEngine {
     breedId: string,
     skin?: CatSkinConfig | null,
   ): { breed: CatBreed; customSkin: ResolvedSkin | null; species: 'cat' | 'other' } {
-    if (breedId === 'dafeiyu' || breedId === ROSEWATCH_ID || breedId === NAILONG_ID) {
+    if (breedId === 'dafeiyu' || breedId === ROSEWATCH_ID || isNailongFamily(breedId)) {
       return { breed: breedId, customSkin: null, species: 'other' };
     }
     if ((breedId === 'black' || breedId === 'ragdoll') && (!skin || skin.builtin)) {
@@ -1837,6 +1837,7 @@ export class KuroCatEngine {
     if (breedId !== this.catBreed) this.spriteRenderer?.releaseSprites();
     const resolved = this.resolveAppearance(breedId, skin);
     this.catBreed = resolved.breed;
+    this.nailong.setVariant(resolved.breed === NAILONG_CLASSIC_ID ? 'classic' : 'mad_hatter');
     this.customSkin = resolved.customSkin;
     if (isIllustratedBreed(resolved.breed)) {
       catAudio.setPurrIntensity(0);
@@ -7703,7 +7704,7 @@ export class KuroCatEngine {
       if (press > 0.14) {
         topColor = this.customSkin
           ? this.customSkin.accentColor
-          : this.catBreed === NAILONG_ID
+          : isNailongFamily(this.catBreed)
             ? '#f5c542'
             : this.catBreed === ROSEWATCH_ID
               ? '#8abaff'
@@ -7714,7 +7715,7 @@ export class KuroCatEngine {
                   : '#d2f244';
         sideColor = this.customSkin
           ? this.customSkin.accentSideColor
-          : this.catBreed === NAILONG_ID
+          : isNailongFamily(this.catBreed)
             ? '#9e4138'
             : this.catBreed === ROSEWATCH_ID
               ? '#4763a4'
@@ -7812,9 +7813,9 @@ export class KuroCatEngine {
     };
 
     const pickerAccentTop =
-      this.catBreed === NAILONG_ID ? '#f5c542' : this.catBreed === ROSEWATCH_ID ? '#8abaff' : this.catBreed === 'dafeiyu' ? '#5cc8ff' : this.catBreed === 'ragdoll' ? '#7ac7ff' : '#c8f538';
+      isNailongFamily(this.catBreed) ? '#f5c542' : this.catBreed === ROSEWATCH_ID ? '#8abaff' : this.catBreed === 'dafeiyu' ? '#5cc8ff' : this.catBreed === 'ragdoll' ? '#7ac7ff' : '#c8f538';
     const pickerAccentSide =
-      this.catBreed === NAILONG_ID ? '#9e4138' : this.catBreed === ROSEWATCH_ID ? '#4763a4' : this.catBreed === 'dafeiyu' ? '#2563eb' : this.catBreed === 'ragdoll' ? '#4690d8' : '#8cb014';
+      isNailongFamily(this.catBreed) ? '#9e4138' : this.catBreed === ROSEWATCH_ID ? '#4763a4' : this.catBreed === 'dafeiyu' ? '#2563eb' : this.catBreed === 'ragdoll' ? '#4690d8' : '#8cb014';
 
     if (!this.tailPickerActive) {
       // Cache the entire static keyboard (chassis + Gaussian shadowBlur + all 65/108 unpressed keycaps & legends)

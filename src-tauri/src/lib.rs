@@ -2306,7 +2306,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     let state = app.state::<AppState>();
     let resolved_flavor = {
         let mut s = state.settings.lock().unwrap();
-        if matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong") {
+        if matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong" | "nailong_classic") {
             state.treat_active.store(false, Ordering::Relaxed);
             return;
         }
@@ -6374,7 +6374,7 @@ fn start_hit_test_loop(
                     "98" => "98",
                     _ => "65",
                 };
-                let is_standing = matches!(s.cat_breed.as_str(), "rosewatch" | "nailong");
+                let is_standing = matches!(s.cat_breed.as_str(), "rosewatch" | "nailong" | "nailong_classic");
                 let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu" || is_standing;
                 (
                     s.click_through_locked,

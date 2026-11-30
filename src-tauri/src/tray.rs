@@ -227,7 +227,7 @@ pub fn sync_checkmarks(s: &AppSettings) {
         .ok()
         .and_then(|guard| guard.clone());
     if let Some(h) = handles {
-        let _ = h.feed_treat.set_enabled(!matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong"));
+        let _ = h.feed_treat.set_enabled(!matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong" | "nailong_classic"));
             let _ = h.click_through.set_checked(s.click_through_locked);
             let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
             let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
@@ -318,7 +318,7 @@ fn build_tray_menu(
         app,
         "feed_treat",
         t(lang, "tray.feed_treat"),
-        !matches!(initial.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong"),
+        !matches!(initial.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong" | "nailong_classic"),
         None::<&str>,
     )?;
     let toggle_show = MenuItem::with_id(app, "toggle_show", t(lang, "tray.toggle_show"), true, None::<&str>)?;
