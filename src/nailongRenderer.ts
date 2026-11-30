@@ -1,11 +1,14 @@
+import type { WebGLRenderer } from 'three';
 import type { DaFeiYuLayout } from './dafeiyuRenderer';
 import { drawCatEmotionMark, type CatEmotionMark } from './catEmotionMarks';
+import type { NailongPoseInput, NailongStage3D } from './nailong3d';
 import { nailongParts } from './nailongParts';
 import atlasUrl from './assets/nailong/parts.webp';
 import {
   getRosewatchDragMotion,
   getRosewatchMotion,
   motionPulse,
+  rosewatchActionDuration,
   rosewatchActions,
   type BodyMotion,
   type RosewatchAction,
@@ -141,7 +144,7 @@ export class NailongRenderer {
   private target: Point | null = null;
   private action: RosewatchAction | null = null;
   private actionAt = 0;
-  private idleAt = performance.now() + 7800;
+  private idleAt = performance.now() + 1200;
   private idleQueue: RosewatchAction[] = [];
   private lastIdleAction: RosewatchAction | null = null;
   private actionSide: Side = 'right';
@@ -182,6 +185,34 @@ export class NailongRenderer {
   private prevBodyX = 0;
   private breath = 0;
   private idleSway = 0;
+  private lastDt = 1 / 60;
+  private sharedRenderer: WebGLRenderer | null = null;
+  private stage3d: NailongStage3D | null = null;
+  private stage3dCtor: (new (atlas: HTMLImageElement) => NailongStage3D) | null = null;
+  private stage3dLoading = false;
+  private stage3dFailed = false;
+
+  /** Connects the shared offscreen WebGLRenderer from `RosewatchDesk3D` (or `null` for 2D fallback). */
+  public setSharedRenderer(renderer: WebGLRenderer | null): void {
+    this.sharedRenderer = renderer;
+    if (!renderer) {
+      this.stage3d?.dispose();
+      this.stage3d = null;
+      return;
+    }
+    if (this.stage3d || this.stage3dCtor || this.stage3dLoading || this.stage3dFailed) return;
+    this.stage3dLoading = true;
+    void import('./nailong3d')
+      .then(({ NailongStage3D }) => {
+        this.stage3dCtor = NailongStage3D;
+      })
+      .catch(() => {
+        this.stage3dFailed = true;
+      })
+      .finally(() => {
+        this.stage3dLoading = false;
+      });
+  }
 
   public setBodyState(state: BodyState): void {
     const now = performance.now();
@@ -221,18 +252,23 @@ export class NailongRenderer {
     this.state = state;
   }
 
+  public isAnimating(): boolean {
+    return this.action !== null || this.reaction !== null || this.pet !== null;
+  }
+
   public play(action: RosewatchAction, now: number): void {
     this.action = action;
     this.actionAt = now;
     this.actionSide = Math.random() < 0.5 ? 'left' : 'right';
-    this.idleAt = now + 8500 + Math.random() * 4400;
+    this.idleAt = now + rosewatchActionDuration(action) + 2100 + Math.random() * 1800;
     this.reaction = null;
-    if (action === 'jump' || action === 'delight') {
-      this.squashSpring.impulse(2.2);
-      this.hatLiftSpring.impulse(-28);
-    } else if (action === 'dance' || action === 'twist') {
-      this.watchSpring.impulse((this.actionSide === 'left' ? -1 : 1) * 1.8);
-      this.bowtieSpring.impulse(1.6);
+    if (action === 'jump' || action === 'delight' || action === 'dance') {
+      this.squashSpring.impulse(2.4);
+      this.hatLiftSpring.impulse(-26);
+    } else if (action === 'twist' || action === 'finger_dance') {
+      this.watchSpring.impulse((this.actionSide === 'left' ? -1 : 1) * 1.9);
+      this.bowtieSpring.impulse(1.8);
+      this.squashSpring.impulse(1.5);
     }
     this.mark(
       ACTION_MARKS[action],
@@ -249,7 +285,17 @@ export class NailongRenderer {
 
   private playIdle(now: number): void {
     if (!this.idleQueue.length) {
-      this.idleQueue = rosewatchActions.filter((action) => action !== 'stand');
+      this.idleQueue = [
+        'dance',
+        'twist',
+        'finger_dance',
+        'delight',
+        'dance',
+        'twist',
+        'wave',
+        'kick',
+        'pout',
+      ];
     }
     let index = Math.floor(Math.random() * this.idleQueue.length);
     if (this.idleQueue[index] === this.lastIdleAction && this.idleQueue.length > 1) {
@@ -261,6 +307,8 @@ export class NailongRenderer {
   }
 
   public releaseSprites(): void {
+    this.stage3d?.dispose();
+    this.stage3d = null;
     this.atlas = null;
     this.arms = { left: newArm('left'), right: newArm('right') };
     this.inputAt = this.mouseAt = this.privacyAt = -10000;
@@ -439,6 +487,7 @@ export class NailongRenderer {
 
   public update(dt: number, now: number, layout: DaFeiYuLayout): void {
     const safeDt = Math.min(Math.max(dt, 0.001), 0.12);
+    this.lastDt = safeDt;
     const settle = 1 - Math.exp(-safeDt * 10);
     const time = now / 1000;
     this.breath = Math.sin(time * 2.35);
@@ -455,18 +504,28 @@ export class NailongRenderer {
     const dragLift = carrying ? this.state.dragLift : 0;
 
     const reaction = this.reaction;
-    const reactionAge = reaction ? (now - reaction.start) * (reaction.action === 'twist' ? 1.55 : 1) : 0;
-    if (reactionAge > 2600 || carrying || layout.privacyMode) this.reaction = null;
+    const reactionAge = reaction ? now - reaction.start : 0;
+    if ((reaction && reactionAge > rosewatchActionDuration(reaction.action)) || carrying || layout.privacyMode) {
+      this.reaction = null;
+    }
     const responding = this.reaction !== null;
     const expression = this.reaction?.action ?? this.action;
     const expressionAge = (responding ? reactionAge : now - this.actionAt) / 1000;
 
-    this.shy = mix(this.shy, expression === 'shy' ? motionPulse(expressionAge, 0.17, 0.91, 1.54) : 0, settle);
-    this.huff = mix(this.huff, expression === 'pout' ? motionPulse(expressionAge, 0.16, 0.62, 1.28) : 0, settle);
-    const delight = expression === 'delight' ? motionPulse(expressionAge, 0.16, 0.7, 1.43) : 0;
+    this.shy = mix(this.shy, expression === 'shy' ? motionPulse(expressionAge, 0.17, 1.45, 2.05) : 0, settle);
+    this.huff = mix(this.huff, expression === 'pout' ? motionPulse(expressionAge, 0.16, 1.35, 1.95) : 0, settle);
+    const delight = expression === 'delight' ? motionPulse(expressionAge, 0.16, 1.65, 2.18) : 0;
     const waveAge = expression === 'wave' ? expressionAge : (now - this.waveAt) / 1000;
-    const greeting = motionPulse(waveAge, 0.2, 1.15, 1.9);
-    const dancing = expression === 'dance' ? motionPulse(expressionAge, 0.25, 2.72, 3.24) : 0;
+    const greeting = motionPulse(waveAge, 0.2, 1.45, 2.18);
+    const dancing =
+      expression === 'dance' || expression === 'twist' || expression === 'finger_dance'
+        ? motionPulse(
+            expressionAge,
+            0.22,
+            rosewatchActionDuration(expression) / 1000 - 0.48,
+            rosewatchActionDuration(expression) / 1000,
+          )
+        : 0;
 
     const heldKey = this.arms.left.held.size > 0 || this.arms.right.held.size > 0;
     const attendingToKey =
@@ -554,19 +613,23 @@ export class NailongRenderer {
       this.state.touch > 0.25 ||
       responding ||
       petting > 0.05 ||
-      this.state.sleep > 0.1 ||
+      this.state.sleep > 0.72 ||
       layout.privacyMode ||
       (layout.peekAmount ?? 0) > 0.05;
     if (occupied) {
-      this.idleAt = Math.max(this.idleAt, now + 7200);
+      this.idleAt = Math.max(this.idleAt, now + 2200);
       if (this.action) this.action = null;
     } else if (now > this.idleAt) {
       this.playIdle(now);
     }
-    if (this.action && now - this.actionAt > 3300) this.action = null;
+    if (this.action && now - this.actionAt > rosewatchActionDuration(this.action)) this.action = null;
 
-    const idleFactor = occupied || this.action ? 0.15 : 1.0;
-    this.idleSway = mix(this.idleSway, Math.sin(time * 1.05) * idleFactor, settle * 0.7);
+    const idleFactor = occupied || this.action ? 0.22 : 1.0;
+    this.idleSway = mix(
+      this.idleSway,
+      (Math.sin(time * 2.15) * 0.78 + Math.sin(time * 4.3 + 0.5) * 0.22) * idleFactor,
+      settle * 0.85,
+    );
 
     const action = this.reaction?.action ?? this.action;
     const actionAge = responding ? reactionAge : now - this.actionAt;
@@ -574,7 +637,7 @@ export class NailongRenderer {
     const targetMotion = carrying
       ? getRosewatchDragMotion(dragLift, this.state.dragSwing, landingAge, dragAge)
       : getRosewatchMotion(action, actionAge, actionSide);
-    this.motion = this.smoothMotion(this.motion, targetMotion, 1 - Math.exp(-safeDt * 24));
+    this.motion = this.smoothMotion(this.motion, targetMotion, 1 - Math.exp(-safeDt * 28));
 
     const leftActiveX =
       this.arms.left.held.size || now - this.arms.left.tappedAt < 240 ? this.arms.left.target?.point.x : undefined;
@@ -614,22 +677,32 @@ export class NailongRenderer {
     this.bodyShift.y = nextBodyY;
 
     const expectedTilt =
-      this.gaze.x * 0.016 +
-      Math.sin(time * 1.4) * 0.03 +
-      this.idleSway * 0.032 +
+      this.gaze.x * 0.018 +
+      Math.sin(time * 2.1) * 0.036 +
+      this.idleSway * 0.042 -
+      this.motion.yaw * 0.24 +
       this.puzzled * 0.14 +
       this.bowed * 0.06 -
       dragLift * this.state.dragSwing * 0.12 +
-      this.shy * 0.11 -
-      this.huff * 0.1 +
-      dancing * Math.sin(this.motion.phase) * 0.11 +
+      this.shy * 0.12 -
+      this.huff * 0.11 +
+      dancing * Math.sin(this.motion.phase + 0.3) * 0.12 +
       petting * (petZone === 'head' ? 0.13 : -0.08);
-    this.headTilt = this.headTiltSpring.step(expectedTilt, safeDt, 118, 12.5);
-    this.headNodSpring.step(0, safeDt, 130, 13);
+    this.headTilt = this.headTiltSpring.step(expectedTilt, safeDt, 126, 12.2);
+    const danceBeatNod = dancing * Math.sin(this.motion.phase * 2) * 3.8;
+    this.headNodSpring.step(danceBeatNod, safeDt, 142, 12.5);
 
-    // Chubby jelly squash-and-stretch spring
-    const squashTarget = clamp(jump.crouch * 0.018 - jump.height * 0.007 + velY * 0.0012, -0.45, 0.65);
-    this.squashSpring.step(squashTarget, safeDt, 135, 11.5);
+    // Chubby jelly squash-and-stretch spring (pulses joyfully during belly-pat DJ dance!)
+    const bellyPatBounce =
+      action === 'dance' && expressionAge >= 1.75 && expressionAge < 3.55
+        ? Math.sin(this.motion.phase * 2) * 0.22
+        : 0;
+    const squashTarget = clamp(
+      jump.crouch * 0.018 - jump.height * 0.007 + velY * 0.0012 + bellyPatBounce,
+      -0.45,
+      0.65,
+    );
+    this.squashSpring.step(squashTarget, safeDt, 145, 11.2);
 
     // Mad Hatter top hat secondary bounce & tilt spring!
     const hatLiftTarget = clamp(velY * 0.05 - this.surprisedFace * 11 - (carrying ? dragLift * 7 : 0), -22, 9);
@@ -684,7 +757,7 @@ export class NailongRenderer {
         arm.device = null;
         arm.selected = arm.moveFrom = null;
       }
-      arm.overDesk = arm.reach > 0.35;
+      arm.overDesk = arm.overDesk ? arm.reach > 0.25 : arm.reach > 0.42;
 
       const rest = REST_PAW[side];
       let goalTip: Point = {
@@ -754,22 +827,73 @@ export class NailongRenderer {
       } else if (this.bowed > 0.2) {
         // Drooped sleepy paws
         goalTip = { x: SHOULDER[side].x + sign * 20, y: SHOULDER[side].y + 62 };
-      } else if (action === 'delight' || action === 'jump' || action === 'finger_dance') {
-        const cheer = Math.sin(time * 11 + (left ? 0 : 1.4)) * 14;
-        goalTip = { x: SHOULDER[side].x + sign * 58, y: SHOULDER[side].y - 56 + cheer };
-      } else if (action === 'dance' || action === 'twist' || action === 'walk') {
+      } else if (action === 'delight' || action === 'jump') {
+        const cheer = Math.sin(time * 13 + (left ? 0 : 1.2)) * 16;
+        goalTip = { x: SHOULDER[side].x + sign * 62, y: SHOULDER[side].y - 64 + cheer };
+      } else if (action === 'finger_dance') {
+        // Douyin "今夜星光闪闪" twinkle figure-8 hand dance!
+        const cx = Math.cos(this.motion.phase * 1.5 + (left ? 0 : 1.57)) * 22;
+        const cy = Math.sin(this.motion.phase * 3) * 20;
+        goalTip = {
+          x: ART_CENTER + sign * 48 + cx,
+          y: (expressionAge < 2.0 ? 228 : 178) + cy,
+        };
+      } else if (action === 'dance') {
+        // Viral Douyin 《我是奶龙》 3-Phrase DJ Dance:
+        // 0.00–1.75s: "我是奶龙!" proud bunny/hat-side bounces
+        // 1.75–3.55s: Iconic "拍肚皮 / 揉大肚腩" chubby tummy pats & circles
+        // 3.55–5.20s: High-energy DJ alternating sky-pumps & disco waves
+        if (expressionAge < 1.75) {
+          const bounce = Math.sin(this.motion.phase * 2 + (left ? 0 : 0.6));
+          goalTip = {
+            x: ART_CENTER + sign * (72 + bounce * 12),
+            y: 192 - Math.abs(bounce) * 22,
+          };
+        } else if (expressionAge < 3.55) {
+          const pat = Math.sin(this.motion.phase * 2 + (left ? 0 : Math.PI));
+          const rub = Math.cos(this.motion.phase * 2 + (left ? 0 : Math.PI));
+          goalTip = {
+            x: ART_CENTER + sign * 36 + rub * 16,
+            y: 326 + pat * 14,
+          };
+        } else {
+          const alt = Math.sin(this.motion.phase * 1.5 + (left ? 0 : Math.PI));
+          goalTip = {
+            x: SHOULDER[side].x + sign * (50 + alt * 22),
+            y: 238 - alt * 54,
+          };
+        }
+      } else if (action === 'twist') {
+        // Sassy hip-shake: one paw patting round belly, other paw pumping high, swapping sides!
+        const swap = Math.sin(this.motion.phase) * sign;
+        if (swap > 0) {
+          goalTip = {
+            x: SHOULDER[side].x + sign * 58,
+            y: 214 - swap * 34,
+          };
+        } else {
+          goalTip = {
+            x: ART_CENTER + sign * 38,
+            y: 324 + Math.sin(this.motion.phase * 2) * 10,
+          };
+        }
+      } else if (action === 'walk') {
         const swing = Math.sin(this.motion.phase + (left ? 0 : Math.PI));
         goalTip = {
-          x: SHOULDER[side].x + sign * (46 + swing * 18),
-          y: SHOULDER[side].y + 10 - swing * 32,
+          x: SHOULDER[side].x + sign * (42 + swing * 20),
+          y: SHOULDER[side].y + 8 - swing * 36,
         };
       } else if (action === 'shy' || action === 'pout') {
-        goalTip = { x: ART_CENTER + sign * 42, y: 268 + (action === 'shy' ? -24 : 18) };
+        const wiggle = Math.sin(time * 9) * 8;
+        goalTip = {
+          x: ART_CENTER + sign * (action === 'shy' ? 36 : 52),
+          y: (action === 'shy' ? 216 : 292) + wiggle * 0.5,
+        };
       } else if (action === 'crouch' || action === 'kick') {
-        goalTip = { x: SHOULDER[side].x + sign * 62, y: SHOULDER[side].y + 14 };
+        goalTip = { x: SHOULDER[side].x + sign * 64, y: SHOULDER[side].y - 12 };
       }
 
-      const armRate = 1 - Math.exp(-safeDt * (arm.device ? 34 : 16));
+      const armRate = 1 - Math.exp(-safeDt * (arm.device ? 34 : 22));
       arm.tip.x = mix(arm.tip.x, goalTip.x, armRate);
       arm.tip.y = mix(arm.tip.y, goalTip.y, armRate);
       arm.targetTip = goalTip;
@@ -1263,14 +1387,122 @@ export class NailongRenderer {
     ctx.restore();
   }
 
+  private resolveLogicalH(layout: DaFeiYuLayout): number {
+    return layout.logicalH ?? (layout.logicalW >= 540 ? 456 : layout.logicalW >= 480 ? 450 : 440);
+  }
+
+  private drawCylindricalTorso2D(ctx: Paint, yaw: number, depth: number): void {
+    if (!this.atlas) return;
+    const [sx, sy, sw, sh, ax, ay] = nailongParts.torso;
+    const dw = sw / 2;
+    const dh = sh / 2;
+    const cx = ax + dw * 0.5;
+    const strips = 14;
+    const cy = Math.cos(yaw);
+    const syaw = Math.sin(yaw);
+    const projX = (u: number) => {
+      const lx = u * dw * 0.5;
+      const lz = depth * Math.sqrt(Math.max(0, 1 - 0.84 * u * u));
+      return cx + lx * cy + lz * syaw;
+    };
+    for (let i = 0; i < strips; i++) {
+      const t0 = i / strips;
+      const t1 = (i + 1) / strips;
+      const x0 = projX(t0 * 2 - 1);
+      const x1 = projX(t1 * 2 - 1);
+      const outW = x1 - x0;
+      if (outW <= 0.25) continue;
+      const srcX = Math.round(sw * t0);
+      const srcW = Math.max(1, Math.round(sw * t1) - srcX);
+      ctx.drawImage(this.atlas, sx + srcX, sy, srcW, sh, x0, ay, outW + 0.5, dh);
+    }
+  }
+
+  private buildPoseInput(now: number, layout: DaFeiYuLayout): NailongPoseInput {
+    const logicalH = this.resolveLogicalH(layout);
+    const action = this.reaction?.action ?? this.action;
+    const actionSide = this.reaction?.side ?? this.actionSide;
+    const packArm = (side: Side) => {
+      const arm = this.arms[side];
+      const left = side === 'left';
+      const waving = (!left && now - this.waveAt < 1900) || (action === 'wave' && side === actionSide);
+      const cheering = action === 'delight' || action === 'jump' || action === 'finger_dance' || (this.state.curious && !left);
+      const shyPout = action === 'shy' || action === 'pout';
+      const dancingFront = action === 'dance' || action === 'twist' || action === 'finger_dance';
+      const isFrontGesture = Boolean(
+        arm.device || layout.privacyMode || waving || cheering || shyPout || dancingFront || this.state.cross,
+      );
+      const depthZ = arm.device
+        ? 48
+        : layout.privacyMode
+          ? 46
+          : action === 'dance' || action === 'twist'
+            ? 50
+            : action === 'finger_dance'
+              ? 46
+              : waving || cheering
+                ? 40
+                : shyPout || this.state.cross
+                  ? 34
+                  : 28;
+      return {
+        tipX: arm.tip.x,
+        tipY: arm.tip.y,
+        reach: arm.reach,
+        overDesk: arm.overDesk,
+        device: arm.device,
+        pressure: arm.pressure,
+        depthZ,
+        isFrontGesture,
+      };
+    };
+    return {
+      dt: this.lastDt,
+      now,
+      logicalW: layout.logicalW,
+      logicalH,
+      bodyShiftX: this.bodyShift.x + this.motion.x * 0.55,
+      bodyShiftY: this.bodyShift.y,
+      motion: this.motion,
+      gazeX: this.gaze.x,
+      gazeY: this.gaze.y,
+      idleSway: this.idleSway,
+      breath: this.breath,
+      squashValue: this.squashSpring.value,
+      headTilt: this.headTilt,
+      headNod: this.headNodSpring.value,
+      bowed: this.bowed,
+      privacyBow: this.privacyBow,
+      privacyMode: layout.privacyMode,
+      dragLift: this.state.dragging ? this.state.dragLift : 0,
+      working: this.working,
+      shy: this.shy,
+      huff: this.huff,
+      cheering: this.cheering,
+      openLaugh: this.openLaugh,
+      surprisedFace: this.surprisedFace,
+      startled: this.startled,
+      yawn: this.state.yawn,
+      eyeClosure: this.eyeClosure,
+      petAmount: this.petAmount,
+      sparkleLagX: this.sparkleLagX.value,
+      sparkleLagY: this.sparkleLagY.value,
+      hatLift: this.hatLiftSpring.value,
+      hatTilt: this.hatTiltSpring.value,
+      featherTarget: this.featherSpring.value,
+      watchAngle: this.watchSpring.value,
+      bowtieWave: this.bowtieSpring.value,
+      tailAngle: this.tailSpring.value,
+      arms: { left: packArm('left'), right: packArm('right') },
+    };
+  }
+
   public renderBody(ctx: Paint, now: number, layout: DaFeiYuLayout, peek = 0): void {
     if (!this.ensureAtlas()) return;
+
+    // 0) Soft grounded shadow under feet in art space
     ctx.save();
     this.scene(ctx, layout);
-
-    const { lean, sx, sy, liveYaw, squash } = this.torsoTransformParams();
-
-    // 0) Soft grounded shadow under feet (shrinks & fades when jumping or dragged up)
     const airFactor = clamp((this.jump + this.state.dragLift * 45) / 65, 0, 1);
     ctx.save();
     ctx.globalAlpha *= (1 - airFactor * 0.68) * 0.32;
@@ -1282,108 +1514,142 @@ export class NailongRenderer {
     ctx.ellipse(ART_CENTER, 434, 86 * (1 - airFactor * 0.25), 16 * (1 - airFactor * 0.25), 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
-
-    // 1) Unified body group (tail + legs + arms + head + torso + hat + bowtie) inside ONE
-    //    shared torso transform so clothes, sleeves, neck, head, arms, and legs NEVER detach!
-    ctx.save();
-    ctx.translate(TORSO_PIVOT.x, TORSO_PIVOT.y);
-    ctx.rotate(lean);
-    ctx.scale(sx, sy);
-    ctx.transform(Math.cos(liveYaw), 0, liveYaw * 0.12, 1, 0, 0);
-    ctx.translate(-TORSO_PIVOT.x, -TORSO_PIVOT.y);
-
-    // 1a) Wagging plush golden dinosaur tail tucked behind right hip
-    const tailPivot = { x: 310, y: 342 };
-    ctx.save();
-    ctx.translate(tailPivot.x, tailPivot.y);
-    ctx.rotate(this.tailSpring.value);
-    ctx.translate(-310, -342);
-    this.part(ctx, 'tail');
     ctx.restore();
 
-    // 1b) Chubby plush legs anchored solidly under the lower belly
-    this.drawLegs(ctx, now);
-
-    // 1c) Solid golden-yellow neck bridge behind the white collar so tilting/nodding NEVER exposes a gap!
-    const neckBridge = ctx.createLinearGradient(196, 232, 304, 232);
-    neckBridge.addColorStop(0.0, '#c98c12');
-    neckBridge.addColorStop(0.25, '#e8ad1b');
-    neckBridge.addColorStop(0.5, '#f0bc22');
-    neckBridge.addColorStop(0.75, '#e5a718');
-    neckBridge.addColorStop(1.0, '#c48610');
-    ctx.fillStyle = neckBridge;
-    ctx.beginPath();
-    ctx.ellipse(250, 236, 53, 30, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 1d) Head + Face + Hat pivoting cleanly inside the white plush collar
-    const clampedTilt = clamp(this.headTilt, -0.14, 0.14);
-    ctx.save();
-    ctx.translate(
-      NECK_PIVOT.x + clamp(this.gaze.x * 0.28, -2.5, 2.5),
-      NECK_PIVOT.y + clamp(this.headNodSpring.value, -6, 6) + this.privacyBow * 5,
-    );
-    ctx.rotate(clampedTilt);
-    ctx.scale(1 + squash * 0.25, 1 - this.bowed * 0.03 - squash * 0.28);
-    ctx.translate(-NECK_PIVOT.x, -NECK_PIVOT.y);
-    this.part(ctx, 'head');
-    this.drawBlush(ctx);
-    this.drawEyes(ctx, now);
-    this.drawMouth(ctx);
-    // Subtle 2.5D hat parallax kept close to head dome
-    ctx.save();
-    ctx.translate(clamp(this.gaze.x * 0.35, -3, 3), clamp(this.gaze.y * 0.25, -2.5, 2.5));
-    this.drawHatAssembly(ctx, now);
-    ctx.restore();
-    ctx.restore();
-
-    // 1e) Jacket + Vest + White Belly + Collar
-    this.part(ctx, 'torso');
-
-    // 1f) Non-desk arms emerging DIRECTLY OUT OF the center of each blue sleeve opening!
-    for (const side of SIDES) {
-      if (!this.arms[side].overDesk) {
-        this.drawPlushArm(ctx, side, false);
-        // Re-overlay the upper blue felt sleeve cuff rim on top of the arm root so the arm is truly INSIDE the sleeve!
-        ctx.save();
-        ctx.beginPath();
-        if (side === 'left') {
-          ctx.moveTo(120, 250);
-          ctx.lineTo(175, 250);
-          ctx.lineTo(156, 294);
-          ctx.quadraticCurveTo(143, 275, 127, 276);
-          ctx.closePath();
-        } else {
-          ctx.moveTo(380, 250);
-          ctx.lineTo(325, 250);
-          ctx.lineTo(344, 294);
-          ctx.quadraticCurveTo(357, 275, 373, 276);
-          ctx.closePath();
-        }
-        ctx.clip();
-        this.part(ctx, 'torso');
-        ctx.restore();
+    // 1) Primary Three.js WebGL 3D Curved ArtMesh pass on unscaled logical ctx
+    if (this.sharedRenderer && !this.stage3d && this.stage3dCtor && this.atlas) {
+      try {
+        this.stage3d = new this.stage3dCtor(this.atlas);
+      } catch {
+        this.stage3dFailed = true;
+      }
+    }
+    let rendered3d = false;
+    if (this.sharedRenderer && this.stage3d) {
+      try {
+        const poseIn = this.buildPoseInput(now, layout);
+        this.stage3d.syncPose(poseIn);
+        rendered3d = this.stage3d.renderBody(this.sharedRenderer, ctx, poseIn.logicalW, poseIn.logicalH);
+      } catch {
+        rendered3d = false;
       }
     }
 
-    // 1g) Puffy rust-red bow tie anchored cleanly on the collar neckline
-    const btPivot = { x: 250 + liveYaw * 5, y: 264 + clamp(this.gaze.y * 0.2, -2, 2) };
-    ctx.save();
-    ctx.translate(btPivot.x, btPivot.y);
-    ctx.rotate(this.bowtieSpring.value * 0.32);
-    ctx.scale(1 + this.bowtieSpring.value * 0.1, 1 - this.bowtieSpring.value * 0.07);
-    ctx.translate(-250, -264);
-    this.part(ctx, 'bowtie');
-    ctx.restore();
+    // 2) Upgraded 2.5D Canvas fallback (grounded legs outside torso shear, cylindrical torso, far-arm occlusion)
+    if (!rendered3d) {
+      ctx.save();
+      this.scene(ctx, layout);
+      const { lean, sx, sy, liveYaw, squash } = this.torsoTransformParams();
 
-    ctx.restore();
+      // Grounded legs decoupled from torso lean/shear so feet stay planted
+      this.drawLegs(ctx, now);
 
-    if (peek < 0.3) this.effects(ctx, now);
-    ctx.restore();
+      ctx.save();
+      ctx.translate(TORSO_PIVOT.x, TORSO_PIVOT.y);
+      ctx.rotate(lean);
+      ctx.scale(sx, sy);
+      ctx.translate(-TORSO_PIVOT.x, -TORSO_PIVOT.y);
+
+      const tailPivot = { x: 310, y: 342 };
+      ctx.save();
+      ctx.translate(tailPivot.x, tailPivot.y);
+      ctx.rotate(this.tailSpring.value);
+      ctx.translate(-310, -342);
+      this.part(ctx, 'tail');
+      ctx.restore();
+
+      const neckBridge = ctx.createLinearGradient(196, 224, 304, 224);
+      neckBridge.addColorStop(0.0, '#ddb63c');
+      neckBridge.addColorStop(0.38, '#e3ac2a');
+      neckBridge.addColorStop(0.68, '#d79d21');
+      neckBridge.addColorStop(1.0, '#b18023');
+      ctx.fillStyle = neckBridge;
+      ctx.beginPath();
+      ctx.moveTo(196, 210);
+      ctx.lineTo(304, 210);
+      ctx.quadraticCurveTo(311, 224, 313, 256);
+      ctx.lineTo(187, 256);
+      ctx.quadraticCurveTo(189, 224, 196, 210);
+      ctx.closePath();
+      ctx.fill();
+
+      const clampedTilt = clamp(this.headTilt, -0.14, 0.14);
+      ctx.save();
+      ctx.translate(
+        NECK_PIVOT.x + clamp(this.gaze.x * 0.28, -2.5, 2.5),
+        224 + clamp(this.headNodSpring.value, -6, 6) + this.privacyBow * 5,
+      );
+      ctx.rotate(clampedTilt);
+      ctx.scale(1 + squash * 0.25, 1 - this.bowed * 0.03 - squash * 0.28);
+      ctx.translate(-NECK_PIVOT.x, -224);
+      this.part(ctx, 'head');
+      this.drawBlush(ctx);
+      this.drawEyes(ctx, now);
+      this.drawMouth(ctx);
+      ctx.save();
+      ctx.translate(clamp(this.gaze.x * 0.35 + liveYaw * 10, -8, 8), clamp(this.gaze.y * 0.25, -2.5, 2.5));
+      this.drawHatAssembly(ctx, now);
+      ctx.restore();
+      ctx.restore();
+
+      this.drawCylindricalTorso2D(ctx, liveYaw * 1.35, 36);
+
+      for (const side of SIDES) {
+        if (!this.arms[side].overDesk) {
+          this.drawPlushArm(ctx, side, false);
+          ctx.save();
+          ctx.beginPath();
+          if (side === 'left') {
+            ctx.moveTo(120, 250);
+            ctx.lineTo(175, 250);
+            ctx.lineTo(156, 294);
+            ctx.quadraticCurveTo(143, 275, 127, 276);
+            ctx.closePath();
+          } else {
+            ctx.moveTo(380, 250);
+            ctx.lineTo(325, 250);
+            ctx.lineTo(344, 294);
+            ctx.quadraticCurveTo(357, 275, 373, 276);
+            ctx.closePath();
+          }
+          ctx.clip();
+          this.part(ctx, 'torso');
+          ctx.restore();
+        }
+      }
+
+      const btPivot = { x: 250 + Math.sin(liveYaw) * 26, y: 264 + clamp(this.gaze.y * 0.2, -2, 2) };
+      ctx.save();
+      ctx.translate(btPivot.x, btPivot.y);
+      ctx.rotate(this.bowtieSpring.value * 0.32);
+      ctx.scale(1 + this.bowtieSpring.value * 0.1, 1 - this.bowtieSpring.value * 0.07);
+      ctx.translate(-250, -264);
+      this.part(ctx, 'bowtie');
+      ctx.restore();
+
+      ctx.restore();
+      ctx.restore();
+    }
+
+    if (peek < 0.3) {
+      ctx.save();
+      this.scene(ctx, layout);
+      this.effects(ctx, now);
+      ctx.restore();
+    }
   }
 
   public renderForeground(ctx: Paint, _dt: number, _now: number, layout: DaFeiYuLayout): void {
     if (!this.ensureAtlas()) return;
+    if (this.sharedRenderer && this.stage3d) {
+      try {
+        if (this.stage3d.renderForeground(this.sharedRenderer, ctx, layout.logicalW, this.resolveLogicalH(layout))) {
+          return;
+        }
+      } catch {
+        // Fall back to 2D foreground pass below
+      }
+    }
     ctx.save();
     this.scene(ctx, layout);
     for (const side of SIDES) {
@@ -1392,7 +1658,14 @@ export class NailongRenderer {
     ctx.restore();
   }
 
-  public renderEdgePeekHands(ctx: Paint, edge: number, mid: number, left: boolean, amount: number): void {
+  public renderEdgePeekHands(
+    ctx: Paint,
+    edge: number,
+    mid: number,
+    left: boolean,
+    amount: number,
+    _now?: number,
+  ): void {
     ctx.save();
     ctx.globalAlpha *= clamp((amount - 0.22) * 2.8, 0, 1);
     const dir = left ? 1 : -1;

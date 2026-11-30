@@ -5,6 +5,7 @@ import happyUrl from './assets/dafeiyu/notail_happy2.webp';
 
 export interface DaFeiYuLayout {
   logicalW: number;
+  logicalH?: number;
   kbCenterX: number;
   kbCenterY: number;
   kbWidth: number;

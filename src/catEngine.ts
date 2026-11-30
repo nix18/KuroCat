@@ -385,9 +385,12 @@ export class KuroCatEngine {
       this.rosewatchDesk = new RosewatchDesk3D();
       this.rosewatchDesk.setTrackpad(this.pad.enabled);
       this.syncStandingDeskTheme();
+      this.standingAvatar?.setSharedRenderer(this.rosewatchDesk.getSharedRenderer());
       this.wakeAction();
     }).catch(() => {
       this.rosewatchFallback = true;
+      this.rosewatch.setSharedRenderer(null);
+      this.nailong.setSharedRenderer(null);
       this.wakeAction();
     }).finally(() => { this.rosewatchDeskLoading = false; });
   }
@@ -1826,6 +1829,8 @@ export class KuroCatEngine {
 
   public setCatAppearance(breedId: string, skin?: CatSkinConfig | null): void {
     if (!isStandingCustomBreed(breedId) && this.rosewatchDesk) {
+      this.rosewatch.setSharedRenderer(null);
+      this.nailong.setSharedRenderer(null);
       this.rosewatchDesk.dispose();
       this.rosewatchDesk = null;
     }
@@ -1843,6 +1848,7 @@ export class KuroCatEngine {
     if (isStandingCustomBreed(breedId)) {
       this.loadRosewatchDesk();
       this.syncStandingDeskTheme();
+      this.standingAvatar?.setSharedRenderer(this.rosewatchDesk?.getSharedRenderer() ?? null);
     }
     this.wakeAction();
   }
@@ -2023,6 +2029,7 @@ export class KuroCatEngine {
     }
     return {
       logicalW: this.logicalW,
+      logicalH: this.logicalH,
       kbCenterX: this.kbCenterX,
       kbCenterY: this.kbCenterY,
       kbWidth: this.kbWidth,
@@ -2411,6 +2418,12 @@ export class KuroCatEngine {
   }
 
   public releaseCachedResources(): void {
+    this.rosewatch.setSharedRenderer(null);
+    this.nailong.setSharedRenderer(null);
+    if (this.rosewatchDesk) {
+      this.rosewatchDesk.dispose();
+      this.rosewatchDesk = null;
+    }
     this.spriteRenderer?.releaseSprites();
     if (this.kbCacheCanvas) {
       this.kbCacheCanvas.width = 0;
@@ -2487,9 +2500,11 @@ export class KuroCatEngine {
       Math.abs(this.deskHopY) > 0.15 ||
       Math.abs(this.headsetSpring.v) > 0.02 ||
       Math.abs(this.headsetSpring.x - (this.headphonesOn ? 1 : 0)) > 0.01 ||
+      Boolean(this.standingAvatar?.isAnimating()) ||
       this.fxParticles.some((fx) => fx.kind !== 'z');
     if (hasActiveAction) return 'action';
 
+    if (isStandingCustomBreed(this.catBreed) && !this.gameActive) return 'action';
     if (this.sleepAmount > 0.95) return 'sleep';
     if (isStandingCustomBreed(this.catBreed)) return 'ambient';
 
@@ -4464,11 +4479,12 @@ export class KuroCatEngine {
         const mouseContact = standing.isMouseContact();
         this.rosewatchDesk?.update(dt, standing.contactKeys(), this.mouseLeftDown && mouseContact, this.mouseRightDown && mouseContact,
           this.lastMouseNX, this.lastMouseNY, this.deskHopY, this.privacyMode);
+        const avatarDancing = standing.isAnimating();
         standing.setBodyState({
           curious: now < this.curiousUntil,
           cross: this.isCross,
-          sleep: this.sleepAmount,
-          yawn: this.yawnAmount,
+          sleep: avatarDancing ? 0 : this.sleepAmount * 0.35,
+          yawn: avatarDancing ? 0 : this.yawnAmount,
           touch: Math.min(1, this.petEnergy * 0.35 + this.chinScratchEnergy),
           boop: now < this.boopUntil,
           dragging: !this.privacyMode && (this.isDragging || now < this.scruffDemoUntil),
@@ -5102,6 +5118,9 @@ export class KuroCatEngine {
       const layout = this.buildDaFeiYuLayout();
       const peekP = Math.max(0, Math.min(1, this.peekAmount));
       const isStanding = isStandingCustomBreed(this.catBreed);
+      if (isStanding) {
+        this.standingAvatar?.setSharedRenderer(this.rosewatchDesk?.getSharedRenderer() ?? null);
+      }
       const deskOpacity = isStanding ? 1 - Math.min(1, this.scruffAmount) * 0.82 : 1;
 
       // Layer 1: BigFish sprite & Live2D eyes (rotated out cleanly from the screen border while peeking)

@@ -324,6 +324,56 @@ export function solveLeg(side: Side, ankleTarget: Point3): JointChain {
     magnitude(subtract(rest.knee, rest.hip)), magnitude(subtract(rest.ankle, rest.knee)), 5, 111);
 }
 
+/**
+ * Computes a clamped perspective magnification factor for a 3D depth offset.
+ *
+ * @param z Depth offset in 1x art units (`+Z` toward viewer).
+ * @param focal Virtual camera focal distance in 1x art units.
+ * @return Perspective scale factor clamped to `[0.86, 1.18]`.
+ */
+export function perspectiveScale(z: number, focal = 920): number {
+  return clamp(focal / Math.max(240, focal - z), 0.86, 1.18);
+}
+
+/**
+ * Orbits a rest-pose joint horizontally around `centerX` by `yaw` (`> 0` turns right,
+ * advancing screen-left `+Z` and receding screen-right `-Z`).
+ *
+ * @param restPoint Rest-pose joint in solver 3D coordinates.
+ * @param centerX Horizontal spine/pelvis pivot (`278`).
+ * @param yaw Yaw rotation angle in radians.
+ * @param depthRatio Ratio scaling Z depth excursion relative to horizontal radius.
+ * @return Orbited 3D joint coordinate.
+ */
+export function orbitJoint3D(restPoint: Point3, centerX: number, yaw: number, depthRatio = 0.82): Point3 {
+  const dx = restPoint.x - centerX;
+  const x = centerX + dx * Math.cos(yaw);
+  const z = restPoint.z - dx * Math.sin(yaw) * depthRatio;
+  return point(x, restPoint.y, z);
+}
+
+/**
+ * Solves the 2-bone leg chain with 3D hip yaw orbit around `centerX = 278`.
+ *
+ * @param side Leg side (`'left'` or `'right'`).
+ * @param ankleTarget Target ankle position in solver 3D coordinates.
+ * @param pelvisYaw Pelvis yaw angle in radians.
+ * @return Solved hip-knee-ankle `JointChain`.
+ */
+export function solveLegWithYaw(side: Side, ankleTarget: Point3, pelvisYaw: number): JointChain {
+  const rest = legRest[side];
+  const hip = orbitJoint3D(rest.hip, 278, pelvisYaw * 0.55, 0.75);
+  return solveHinge(
+    hip,
+    ankleTarget,
+    point(rest.knee.x + (hip.x - rest.hip.x), rest.knee.y, 82 + hip.z),
+    magnitude(subtract(rest.knee, rest.hip)),
+    magnitude(subtract(rest.ankle, rest.knee)),
+    5,
+    111,
+  );
+}
+
 /** Height and knee compression in canvas units at take-off, airborne, and landing. */
 export function jumpMotion(age: number): {height: number; crouch: number} {
   if (age < 0 || age > 700) return {height: 0, crouch: 0};

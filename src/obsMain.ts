@@ -875,6 +875,30 @@ setupLiveModeUI();
 applyState();
 engine.start();
 
+// Enable direct hover gaze & tap choreography in browser preview / OBS Interact window
+window.addEventListener('pointermove', (ev) => {
+  if (privacyActive) return;
+  const w = Math.max(1, window.innerWidth);
+  const h = Math.max(1, window.innerHeight);
+  const rect = !active3d ? engine.getContentViewportRect() : null;
+  const rx = rect ? (ev.clientX - rect.offsetX) / Math.max(1, rect.width) : ev.clientX / w;
+  const ry = rect ? (ev.clientY - rect.offsetY) / Math.max(1, rect.height) : ev.clientY / h;
+  if (active3d && engine3d) {
+    engine3d.onWindowCursor(rx, ry, true);
+  } else {
+    engine.onWindowCursor(rx, ry, rx >= 0 && rx <= 1 && ry >= 0 && ry <= 1, 'pointer');
+  }
+});
+
+window.addEventListener('pointerdown', (ev) => {
+  if (privacyActive || ev.button !== 0) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('#live-toolbar')) return;
+  if (!active3d) {
+    engine.onCatTapAtClientPoint(ev.clientX, ev.clientY);
+  }
+});
+
 if (isLiveMode && isTauriRuntime) {
   void connectTauriLive();
 } else {

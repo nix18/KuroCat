@@ -1,0 +1,1080 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import * as THREE from 'three';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const projectRoot = path.resolve(__dirname, '..');
+
+let tmpDir;
+let reliefMod;
+let rigMod;
+let stageMod;
+let motionMod;
+
+function assertFinitePoint3(pt, label) {
+  assert.ok(Number.isFinite(pt.x), `${label}.x 应为有限数，实际为 ${pt.x}`);
+  assert.ok(Number.isFinite(pt.y), `${label}.y 应为有限数，实际为 ${pt.y}`);
+  assert.ok(Number.isFinite(pt.z), `${label}.z 应为有限数，实际为 ${pt.z}`);
+}
+
+function assertUnitOutwardNormal(surf, label) {
+  assert.ok(Number.isFinite(surf.nx), `${label}.nx 应为有限数`);
+  assert.ok(Number.isFinite(surf.ny), `${label}.ny 应为有限数`);
+  assert.ok(Number.isFinite(surf.nz), `${label}.nz 应为有限数`);
+  const len = Math.hypot(surf.nx, surf.ny, surf.nz);
+  assert.ok(Math.abs(len - 1) < 1e-5, `${label} 法线应为单位向量，实际 |N| = ${len}`);
+  assert.ok(surf.nz > 0, `${label} 法线应朝向观察者 (nz > 0)，实际 nz = ${surf.nz}`);
+}
+
+before(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kurocat-standing3d-test-'));
+  const threeEntryUrl = import.meta.resolve('three');
+
+  await build({
+    entryPoints: [
+      path.join(projectRoot, 'src/standingReliefShader3d.ts'),
+      path.join(projectRoot, 'src/rosewatchRig.ts'),
+      path.join(projectRoot, 'src/standingArtMesh3d.ts'),
+      path.join(projectRoot, 'src/rosewatchMotion.ts'),
+    ],
+    outdir: tmpDir,
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    outExtension: { '.js': '.mjs' },
+    plugins: [
+      {
+        name: 'external-three-singleton',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^three$/ }, () => ({
+            path: threeEntryUrl,
+            external: true,
+          }));
+        },
+      },
+    ],
+  });
+
+  reliefMod = await import(pathToFileURL(path.join(tmpDir, 'standingReliefShader3d.mjs')).href);
+  rigMod = await import(pathToFileURL(path.join(tmpDir, 'rosewatchRig.mjs')).href);
+  stageMod = await import(pathToFileURL(path.join(tmpDir, 'standingArtMesh3d.mjs')).href);
+  motionMod = await import(pathToFileURL(path.join(tmpDir, 'rosewatchMotion.mjs')).href);
+});
+
+after(() => {
+  if (tmpDir && fs.existsSync(tmpDir)) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+describe('src/standingReliefShader3d.ts', () => {
+  it('正面静止 (yaw=0, pitch=0, restCompensate=true) 任意局部坐标投影零畸变', () => {
+    const { projectCurvedPoint } = reliefMod;
+    const focals = [680, 1200, 1880];
+    const samples = [
+      [0, 0, 0],
+      [0, 0, 42],
+      [-95.5, 64.25, 38],
+      [112.75, -88.5, 26],
+      [48, 120, -18],
+      [-140, -135, 55],
+    ];
+
+    for (const focal of focals) {
+      for (const [lx, ly, lz] of samples) {
+        const res = projectCurvedPoint(lx, ly, lz, 0, 0, focal, true);
+        assert.ok(Math.abs(res.x - lx) < 1e-6, `x 畸变超限: got=${res.x}, expected=${lx}`);
+        assert.ok(Math.abs(res.y - ly) < 1e-6, `y 畸变超限: got=${res.y}, expected=${ly}`);
+        assert.ok(Math.abs(res.z - lz) < 1e-6, `z 不匹配: got=${res.z}, expected=${lz}`);
+        assert.ok(res.scale > 0 && Number.isFinite(res.scale));
+      }
+    }
+
+    // 对比关闭静止深度补偿时，+Z 表面在正面会产生透视放大畸变
+    const uncompensated = projectCurvedPoint(80, -40, 38, 0, 0, 680, false);
+    assert.ok(uncompensated.x > 80 + 1, '关闭 restCompensate 后 +Z 点应出现透视外扩');
+    assert.ok(uncompensated.y < -40 - 0.5, '关闭 restCompensate 后 +Z 点 y 应出现透视外扩');
+
+    // 俯仰 pitch 透视：pitch > 0 使 +Z 凸点向屏幕下方 (+Y) 点头偏移，且正负反号对称
+    const nodDown = projectCurvedPoint(0, 0, 38, 0, 0.3, 680, true);
+    const nodUp = projectCurvedPoint(0, 0, 38, 0, -0.3, 680, true);
+    assert.ok(nodDown.y > 10, `pitch=+0.3 时 +Z 点应向 +Y 偏移，实际 ${nodDown.y}`);
+    assert.ok(Math.abs(nodDown.y + nodUp.y) < 1e-6, '正负对称 pitch 的中点 Y 偏移应互为相反数');
+  });
+
+  it('ELLIPSOID / BELL_SKIRT / CYLINDER_HAT 在 yaw=±0.35 下呈现非对称三维透视', () => {
+    const { evalReliefSurface, projectCurvedPoint, RELIEF_KIND } = reliefMod;
+    const halfW = 90;
+    const halfH = 110;
+    const focal = 680;
+    const yaw = 0.35;
+
+    const cases = [
+      { name: 'ELLIPSOID (圆肚/胸衣)', params: { kind: RELIEF_KIND.ELLIPSOID, depth: 38 }, v: 0.5 },
+      { name: 'BELL_SKIRT (钟形裙)', params: { kind: RELIEF_KIND.BELL_SKIRT, depth: 34 }, v: 0.65 },
+      { name: 'CYLINDER_HAT (礼帽)', params: { kind: RELIEF_KIND.CYLINDER_HAT, depth: 28 }, v: 0.5 },
+    ];
+
+    const projectAtU = (u, v, params, yawAngle) => {
+      const surf = evalReliefSurface(u, v, halfW, halfH, params);
+      const localX = u * halfW + surf.dx;
+      const localY = (v - 0.5) * 2 * halfH + surf.dy;
+      return projectCurvedPoint(localX, localY, surf.z, yawAngle, 0, focal, true);
+    };
+
+    for (const c of cases) {
+      const pLeft = projectAtU(-1, c.v, c.params, yaw);
+      const pMidPos = projectAtU(0, c.v, c.params, yaw);
+      const pRight = projectAtU(1, c.v, c.params, yaw);
+      const pMidNeg = projectAtU(0, c.v, c.params, -yaw);
+
+      // 1. 中轴点 u=0 沿转向偏移
+      assert.ok(pMidPos.x > 0, `${c.name} 在 yaw=+0.35 时中轴投影 X 应严格 > 0，实际 ${pMidPos.x}`);
+      assert.ok(pMidNeg.x < 0, `${c.name} 在 yaw=-0.35 时中轴投影 X 应严格 < 0，实际 ${pMidNeg.x}`);
+      assert.ok(
+        Math.abs(pMidPos.x + pMidNeg.x) < 1e-6,
+        `${c.name} 正负对称 yaw 的中轴偏移应互为相反数`,
+      );
+
+      // 2. 近侧半宽 (u ∈ [-1, 0]) 严格大于远侧半宽 (u ∈ [0, 1])，打破 cos(yaw) 1:1 对称压扁
+      const nearHalfWidth = pMidPos.x - pLeft.x;
+      const farHalfWidth = pRight.x - pMidPos.x;
+      const flatCosHalfWidth = halfW * Math.cos(yaw);
+
+      assert.ok(
+        nearHalfWidth > farHalfWidth,
+        `${c.name} 近侧半宽 (${nearHalfWidth}) 应严格大于远侧半宽 (${farHalfWidth})`,
+      );
+      assert.ok(
+        nearHalfWidth / farHalfWidth > 1.12,
+        `${c.name} 近远半宽非对称比应显著大于 1，实际 ${(nearHalfWidth / farHalfWidth).toFixed(4)}`,
+      );
+      assert.ok(
+        Math.abs(nearHalfWidth - flatCosHalfWidth) > 1 && Math.abs(farHalfWidth - flatCosHalfWidth) > 1,
+        `${c.name} 应明显偏离平面 cos(yaw) 压扁半宽 (${flatCosHalfWidth})`,
+      );
+
+      // 3. 反向转向 yaw=-0.35 时近远侧镜像反转
+      const pLeftNeg = projectAtU(-1, c.v, c.params, -yaw);
+      const pRightNeg = projectAtU(1, c.v, c.params, -yaw);
+      assert.ok(
+        pRightNeg.x - pMidNeg.x > pMidNeg.x - pLeftNeg.x,
+        `${c.name} 在 yaw=-0.35 时右侧成为近侧，宽度应严格大于左侧`,
+      );
+    }
+
+    // 额外校验 CYLINDER_HAT 帽檐 (v > 0.76) 深度高于帽冠 (v < 0.76)
+    const crown = evalReliefSurface(0, 0.4, halfW, halfH, { kind: RELIEF_KIND.CYLINDER_HAT, depth: 28 });
+    const brim = evalReliefSurface(0, 0.95, halfW, halfH, { kind: RELIEF_KIND.CYLINDER_HAT, depth: 28 });
+    assert.ok(brim.z > crown.z, `帽檐深度 (${brim.z}) 应大于帽冠深度 (${crown.z})`);
+  });
+
+  it('HEAD_SNOUT 高斯鼻吻包显著抬升中心高度且在 yaw=0.35 下横向位移大于眼窝侧方', () => {
+    const { evalReliefSurface, projectCurvedPoint, RELIEF_KIND } = reliefMod;
+    const halfW = 92;
+    const halfH = 88;
+    const focal = 680;
+    const yaw = 0.35;
+
+    const withSnout = {
+      kind: RELIEF_KIND.HEAD_SNOUT,
+      depth: 26,
+      snoutDepth: 18,
+      snoutCenterY: 0.56,
+    };
+    const withoutSnout = {
+      kind: RELIEF_KIND.HEAD_SNOUT,
+      depth: 26,
+      snoutDepth: 0,
+      snoutCenterY: 0.56,
+    };
+
+    const snoutCenter = evalReliefSurface(0, 0.56, halfW, halfH, withSnout);
+    const bareCenter = evalReliefSurface(0, 0.56, halfW, halfH, withoutSnout);
+
+    assert.ok(
+      Math.abs(snoutCenter.z - bareCenter.z - 18) < 1e-6,
+      `鼻吻中心应严格高出无鼻吻球面 snoutDepth=18，实际差值 ${snoutCenter.z - bareCenter.z}`,
+    );
+
+    const lateralShift = (u, v, params) => {
+      const surf = evalReliefSurface(u, v, halfW, halfH, params);
+      const lx = u * halfW;
+      const ly = (v - 0.5) * 2 * halfH;
+      const p0 = projectCurvedPoint(lx, ly, surf.z, 0, 0, focal, true);
+      const pYaw = projectCurvedPoint(lx, ly, surf.z, yaw, 0, focal, true);
+      return pYaw.x - p0.x;
+    };
+
+    const snoutDx = lateralShift(0, 0.56, withSnout);
+    const bareCenterDx = lateralShift(0, 0.56, withoutSnout);
+    const leftEyeDx = lateralShift(-0.55, 0.42, withSnout);
+    const rightEyeDx = lateralShift(0.55, 0.42, withSnout);
+
+    assert.ok(snoutDx > bareCenterDx * 1.5, `鼻吻中心位移 (${snoutDx}) 应显著大于无鼻吻中心 (${bareCenterDx})`);
+    assert.ok(
+      Math.abs(snoutDx) > Math.abs(leftEyeDx) + 2,
+      `鼻吻中心横向位移 (${snoutDx}) 应显著大于左侧眼窝位移 (${leftEyeDx})`,
+    );
+    assert.ok(
+      Math.abs(snoutDx) > Math.abs(rightEyeDx) + 5,
+      `鼻吻中心横向位移 (${snoutDx}) 应显著大于右侧眼窝位移 (${rightEyeDx})`,
+    );
+  });
+
+  it('BELL_SKIRT 与 RIBBON_LIMB 柔性变形有效，且全表面族法线保持单位长度与 nz > 0', () => {
+    const { evalReliefSurface, RELIEF_KIND } = reliefMod;
+
+    // BELL_SKIRT 褶皱、摆动与裙摆外扩
+    const skirtParams = {
+      kind: RELIEF_KIND.BELL_SKIRT,
+      depth: 34,
+      pleatAmp: 4.5,
+      pleatFreq: 7,
+      pleatPhase: 0.2,
+      midShift: 12,
+      waveAmp: 5,
+      wavePhase: 0.9,
+      flare: 0.18,
+    };
+    const skirtTop = evalReliefSurface(0.4, 0, 90, 120, skirtParams);
+    const skirtBottomPos = evalReliefSurface(0.5, 1, 90, 120, skirtParams);
+    const skirtBottomNeg = evalReliefSurface(-0.5, 1, 90, 120, skirtParams);
+    assert.equal(skirtTop.dx, 0, '裙摆腰部锚点 v=0 处水平偏移应为 0');
+    assert.ok(Math.abs(skirtBottomPos.dx) > 1, '裙摆底部 v=1 处应产生明显横向变形');
+    assert.ok(
+      skirtBottomPos.dx - skirtBottomNeg.dx > 10,
+      'flare > 0 应使裙摆左右外扩张开',
+    );
+    // 校验褶皱沿 u 产生凹凸起伏
+    const pleatCrest = evalReliefSurface(0, 1, 90, 120, {
+      kind: RELIEF_KIND.BELL_SKIRT,
+      depth: 34,
+      pleatAmp: 5,
+      pleatFreq: 6,
+      pleatPhase: 0,
+    });
+    const pleatTrough = evalReliefSurface(1 / 6, 1, 90, 120, {
+      kind: RELIEF_KIND.BELL_SKIRT,
+      depth: 34,
+      pleatAmp: 5,
+      pleatFreq: 6,
+      pleatPhase: 0,
+    });
+    assert.ok(pleatCrest.z - pleatTrough.z > 8, '褶皱波峰与波谷应呈现明显深度差');
+
+    // RIBBON_LIMB 中段与末梢弯曲
+    const ribbonParams = {
+      kind: RELIEF_KIND.RIBBON_LIMB,
+      depth: 18,
+      midShift: 14,
+      tipShift: -16,
+      waveAmp: 3.5,
+      wavePhase: 0.4,
+      flare: 0.1,
+    };
+    const ribbonRoot = evalReliefSurface(0, 0, 40, 100, ribbonParams);
+    const ribbonMid = evalReliefSurface(0, 0.5, 40, 100, ribbonParams);
+    const ribbonTip = evalReliefSurface(0, 1, 40, 100, ribbonParams);
+    assert.equal(ribbonRoot.dx, 0, '丝带/肢体根部 v=0 偏移应为 0');
+    assert.notEqual(ribbonMid.dx, 0, '丝带中段应响应 midShift/wave');
+    assert.ok(ribbonTip.z > ribbonRoot.z, '负 tipShift 在末梢应按 -0.22 * tip * v^2 抬升 z');
+
+    // 全表面族网格法线单位长度检查
+    const familyConfigs = [
+      { kind: RELIEF_KIND.FLAT, depth: 0 },
+      { kind: RELIEF_KIND.ELLIPSOID, depth: 38 },
+      { kind: RELIEF_KIND.HEAD_SNOUT, depth: 26, snoutDepth: 18, snoutCenterY: 0.56 },
+      skirtParams,
+      { kind: RELIEF_KIND.CYLINDER_HAT, depth: 28 },
+      ribbonParams,
+    ];
+    for (const params of familyConfigs) {
+      for (const u of [-1, -0.5, 0, 0.5, 1]) {
+        for (const v of [0, 0.25, 0.5, 0.75, 1]) {
+          const surf = evalReliefSurface(u, v, 80, 100, params);
+          assertUnitOutwardNormal(surf, `kind=${params.kind}(u=${u},v=${v})`);
+        }
+      }
+    }
+
+    // 对称球面法线方向性校验
+    const nLeft = evalReliefSurface(-0.6, 0.5, 80, 100, { kind: RELIEF_KIND.ELLIPSOID, depth: 38 });
+    const nMid = evalReliefSurface(0, 0.5, 80, 100, { kind: RELIEF_KIND.ELLIPSOID, depth: 38 });
+    const nRight = evalReliefSurface(0.6, 0.5, 80, 100, { kind: RELIEF_KIND.ELLIPSOID, depth: 38 });
+    assert.ok(nLeft.nx < 0, '左侧曲面法线 nx 应指向左 (< 0)');
+    assert.ok(Math.abs(nMid.nx) < 1e-5, '中轴曲面法线 nx 应接近 0');
+    assert.ok(nRight.nx > 0, '右侧曲面法线 nx 应指向右 (> 0)');
+  });
+
+  it('极值与退化边界 (halfW=0, focalLength=0, u=±1, v=0/1, 超界深度) 不产出 NaN/Infinity', () => {
+    const { evalReliefSurface, projectCurvedPoint, RELIEF_KIND } = reliefMod;
+
+    const kinds = Object.values(RELIEF_KIND);
+    const edgeCoords = [
+      [-1, 0],
+      [-1, 1],
+      [1, 0],
+      [1, 1],
+      [-2, -0.5],
+      [2, 1.5],
+    ];
+    const edgeSizes = [
+      [0, 0],
+      [0, 100],
+      [80, 0],
+      [-40, -60],
+    ];
+
+    for (const kind of kinds) {
+      for (const [hw, hh] of edgeSizes) {
+        for (const [u, v] of edgeCoords) {
+          const surf = evalReliefSurface(u, v, hw, hh, {
+            kind,
+            depth: 32,
+            snoutDepth: 15,
+            pleatAmp: 4,
+            midShift: 10,
+            tipShift: 10,
+            waveAmp: 5,
+            flare: 0.2,
+          });
+          assert.ok(Number.isFinite(surf.z), `kind=${kind} z 非有限值`);
+          assert.ok(Number.isFinite(surf.dx), `kind=${kind} dx 非有限值`);
+          assert.ok(Number.isFinite(surf.dy), `kind=${kind} dy 非有限值`);
+          assertUnitOutwardNormal(surf, `edge kind=${kind} hw=${hw} hh=${hh} u=${u} v=${v}`);
+        }
+      }
+    }
+
+    // focalLength = 0 应安全回退至默认焦距 680，不出现除零 NaN/Infinity
+    const zeroFocal = projectCurvedPoint(45, -30, 28, 0.35, -0.1, 0, true);
+    const defaultFocal = projectCurvedPoint(45, -30, 28, 0.35, -0.1, 680, true);
+    assertFinitePoint3(zeroFocal, 'zeroFocal');
+    assert.ok(Number.isFinite(zeroFocal.scale));
+    assert.ok(Math.abs(zeroFocal.x - defaultFocal.x) < 1e-9);
+    assert.ok(Math.abs(zeroFocal.y - defaultFocal.y) < 1e-9);
+
+    // 极端深度 z > focalLength 触发分母 Math.max(80, ...) 保护
+    const extremeZ = projectCurvedPoint(50, 20, 9999, 0.35, 0.2, 680, true);
+    assertFinitePoint3(extremeZ, 'extremeZ');
+    assert.ok(Number.isFinite(extremeZ.scale) && extremeZ.scale > 0);
+  });
+
+  it('createStandingReliefController: flipY UV 映射、setDeform、setPoseHint、dispose 与着色器源码校验', () => {
+    const { createStandingReliefController, RELIEF_KIND } = reliefMod;
+
+    const texFlipTrue = new THREE.Texture();
+    texFlipTrue.flipY = true;
+    texFlipTrue.colorSpace = THREE.SRGBColorSpace;
+
+    const texFlipFalse = new THREE.Texture();
+    texFlipFalse.flipY = false;
+
+    const ctrl = createStandingReliefController({
+      map: texFlipTrue,
+      reliefKind: RELIEF_KIND.ELLIPSOID,
+      reliefDepth: 38,
+      halfSize: [90, 110],
+      focalLength: 1400,
+    });
+
+    assert.ok(ctrl.material instanceof THREE.ShaderMaterial);
+    const { uniforms } = ctrl.material;
+
+    // 1. 着色器源码契约：零偏置差值光影 + uMirrorU
+    assert.ok(
+      ctrl.material.fragmentShader.includes('dot(nWorld, keyDir) - dot(nRest, keyDir)'),
+      '片元着色器必须包含零偏置差值光影公式 dot(nWorld, keyDir) - dot(nRest, keyDir)',
+    );
+    assert.ok(
+      ctrl.material.vertexShader.includes('uMirrorU'),
+      '顶点着色器必须包含 uMirrorU 水平镜像 uniform',
+    );
+
+    // 2. 全图与图集区域在 flipY = true / false 下的 UV 映射
+    assert.deepEqual(uniforms.uUvRect.value.toArray(), [0, 0, 1, 1]);
+
+    ctrl.setAtlasRegion(100, 50, 200, 100, 1000, 500);
+    assert.ok(Math.abs(uniforms.uUvRect.value.x - 0.1) < 1e-9);
+    assert.ok(Math.abs(uniforms.uUvRect.value.y - 0.7) < 1e-9, 'flipY=true 时 vOff = 1 - (50+100)/500 = 0.7');
+    assert.ok(Math.abs(uniforms.uUvRect.value.z - 0.2) < 1e-9);
+    assert.ok(Math.abs(uniforms.uUvRect.value.w - 0.2) < 1e-9);
+
+    // 切换至 flipY = false 纹理时自动重算 atlas UV
+    ctrl.setMap(texFlipFalse);
+    assert.equal(uniforms.uMapIsLinear.value, 0);
+    texFlipFalse.colorSpace = THREE.LinearSRGBColorSpace;
+    ctrl.material.onBeforeRender(null, null, null, null, ctrl.material, null);
+    assert.equal(uniforms.uMapIsLinear.value, 1, 'onBeforeRender 应动态同步纹理色彩空间变更');
+    texFlipFalse.colorSpace = THREE.NoColorSpace;
+    ctrl.material.onBeforeRender(null, null, null, null, ctrl.material, null);
+    assert.equal(uniforms.uMapIsLinear.value, 0);
+    assert.ok(Math.abs(uniforms.uUvRect.value.x - 0.1) < 1e-9);
+    assert.ok(Math.abs(uniforms.uUvRect.value.y - 0.1) < 1e-9, 'flipY=false 时 vOff = 50/500 = 0.1');
+    assert.ok(Math.abs(uniforms.uUvRect.value.z - 0.2) < 1e-9);
+    assert.ok(Math.abs(uniforms.uUvRect.value.w - 0.2) < 1e-9);
+
+    ctrl.setFullTexture();
+    assert.deepEqual(uniforms.uUvRect.value.toArray(), [0, 1, 1, -1], 'flipY=false 全图 UV 应翻转 V');
+
+    // texW=0 / texH=0 退化边界不产生 Infinity/NaN
+    ctrl.setAtlasRegion(0, 0, 0, 0, 0, 0);
+    for (const val of uniforms.uUvRect.value.toArray()) {
+      assert.ok(Number.isFinite(val), `零纹理尺寸下 uUvRect 分量应为有限数，实际 ${val}`);
+    }
+
+    // 3. setDeform / setPoseHint / setRelief / setHalfSize
+    ctrl.setDeform({
+      mirrorU: true,
+      depthShade: 0.4,
+      midShift: 5.5,
+      tipShift: -3.2,
+      waveAmp: 2.1,
+      wavePhase: 1.4,
+      pleatAmp: 3.0,
+      pleatFreq: 9,
+      pleatPhase: 0.25,
+      flare: 0.12,
+      lengthScale: 0.92,
+      opacity: 0.85,
+    });
+    assert.equal(uniforms.uMirrorU.value, 1);
+    assert.equal(uniforms.uDepthShade.value, 0.4);
+    assert.equal(uniforms.uMidShift.value, 5.5);
+    assert.equal(uniforms.uTipShift.value, -3.2);
+    assert.equal(uniforms.uWaveAmp.value, 2.1);
+    assert.equal(uniforms.uWavePhase.value, 1.4);
+    assert.equal(uniforms.uPleatAmp.value, 3.0);
+    assert.equal(uniforms.uPleatFreq.value, 9);
+    assert.equal(uniforms.uPleatPhase.value, 0.25);
+    assert.equal(uniforms.uFlare.value, 0.12);
+    assert.equal(uniforms.uLengthScale.value, 0.92);
+    assert.equal(uniforms.uOpacity.value, 0.85);
+
+    ctrl.setDeform({ mirrorU: false });
+    assert.equal(uniforms.uMirrorU.value, 0);
+
+    ctrl.setPoseHint(0.35, -0.15);
+    assert.equal(uniforms.uYawHint.value, 0.35);
+    assert.equal(uniforms.uPitchHint.value, -0.15);
+
+    ctrl.setRelief(RELIEF_KIND.HEAD_SNOUT, 26, 18, 0.56);
+    assert.equal(uniforms.uReliefKind.value, RELIEF_KIND.HEAD_SNOUT);
+    assert.equal(uniforms.uReliefDepth.value, 26);
+    assert.equal(uniforms.uSnoutDepth.value, 18);
+    assert.equal(uniforms.uSnoutCenterY.value, 0.56);
+
+    ctrl.setHalfSize(75, 85);
+    assert.deepEqual(uniforms.uHalfSize.value.toArray(), [75, 85]);
+
+    // 4. dispose() 正常释放
+    let disposed = false;
+    ctrl.material.addEventListener('dispose', () => {
+      disposed = true;
+    });
+    assert.doesNotThrow(() => ctrl.dispose());
+    assert.equal(disposed, true, 'ctrl.dispose() 应触发 material.dispose()');
+
+    texFlipTrue.dispose();
+    texFlipFalse.dispose();
+  });
+});
+
+describe('src/rosewatchRig.ts', () => {
+  it('perspectiveScale: z>0 放大、z<0 缩小、极端 z 钳制在 [0.86, 1.18]', () => {
+    const { perspectiveScale } = rigMod;
+
+    assert.equal(perspectiveScale(0), 1);
+    assert.ok(perspectiveScale(40) > 1, 'z > 0 时应放大 (> 1)');
+    assert.ok(perspectiveScale(-40) < 1, 'z < 0 时应缩小 (< 1)');
+    assert.ok(perspectiveScale(80) > perspectiveScale(40), 'z 越大放大倍率越高');
+    assert.ok(perspectiveScale(-80) < perspectiveScale(-40), 'z 越负缩小倍率越低');
+
+    // 极端正负深度钳制，且不出现除零
+    assert.equal(perspectiveScale(600), 1.18);
+    assert.equal(perspectiveScale(920), 1.18);
+    assert.equal(perspectiveScale(1e6), 1.18);
+    assert.equal(perspectiveScale(-600), 0.86);
+    assert.equal(perspectiveScale(-1e6), 0.86);
+  });
+
+  it('orbitJoint3D: yaw>0 左肩前探 +Z、右肩后退 -Z，且两肩水平距离按 cos(yaw) 收敛', () => {
+    const { armRest, orbitJoint3D } = rigMod;
+    const centerX = 278;
+    const restLeft = armRest.left.shoulder; // x = 208 < 278
+    const restRight = armRest.right.shoulder; // x = 348 > 278
+    const restSpan = restRight.x - restLeft.x;
+
+    // 零偏航原位不变
+    const zeroLeft = orbitJoint3D(restLeft, centerX, 0);
+    assert.deepEqual(zeroLeft, restLeft);
+
+    // yaw > 0：面向右转，左肩前探 +Z，右肩后退 -Z
+    const yaw = 0.35;
+    const leftPos = orbitJoint3D(restLeft, centerX, yaw);
+    const rightPos = orbitJoint3D(restRight, centerX, yaw);
+
+    assert.ok(leftPos.z > restLeft.z, `yaw > 0 时左肩应前探 +Z，实际 ${leftPos.z}`);
+    assert.ok(rightPos.z < restRight.z, `yaw > 0 时右肩应后退 -Z，实际 ${rightPos.z}`);
+    assert.ok(leftPos.z > rightPos.z, `left.z (${leftPos.z}) 应严格大于 right.z (${rightPos.z})`);
+    assert.equal(leftPos.y, restLeft.y);
+    assert.equal(rightPos.y, restRight.y);
+
+    const orbitedSpan = rightPos.x - leftPos.x;
+    assert.ok(
+      Math.abs(orbitedSpan - restSpan * Math.cos(yaw)) < 1e-9,
+      `两肩水平距离 (${orbitedSpan}) 应按 cos(yaw) 收敛为 ${restSpan * Math.cos(yaw)}`,
+    );
+
+    // yaw < 0 镜像对称
+    const leftNeg = orbitJoint3D(restLeft, centerX, -yaw);
+    const rightNeg = orbitJoint3D(restRight, centerX, -yaw);
+    assert.ok(rightNeg.z > leftNeg.z, 'yaw < 0 时右肩应前探，right.z > left.z');
+    assert.ok(Math.abs(rightNeg.x - leftNeg.x - restSpan * Math.cos(yaw)) < 1e-9);
+  });
+
+  it('solveLegWithYaw: pelvisYaw=±0.35 返回合法有限坐标并保持大小腿骨骼长度约束', () => {
+    const { legRest, solveLegWithYaw, magnitude, subtract, point } = rigMod;
+
+    for (const side of ['left', 'right']) {
+      const rest = legRest[side];
+      const expectedUpper = magnitude(subtract(rest.knee, rest.hip));
+      const expectedLower = magnitude(subtract(rest.ankle, rest.knee));
+
+      const targets = [
+        rest.ankle,
+        point(rest.ankle.x + 18, rest.ankle.y - 45, 24),
+        // 极端不可达目标与零距离退化目标
+        point(rest.ankle.x + 800, rest.ankle.y + 900, 300),
+        rest.hip,
+      ];
+
+      for (const pelvisYaw of [-0.35, 0, 0.35]) {
+        for (const target of targets) {
+          const chain = solveLegWithYaw(side, target, pelvisYaw);
+          assertFinitePoint3(chain.root, `${side}.root(yaw=${pelvisYaw})`);
+          assertFinitePoint3(chain.joint, `${side}.joint(yaw=${pelvisYaw})`);
+          assertFinitePoint3(chain.end, `${side}.end(yaw=${pelvisYaw})`);
+
+          const upperLen = magnitude(subtract(chain.joint, chain.root));
+          const lowerLen = magnitude(subtract(chain.end, chain.joint));
+          assert.ok(
+            Math.abs(upperLen - expectedUpper) < 1e-5,
+            `${side} 大腿骨长偏移: got=${upperLen}, expected=${expectedUpper}`,
+          );
+          assert.ok(
+            Math.abs(lowerLen - expectedLower) < 1e-5,
+            `${side} 小腿骨长偏移: got=${lowerLen}, expected=${expectedLower}`,
+          );
+        }
+      }
+    }
+
+    // 校验 pelvisYaw = +0.35 时左髋前探、右髋后退
+    const leftChain = solveLegWithYaw('left', legRest.left.ankle, 0.35);
+    const rightChain = solveLegWithYaw('right', legRest.right.ankle, 0.35);
+    assert.ok(leftChain.root.z > rightChain.root.z, 'pelvisYaw > 0 时左髋应较右髋前探');
+  });
+});
+
+describe('src/standingArtMesh3d.ts', () => {
+  it('StandingArtMeshStage.syncViewport 与 artToStage 确保 22° 透视相机 z=0 平面与 2D 艺术坐标系 1:1 对齐', () => {
+    const { StandingArtMeshStage } = stageMod;
+
+    // 1. 单位比例 (artTop=0, artScale=1) 下 artMidY 精确等于 logicalH / 2
+    const unitStage = new StandingArtMeshStage(278, 0, 1);
+    unitStage.syncViewport(420, 440, 10, -5);
+
+    assert.ok(unitStage.focalLength > 1000, `focalLength 应 > 1000，实际 ${unitStage.focalLength}`);
+    assert.equal(unitStage.artMidY, 440 / 2, 'artTop=0, artScale=1 时 artMidY 应精确等于 logicalH / 2');
+
+    const centerStage = unitStage.artToStage(unitStage.artCenter, unitStage.artMidY, 0);
+    assert.equal(centerStage.x, 0);
+    assert.equal(centerStage.y, 0);
+    assert.equal(centerStage.z, 0);
+    assert.deepEqual(unitStage.bodyRoot.position.toArray(), [10, 5, 0]);
+    assert.deepEqual(unitStage.fgRoot.position.toArray(), [10, 5, 0]);
+
+    // 2. 实际缩放角色场景 (artCenter=278, artTop=18, artScale=0.58) 下验证 1:1 透视投影对齐
+    const logicalW = 420;
+    const logicalH = 440;
+    const artCenter = 278;
+    const artTop = 18;
+    const artScale = 0.58;
+    const scaledStage = new StandingArtMeshStage(artCenter, artTop, artScale);
+    scaledStage.syncViewport(logicalW, logicalH, 10, -5);
+
+    assert.ok(scaledStage.focalLength > 1000, `缩放后 focalLength 应 > 1000，实际 ${scaledStage.focalLength}`);
+    assert.ok(
+      Math.abs(artTop + scaledStage.artMidY * artScale - logicalH / 2) < 1e-9,
+      'artMidY 经 artScale/artTop 变换后应精确对应 logicalH / 2',
+    );
+
+    const originVec = scaledStage.artToStage(artCenter, scaledStage.artMidY, 0);
+    assert.deepEqual(originVec.toArray(), [0, 0, 0]);
+
+    // 通过 22° 透视相机投影矩阵检验 z = 0 平面上多组艺术坐标点 1:1 落点
+    const artTestPoints = [
+      [artCenter, scaledStage.artMidY],
+      [208, 214],
+      [348, 214],
+      [251, 344],
+      [305, 680],
+    ];
+    for (const [ax, ay] of artTestPoints) {
+      const stagePt = scaledStage.artToStage(ax, ay, 0);
+      const ndc = stagePt.clone().project(scaledStage.camera);
+      const screenX = (ndc.x * 0.5 + 0.5) * logicalW;
+      const screenY = (0.5 - ndc.y * 0.5) * logicalH;
+      const expectedScreenX = logicalW * 0.5 + (ax - artCenter) * artScale;
+      const expectedScreenY = artTop + ay * artScale;
+
+      assert.ok(
+        Math.abs(screenX - expectedScreenX) < 1e-6,
+        `z=0 点 (${ax},${ay}) 投影 X 偏差: got=${screenX}, expected=${expectedScreenX}`,
+      );
+      assert.ok(
+        Math.abs(screenY - expectedScreenY) < 1e-6,
+        `z=0 点 (${ax},${ay}) 投影 Y 偏差: got=${screenY}, expected=${expectedScreenY}`,
+      );
+    }
+  });
+
+  it('StandingArtMeshStage.renderPass 在零尺寸/异常画布下安全返回 false，正常路径正确 blit', () => {
+    const { StandingArtMeshStage } = stageMod;
+    const stage = new StandingArtMeshStage(278, 0, 1);
+    stage.syncViewport(420, 440, 0, 0);
+
+    const createMockRenderer = ({ zeroCanvasAfterResize = false } = {}) => {
+      let dpr = 1;
+      let width = 0;
+      let height = 0;
+      const domElement = { width: 0, height: 0 };
+      const calls = { render: [], setPixelRatio: [], setSize: [] };
+
+      const renderer = {
+        domElement,
+        autoClear: false,
+        getPixelRatio: () => dpr,
+        setPixelRatio: (r) => {
+          dpr = r;
+          calls.setPixelRatio.push(r);
+        },
+        getSize: (target) => target.set(width, height),
+        setSize: (w, h) => {
+          width = w;
+          height = h;
+          calls.setSize.push([w, h]);
+          if (zeroCanvasAfterResize) {
+            domElement.width = 0;
+            domElement.height = 0;
+          } else {
+            domElement.width = Math.floor(w * dpr);
+            domElement.height = Math.floor(h * dpr);
+          }
+        },
+        getRenderTarget: () => null,
+        setRenderTarget: () => {},
+        setViewport: () => {},
+        setScissorTest: () => {},
+        setClearColor: () => {},
+        render: (scene, camera) => {
+          calls.render.push({ scene, camera });
+        },
+      };
+      return { renderer, calls };
+    };
+
+    const drawCalls = [];
+    const mockCtx = {
+      drawImage: (...args) => drawCalls.push(args),
+    };
+
+    // 1. logicalW <= 0 或 logicalH <= 0 直接返回 false，不抛异常、不渲染、不绘制
+    const { renderer: r0, calls: c0 } = createMockRenderer();
+    assert.equal(stage.renderPass(r0, mockCtx, false, 0, 440), false);
+    assert.equal(stage.renderPass(r0, mockCtx, false, 420, 0), false);
+    assert.equal(stage.renderPass(r0, mockCtx, true, -20, -10), false);
+    assert.equal(c0.render.length, 0);
+    assert.equal(drawCalls.length, 0);
+
+    // 2. 模拟浏览器环境下的零尺寸异常画布 (canvas.width === 0) 与正常路径
+    const prevWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', {
+      value: { devicePixelRatio: 2 },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const { renderer: brokenRenderer, calls: brokenCalls } = createMockRenderer({
+        zeroCanvasAfterResize: true,
+      });
+      assert.equal(
+        stage.renderPass(brokenRenderer, mockCtx, false, 420, 440),
+        false,
+        '零尺寸离屏画布下应安全返回 false',
+      );
+      assert.equal(brokenCalls.render.length, 1);
+      assert.equal(drawCalls.length, 0, '零尺寸离屏画布不得调用 ctx.drawImage');
+
+      // 正常路径：bodyPass 与 fgPass
+      const { renderer: okRenderer, calls: okCalls } = createMockRenderer();
+      assert.equal(stage.renderPass(okRenderer, mockCtx, false, 420, 440), true);
+      assert.equal(stage.renderPass(okRenderer, mockCtx, true, 420, 440), true);
+
+      assert.equal(okCalls.setPixelRatio[0], 1.6, 'DPR 应被钳制在上限 1.6');
+      assert.equal(okCalls.render.length, 2);
+      assert.equal(okCalls.render[0].scene, stage.bodyScene);
+      assert.equal(okCalls.render[1].scene, stage.fgScene);
+      assert.equal(drawCalls.length, 2);
+      assert.deepEqual(drawCalls[0].slice(1), [0, 0, 420, 440]);
+    } finally {
+      if (prevWindowDescriptor) {
+        Object.defineProperty(globalThis, 'window', prevWindowDescriptor);
+      } else {
+        delete globalThis.window;
+      }
+    }
+  });
+
+  it('ArtSpritePart3D 与 PlushArmTube3D 坐标转换、姿态设置与几何更新无异常', () => {
+    const { ArtSpritePart3D, PlushArmTube3D, createSpriteTexture, RELIEF_KIND } = stageMod;
+
+    const spriteTex = createSpriteTexture({ width: 128, height: 128 });
+    assert.equal(spriteTex.colorSpace, THREE.SRGBColorSpace);
+    assert.equal(spriteTex.minFilter, THREE.LinearFilter);
+    assert.equal(spriteTex.magFilter, THREE.LinearFilter);
+    assert.equal(spriteTex.generateMipmaps, false);
+    spriteTex.dispose();
+
+    const tex = new THREE.Texture();
+    const part = new ArtSpritePart3D({
+      map: tex,
+      reliefKind: RELIEF_KIND.ELLIPSOID,
+      reliefDepth: 38,
+      halfSize: [50, 60],
+    });
+    part.setArtRect(200, 100, 120, 160, 278, 220, 12);
+    // 中心 (260, 180) 相对 (278, 220): x = -18, y = +(220 - 180) = +40, z = 12
+    assert.deepEqual(part.mesh.position.toArray(), [-18, 40, 12]);
+    part.setPose(0.25, -0.1, 0.08, 15, { mirrorU: true, depthShade: 0.3 });
+    assert.equal(part.mesh.rotation.order, 'YXZ');
+    assert.equal(part.mesh.rotation.y, 0.25);
+    assert.equal(part.mesh.rotation.x, -0.1);
+    assert.equal(part.mesh.rotation.z, -0.08);
+    assert.equal(part.mesh.renderOrder, 15);
+    assert.doesNotThrow(() => part.dispose());
+    tex.dispose();
+
+    const arm = new PlushArmTube3D();
+    arm.updateCurve(
+      new THREE.Vector3(-40, 20, 0),
+      new THREE.Vector3(-60, -10, 35),
+      new THREE.Vector3(-30, -55, 65),
+      18,
+      12,
+      58,
+      0.1,
+      new THREE.Vector3(-52, 12, 8),
+    );
+    assert.equal(arm.group.children.length, 7, '应包含近端袖管 + 远端小臂 + 根球 + 掌球 + 3 趾球');
+    assert.equal(arm.group.children[0].renderOrder, 57, '近端袖内根段应位于袖口盖片 (58) 之下');
+    assert.equal(arm.group.children[1].renderOrder, 60, '远端小臂应位于袖口盖片 (58) 之上');
+    const posAttr = arm.group.children[0].geometry.getAttribute('position');
+    const normAttr = arm.group.children[0].geometry.getAttribute('normal');
+    for (let i = 0; i < posAttr.array.length; i++) {
+      assert.ok(Number.isFinite(posAttr.array[i]), `臂管顶点索引 ${i} 应为有限数`);
+    }
+    for (let v = 0; v < normAttr.count; v++) {
+      const len = Math.hypot(normAttr.getX(v), normAttr.getY(v), normAttr.getZ(v));
+      assert.ok(Math.abs(len - 1) < 1e-4, `臂管顶点 ${v} 法线应为单位向量，实际 ${len}`);
+    }
+
+    // 校验跨越 |tang.z| = 0.92 阈值时平行输运标架连续无扭转（无缩腰断层）
+    arm.updateCurve(
+      new THREE.Vector3(-102, 55, 20),
+      new THREE.Vector3(-90, 48, 54),
+      new THREE.Vector3(-36, 18, 50),
+      12,
+      11.5,
+      58,
+      0,
+      new THREE.Vector3(-115, 47, 26),
+    );
+    const radialSegs = 12;
+    const rings = normAttr.count / radialSegs - 1;
+    for (let r = 0; r < rings; r++) {
+      const i0 = r * radialSegs;
+      const i1 = (r + 1) * radialSegs;
+      const dot =
+        normAttr.getX(i0) * normAttr.getX(i1) +
+        normAttr.getY(i0) * normAttr.getY(i1) +
+        normAttr.getZ(i0) * normAttr.getZ(i1);
+      assert.ok(dot > 0.85, `相邻截面环 ${r}->${r + 1} 法线不得发生突变翻转，实际 dot=${dot}`);
+    }
+
+    // 校验正对镜头延伸 (|tang.z| > 0.92) 与末端重合退化 (end === ctrl) 分支不产生 NaN
+    arm.updateCurve(
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0, 60),
+      new THREE.Vector3(0, 0, 60),
+      16,
+      10,
+      22,
+      0.1,
+    );
+    for (let i = 0; i < posAttr.array.length; i++) {
+      assert.ok(Number.isFinite(posAttr.array[i]), `退化/正对镜头臂管顶点索引 ${i} 应为有限数`);
+    }
+    for (const child of arm.group.children) {
+      assertFinitePoint3(child.position, 'PlushArmTube3D.child.position');
+    }
+    assert.doesNotThrow(() => arm.dispose());
+  });
+});
+
+describe('src/rosewatchMotion.ts', () => {
+  it('rosewatchActionDuration 与 isRosewatchAction 精确匹配全部 12 种动作时长契约', () => {
+    const { rosewatchActions, isRosewatchAction, rosewatchActionDuration } = motionMod;
+
+    const expectedDurations = {
+      dance: 5200,
+      finger_dance: 4200,
+      twist: 3600,
+      walk: 3100,
+      stand: 3000,
+      wave: 2200,
+      delight: 2200,
+      shy: 2100,
+      pout: 2000,
+      crouch: 1600,
+      kick: 1400,
+      jump: 1200,
+    };
+
+    assert.equal(rosewatchActions.length, 12);
+    for (const action of rosewatchActions) {
+      assert.equal(isRosewatchAction(action), true, `${action} 应被识别为合法动作`);
+      assert.equal(
+        rosewatchActionDuration(action),
+        expectedDurations[action],
+        `${action} 时长应为 ${expectedDurations[action]}ms`,
+      );
+    }
+    assert.equal(rosewatchActionDuration(null), 3000, 'null 动作应回退至默认待机时长 3000ms');
+    assert.equal(isRosewatchAction('sleep'), false);
+    assert.equal(isRosewatchAction(''), false);
+  });
+
+  it('stand 与 null 待机 114 BPM 微律动产出非全零姿态且保持反向微倾', () => {
+    const { getRosewatchMotion } = motionMod;
+
+    // 1. 真实 performance.now() 下 phase > 0 且姿态分量不全为零
+    const livePose = getRosewatchMotion('stand', 0);
+    assert.ok(Number.isFinite(livePose.phase) && livePose.phase > 0);
+    assert.ok(
+      Math.abs(livePose.x) + Math.abs(livePose.down) + Math.abs(livePose.yaw) + Math.abs(livePose.lean) > 0,
+      '真实时钟下 stand 待机微律动不应全为零',
+    );
+
+    // 2. 受控时钟采样验证 114 BPM 律动公式幅度与 S 型微倾反号关系
+    const origNow = performance.now;
+    try {
+      performance.now = () => 600; // g = 0.6 * 2.1 = 1.26 rad
+      const standPose = getRosewatchMotion('stand', 0);
+      const nullPose = getRosewatchMotion(null, 0);
+
+      assert.ok(Math.abs(standPose.x) > 4.5 && Math.abs(standPose.x) <= 5.2, `stand.x 幅度异常: ${standPose.x}`);
+      assert.ok(standPose.down > 0.5 && standPose.down <= 2.8, `stand.down 幅度异常: ${standPose.down}`);
+      assert.ok(Math.abs(standPose.yaw) > 0.07 && Math.abs(standPose.yaw) <= 0.085, `stand.yaw 幅度异常: ${standPose.yaw}`);
+      assert.ok(Math.abs(standPose.lean) > 0.02 && Math.abs(standPose.lean) <= 0.028, `stand.lean 幅度异常: ${standPose.lean}`);
+      assert.equal(Math.sign(standPose.yaw), -Math.sign(standPose.lean), 'stand 待机应保持 yaw 与 lean 反号平衡');
+      assert.equal(standPose.arms, 0, 'stand 待机不强制接管手部权重');
+      assert.deepEqual(nullPose, standPose, 'action=null 应与 stand 产出一致待机律动');
+    } finally {
+      performance.now = origNow;
+    }
+  });
+
+  it('twist (3.6s) 与 finger_dance (4.2s) 严格满足 S 型头胯反向微倾 (yaw * lean < 0) 与两段手势切换', () => {
+    const { getRosewatchMotion, bodyMotionArm } = motionMod;
+
+    // 采样覆盖正负半周多个活跃拍点，校验顶胯 x 与偏航 yaw 同号、上身微倾 lean 严格反号
+    const activeTwistAges = [300, 650, 1100, 1550, 2050, 2500, 2950];
+    let sawPositiveYaw = false;
+    let sawNegativeYaw = false;
+
+    for (const age of activeTwistAges) {
+      const pose = getRosewatchMotion('twist', age);
+      assert.ok(Math.abs(pose.yaw) > 0.05, `twist(${age}ms) 应处于活跃摆动区间，实际 yaw=${pose.yaw}`);
+      assert.ok(pose.yaw * pose.lean < 0, `twist(${age}ms) 必须满足 yaw * lean < 0，实际 yaw=${pose.yaw}, lean=${pose.lean}`);
+      assert.equal(
+        Math.sign(pose.yaw),
+        -Math.sign(pose.lean),
+        `twist(${age}ms) 必须满足 Math.sign(yaw) === -Math.sign(lean)`,
+      );
+      assert.equal(Math.sign(pose.x), Math.sign(pose.yaw), `twist(${age}ms) 顶胯 x 应与 yaw 同向`);
+      if (pose.yaw > 0) sawPositiveYaw = true;
+      if (pose.yaw < 0) sawNegativeYaw = true;
+
+      // 屈膝—顶胯—换边：左右脚交替垫脚抬升
+      const leftLift = rigMod.legRest.left.ankle.y - pose.left.y;
+      const rightLift = rigMod.legRest.right.ankle.y - pose.right.y;
+      assert.ok(Math.abs(leftLift - rightLift) > 5, `twist(${age}ms) 应呈现左右交替垫脚高度差`);
+    }
+    assert.ok(sawPositiveYaw && sawNegativeYaw, '采样点应同时覆盖左右双向顶胯摆动');
+
+    // finger_dance 同样保持 S 型反向微倾，并在 2.0s 前后从脸颊猫爪 ('chin') 切换为头顶画圈 ('wave')
+    const fd1 = getRosewatchMotion('finger_dance', 950);
+    const fd2 = getRosewatchMotion('finger_dance', 2750);
+    assert.equal(Math.sign(fd1.yaw), -Math.sign(fd1.lean));
+    assert.equal(Math.sign(fd2.yaw), -Math.sign(fd2.lean));
+
+    const fdArmP1 = bodyMotionArm('finger_dance', 'right', fd1, 0.95, 'right');
+    const fdArmP2 = bodyMotionArm('finger_dance', 'right', fd2, 2.75, 'right');
+    assert.equal(fdArmP1.palm, 'chin', 'finger_dance 第一乐句 (0.95s) 手掌应为脸颊猫爪 chin');
+    assert.equal(fdArmP2.palm, 'wave', 'finger_dance 第二乐句 (2.75s) 手掌应切换为头顶挥舞 wave');
+    assert.ok(fdArmP1.wrist.z > fdArmP2.wrist.z + 20, '第一乐句胸前猫爪 Z 深度应显著大于第二乐句头顶画圈');
+  });
+
+  it('三段式热门宅舞 dance (5.2s) 在 0.8s / 2.5s / 4.2s 呈现显著不同的身体律动与手部编舞姿态', () => {
+    const { getRosewatchMotion, bodyMotionArm } = motionMod;
+    const { solveArm } = rigMod;
+
+    // 乐句 1 (0.8s < 1.75s): Caramelldansen 兔耳头侧高频弹跳
+    const m1 = getRosewatchMotion('dance', 800);
+    const l1 = bodyMotionArm('dance', 'left', m1, 0.8, 'right');
+    const r1 = bodyMotionArm('dance', 'right', m1, 0.8, 'right');
+
+    // 乐句 2 (1.75s <= 2.5s < 3.55s): 书记舞横向滑步 + 左右手交替前推镜头/托腮
+    const m2 = getRosewatchMotion('dance', 2500);
+    const l2 = bodyMotionArm('dance', 'left', m2, 2.5, 'right');
+    const r2 = bodyMotionArm('dance', 'right', m2, 2.5, 'right');
+
+    // 乐句 3 (4.2s >= 3.55s): 萝莉神 Drop 8 字电摇手腕旋转 + 双脚弹跳
+    const m3 = getRosewatchMotion('dance', 4200);
+    const l3 = bodyMotionArm('dance', 'left', m3, 4.2, 'right');
+    const r3 = bodyMotionArm('dance', 'right', m3, 4.2, 'right');
+
+    // 1. 身体姿态三段差异：手指张力梯度 (0.65 / 0.45 / 0.85)、重心横移与 S 型反倾
+    assert.ok(Math.abs(m1.fingers - 0.65) < 1e-6, `0.8s fingers 应为 0.65，实际 ${m1.fingers}`);
+    assert.ok(Math.abs(m2.fingers - 0.45) < 1e-6, `2.5s fingers 应为 0.45，实际 ${m2.fingers}`);
+    assert.ok(Math.abs(m3.fingers - 0.85) < 1e-6, `4.2s fingers 应为 0.85，实际 ${m3.fingers}`);
+    assert.equal(Math.sign(m1.yaw), -Math.sign(m1.lean), '0.8s 兔耳摇应保持 S 型反向微倾');
+    assert.equal(Math.sign(m3.yaw), -Math.sign(m3.lean), '4.2s Drop 段应保持 S 型反向微倾');
+    assert.ok(Math.abs(m2.x - m1.x) > 25, `2.5s 书记舞横移 (${m2.x}) 应与 0.8s (${m1.x}) 明显区分`);
+    assert.ok(Math.abs(m3.x - m2.x) > 4, `4.2s 横移 (${m3.x}) 应与 2.5s (${m2.x}) 区分`);
+
+    // 2. 手部编舞三段差异：
+    // 0.8s 双手对称举在头侧 ('wave' + 贴近头侧平面，Z 较小)
+    assert.equal(l1.palm, 'wave');
+    assert.equal(r1.palm, 'wave');
+    // 2.5s 左右手不对称交替：一侧前推镜头 ('wave'，大 +Z)，另一侧贴脸托腮 ('chin')
+    assert.notEqual(l2.palm, r2.palm, '2.5s 书记舞左右手应处于交替推镜/托腮的不对称手势');
+    assert.ok(
+      [l2.palm, r2.palm].includes('wave') && [l2.palm, r2.palm].includes('chin'),
+      '2.5s 应同时包含前推 wave 与托腮 chin 手势',
+    );
+    assert.ok(Math.abs(l2.wrist.z - r2.wrist.z) > 12, '2.5s 交替前推手与托腮手应呈现明显前后 Z 深度差');
+
+    // 4.2s 双手前伸 8 字电摇 ('wave')，前伸 Z 深度显著大于 0.8s 头侧兔耳，且正交相位使双手高度不同
+    assert.equal(l3.palm, 'wave');
+    assert.equal(r3.palm, 'wave');
+    assert.ok(l3.wrist.z > l1.wrist.z + 25, `4.2s 左手前伸 Z (${l3.wrist.z}) 应显著大于 0.8s 头侧兔耳 (${l1.wrist.z})`);
+    assert.ok(r3.wrist.z > r1.wrist.z + 25, `4.2s 右手前伸 Z (${r3.wrist.z}) 应显著大于 0.8s 头侧兔耳 (${r1.wrist.z})`);
+
+    // 经 IK 求解后三段双手末端 3D 空间位置两两显著不同
+    const solvedR1 = solveArm('right', r1).end;
+    const solvedR2 = solveArm('right', r2).end;
+    const solvedR3 = solveArm('right', r3).end;
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    assert.ok(dist(solvedR1, solvedR2) > 25, '0.8s 与 2.5s 右手 IK 末端空间距离应 > 25');
+    assert.ok(dist(solvedR2, solvedR3) > 20, '2.5s 与 4.2s 右手 IK 末端空间距离应 > 20');
+    assert.ok(dist(solvedR1, solvedR3) > 25, '0.8s 与 4.2s 右手 IK 末端空间距离应 > 25');
+  });
+
+  it('全动作矩阵 getRosewatchMotion / bodyMotionArm / dragMotionArm 有限性及骨骼长度守恒', () => {
+    const {
+      rosewatchActions,
+      getRosewatchMotion,
+      bodyMotionArm,
+      getRosewatchDragMotion,
+      dragMotionArm,
+      torsoOffset,
+    } = motionMod;
+    const { armRest, solveArm, magnitude, subtract } = rigMod;
+
+    const expectedArmLengths = {
+      left: {
+        upper: magnitude(subtract(armRest.left.elbow, armRest.left.shoulder)),
+        lower: magnitude(subtract(armRest.left.wrist, armRest.left.elbow)),
+      },
+      right: {
+        upper: magnitude(subtract(armRest.right.elbow, armRest.right.shoulder)),
+        lower: magnitude(subtract(armRest.right.wrist, armRest.right.elbow)),
+      },
+    };
+
+    const sampleAges = [0, 250, 800, 1500, 2500, 4200, 5500];
+    for (const action of rosewatchActions) {
+      for (const leads of ['left', 'right']) {
+        for (const age of sampleAges) {
+          const motion = getRosewatchMotion(action, age, leads);
+          for (const key of ['x', 'down', 'yaw', 'lean', 'arms', 'phase', 'fingers']) {
+            assert.ok(Number.isFinite(motion[key]), `${action}(age=${age},leads=${leads}).${key} 非有限数`);
+          }
+          assertFinitePoint3(motion.left, `${action}.left`);
+          assertFinitePoint3(motion.right, `${action}.right`);
+
+          const off = torsoOffset(208, 214, motion);
+          assert.ok(Number.isFinite(off.x) && Number.isFinite(off.y), `${action} torsoOffset 非有限数`);
+
+          for (const side of ['left', 'right']) {
+            const intent = bodyMotionArm(action, side, motion, age / 1000, leads);
+            assertFinitePoint3(intent.wrist, `${action}.${side}.wrist`);
+            assertFinitePoint3(intent.elbowGuide, `${action}.${side}.elbowGuide`);
+            assertFinitePoint3(intent.fingertipDirection, `${action}.${side}.fingertipDirection`);
+            assert.ok(Number.isFinite(intent.palmRoll ?? 0), `${action}.${side}.palmRoll 非有限数`);
+
+            const solved = solveArm(side, intent);
+            assertFinitePoint3(solved.root, `${action}.${side}.solved.root`);
+            assertFinitePoint3(solved.joint, `${action}.${side}.solved.joint`);
+            assertFinitePoint3(solved.end, `${action}.${side}.solved.end`);
+            assertFinitePoint3(solved.fingers, `${action}.${side}.solved.fingers`);
+
+            const upperLen = magnitude(subtract(solved.joint, solved.root));
+            const lowerLen = magnitude(subtract(solved.end, solved.joint));
+            assert.ok(
+              Math.abs(upperLen - expectedArmLengths[side].upper) < 1e-5,
+              `${action}.${side} 上臂骨长不守恒: got=${upperLen}`,
+            );
+            assert.ok(
+              Math.abs(lowerLen - expectedArmLengths[side].lower) < 1e-5,
+              `${action}.${side} 前臂骨长不守恒: got=${lowerLen}`,
+            );
+          }
+        }
+      }
+    }
+
+    // 校验拖拽悬空与落地缓冲动作链有限性
+    const dragPose = getRosewatchDragMotion(1, 0.45, 180, 0.35);
+    assert.ok(dragPose.down < -20, `拖拽提起 lift=1 时身体应上提 (down < -20)，实际 ${dragPose.down}`);
+    assertFinitePoint3(dragPose.left, 'dragPose.left');
+    assertFinitePoint3(dragPose.right, 'dragPose.right');
+    for (const side of ['left', 'right']) {
+      const dragArm = dragMotionArm(side, 1, 0.45, 0.35, 180);
+      const solvedDrag = solveArm(side, dragArm);
+      assertFinitePoint3(solvedDrag.end, `dragArm.${side}.end`);
+    }
+  });
+});

@@ -14,18 +14,48 @@ export class RosewatchDesk3D {
   private readonly camera = new THREE.PerspectiveCamera(22, 1, 0.1, 100);
   private readonly raycaster = new THREE.Raycaster();
   private readonly cursorNdc = new THREE.Vector2();
+  private readonly sizeScratch = new THREE.Vector2();
   private readonly presented = new Set<string>();
   private width = 420;
   private height = 440;
   private frame = '';
   private trackpadEnabled = false;
+  private contextLost = false;
+  private disposed = false;
+
+  private readonly handleContextLost = (event: Event): void => {
+    event.preventDefault();
+    this.contextLost = true;
+  };
+
+  private readonly handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.frame = '';
+  };
 
   constructor() {
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
     this.renderer.setClearColor(0, 0);
     this.gear.setStyle('3d');
     this.gear.setAccentColors('#8abaff', '#f5ae62');
     this.configure('65', 'cat', 420, 440, false);
+  }
+
+  /** Returns the shared offscreen WebGLRenderer when healthy, or null if lost/disposed. */
+  public getSharedRenderer(): THREE.WebGLRenderer | null {
+    return !this.disposed && !this.contextLost ? this.renderer : null;
+  }
+
+  /** Reports whether the underlying WebGL context is lost or already disposed. */
+  public isContextLost(): boolean {
+    return this.contextLost || this.disposed;
+  }
+
+  /** Returns the current logical CSS pixel dimensions of the desk viewport. */
+  public getLogicalSize(): { width: number; height: number } {
+    return { width: this.width, height: this.height };
   }
 
   public setAccentColors(primary: string, secondary: string): void {
@@ -50,6 +80,7 @@ export class RosewatchDesk3D {
     white = false,
     deskY?: number,
   ): void {
+    if (this.disposed) return;
     const macWhite = white && layout === 'macbook';
     const targetY = deskY ?? (layout === '108' ? 232 : 224);
     const frame = `${layout}/${orientation}/${width}/${height}/${macWhite ? 1 : 0}/${targetY}`;
@@ -122,10 +153,7 @@ export class RosewatchDesk3D {
   }
 
   public mousePoint(button: 'left' | 'right'): Point {
-    if (this.trackpadEnabled) {
-      return this.project(this.gear.mouseTopWorld());
-    }
-    return this.project(this.gear.mouseButtonWorld(button));
+    return this.project(this.trackpadEnabled ? this.gear.mouseTopWorld() : this.gear.mouseButtonWorld(button));
   }
 
   public hardwareOutline(): { keyboardFace: Point[]; mouseFace: Point[]; keyboard: Point[]; mouse: Point[] } {
@@ -213,12 +241,38 @@ export class RosewatchDesk3D {
   }
 
   public draw(ctx: CanvasRenderingContext2D): void {
+    if (this.contextLost || this.disposed || this.width <= 0 || this.height <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.6);
+    if (this.renderer.getPixelRatio() !== dpr) this.renderer.setPixelRatio(dpr);
+    const canvas = this.renderer.domElement;
+    this.renderer.getSize(this.sizeScratch);
+    if (
+      this.sizeScratch.x !== this.width ||
+      this.sizeScratch.y !== this.height ||
+      canvas.width !== Math.floor(this.width * dpr) ||
+      canvas.height !== Math.floor(this.height * dpr)
+    ) {
+      this.renderer.setSize(this.width, this.height, false);
+    }
+    if (this.renderer.getRenderTarget() !== null) this.renderer.setRenderTarget(null);
+    this.renderer.setViewport(0, 0, this.width, this.height);
+    this.renderer.setScissorTest(false);
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.autoClear = true;
     this.renderer.render(this.scene, this.camera);
-    ctx.drawImage(this.renderer.domElement, 0, 0, this.width, this.height);
+    if (canvas.width > 0 && canvas.height > 0) ctx.drawImage(canvas, 0, 0, this.width, this.height);
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.gear.dispose();
+    this.renderer.renderLists.dispose();
     this.renderer.dispose();
+    try {
+      this.renderer.forceContextLoss();
+    } catch {}
   }
 }
