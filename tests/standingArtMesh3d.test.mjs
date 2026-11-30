@@ -881,7 +881,7 @@ describe('src/rosewatchMotion.ts', () => {
     assert.equal(isRosewatchAction(''), false);
   });
 
-  it('stand 与 null 待机 114 BPM 微律动产出非全零姿态且保持反向微倾', () => {
+  it('stand 与 null 待机保持柔和呼吸微律动（收敛横向摆动、无机械钟摆感）且反向微倾', () => {
     const { getRosewatchMotion } = motionMod;
 
     // 1. 真实 performance.now() 下 phase > 0 且姿态分量不全为零
@@ -892,17 +892,17 @@ describe('src/rosewatchMotion.ts', () => {
       '真实时钟下 stand 待机微律动不应全为零',
     );
 
-    // 2. 受控时钟采样验证 114 BPM 律动公式幅度与 S 型微倾反号关系
+    // 2. 受控时钟采样验证柔和呼吸幅度与反向平衡关系
     const origNow = performance.now;
     try {
-      performance.now = () => 600; // g = 0.6 * 2.1 = 1.26 rad
+      performance.now = () => 600; // g = 0.6 * 1.9 = 1.14 rad
       const standPose = getRosewatchMotion('stand', 0);
       const nullPose = getRosewatchMotion(null, 0);
 
-      assert.ok(Math.abs(standPose.x) > 4.5 && Math.abs(standPose.x) <= 5.2, `stand.x 幅度异常: ${standPose.x}`);
-      assert.ok(standPose.down > 0.5 && standPose.down <= 2.8, `stand.down 幅度异常: ${standPose.down}`);
-      assert.ok(Math.abs(standPose.yaw) > 0.07 && Math.abs(standPose.yaw) <= 0.085, `stand.yaw 幅度异常: ${standPose.yaw}`);
-      assert.ok(Math.abs(standPose.lean) > 0.02 && Math.abs(standPose.lean) <= 0.028, `stand.lean 幅度异常: ${standPose.lean}`);
+      assert.ok(Math.abs(standPose.x) > 1.2 && Math.abs(standPose.x) <= 1.85, `stand.x 幅度异常: ${standPose.x}`);
+      assert.ok(standPose.down > 0.3 && standPose.down <= 2.25, `stand.down 幅度异常: ${standPose.down}`);
+      assert.ok(Math.abs(standPose.yaw) > 0.025 && Math.abs(standPose.yaw) <= 0.042, `stand.yaw 幅度异常: ${standPose.yaw}`);
+      assert.ok(Math.abs(standPose.lean) > 0.01 && Math.abs(standPose.lean) <= 0.016, `stand.lean 幅度异常: ${standPose.lean}`);
       assert.equal(Math.sign(standPose.yaw), -Math.sign(standPose.lean), 'stand 待机应保持 yaw 与 lean 反号平衡');
       assert.equal(standPose.arms, 0, 'stand 待机不强制接管手部权重');
       assert.deepEqual(nullPose, standPose, 'action=null 应与 stand 产出一致待机律动');
@@ -911,101 +911,79 @@ describe('src/rosewatchMotion.ts', () => {
     }
   });
 
-  it('twist (3.6s) 与 finger_dance (4.2s) 严格满足 S 型头胯反向微倾 (yaw * lean < 0) 与两段手势切换', () => {
+  it('twist (3.6s) 与 finger_dance (4.2s) 呈现流行舞卡点切步、不对称对角剪影与三段手势舞切换', () => {
     const { getRosewatchMotion, bodyMotionArm } = motionMod;
+    const { project } = rigMod;
 
-    // 采样覆盖正负半周多个活跃拍点，校验顶胯 x 与偏航 yaw 同号、上身微倾 lean 严格反号
-    const activeTwistAges = [300, 650, 1100, 1550, 2050, 2500, 2950];
-    let sawPositiveYaw = false;
-    let sawNegativeYaw = false;
+    // 1. twist 在正反切拍点覆盖双向定格（Hit-Hold-Switch）且双臂高低错落，尾声切为单脚俏皮轻踢
+    const twA = getRosewatchMotion('twist', 600, 'right');
+    const twB = getRosewatchMotion('twist', 1520, 'right');
+    assert.equal(Math.sign(twA.yaw), -Math.sign(twB.yaw), 'twist 应在不同 2 拍乐句间干脆切换定格方向');
+    assert.ok(Math.abs(twA.yaw) > 0.08 && Math.abs(twB.yaw) > 0.08, 'twist 定格段应有清晰微偏航角度');
 
-    for (const age of activeTwistAges) {
-      const pose = getRosewatchMotion('twist', age);
-      assert.ok(Math.abs(pose.yaw) > 0.05, `twist(${age}ms) 应处于活跃摆动区间，实际 yaw=${pose.yaw}`);
-      assert.ok(pose.yaw * pose.lean < 0, `twist(${age}ms) 必须满足 yaw * lean < 0，实际 yaw=${pose.yaw}, lean=${pose.lean}`);
-      assert.equal(
-        Math.sign(pose.yaw),
-        -Math.sign(pose.lean),
-        `twist(${age}ms) 必须满足 Math.sign(yaw) === -Math.sign(lean)`,
-      );
-      assert.equal(Math.sign(pose.x), Math.sign(pose.yaw), `twist(${age}ms) 顶胯 x 应与 yaw 同向`);
-      if (pose.yaw > 0) sawPositiveYaw = true;
-      if (pose.yaw < 0) sawNegativeYaw = true;
+    const twEnd = getRosewatchMotion('twist', 3000, 'right');
+    const endLiftDiff = Math.abs(project(twEnd.left).y - project(twEnd.right).y);
+    assert.ok(endLiftDiff > 24, `twist 尾声应呈现单脚轻踢 Ending Pose，实际抬腿差 ${endLiftDiff}`);
 
-      // 屈膝—顶胯—换边：左右脚交替垫脚抬升
-      const leftLift = rigMod.legRest.left.ankle.y - pose.left.y;
-      const rightLift = rigMod.legRest.right.ankle.y - pose.right.y;
-      assert.ok(Math.abs(leftLift - rightLift) > 5, `twist(${age}ms) 应呈现左右交替垫脚高度差`);
-    }
-    assert.ok(sawPositiveYaw && sawNegativeYaw, '采样点应同时覆盖左右双向顶胯摆动');
+    // 2. finger_dance 三段手势（APT. 叠手 -> 托脸歪头 -> 头顶比心）空间形态显著不同
+    const fd1 = getRosewatchMotion('finger_dance', 650, 'right');
+    const fd2 = getRosewatchMotion('finger_dance', 2000, 'right');
+    const fd3 = getRosewatchMotion('finger_dance', 3250, 'right');
+    assert.ok(Math.abs(fd1.x) < 1.5, 'finger_dance P1 APT. 叠手段躯干应保持居中稳态');
+    assert.ok(Math.abs(fd2.x) > 5, 'finger_dance P2 托脸切拍段应有俏皮微偏重心');
 
-    // finger_dance 同样保持 S 型反向微倾，并在 2.0s 前后从脸颊猫爪 ('chin') 切换为头顶画圈 ('wave')
-    const fd1 = getRosewatchMotion('finger_dance', 950);
-    const fd2 = getRosewatchMotion('finger_dance', 2750);
-    assert.equal(Math.sign(fd1.yaw), -Math.sign(fd1.lean));
-    assert.equal(Math.sign(fd2.yaw), -Math.sign(fd2.lean));
-
-    const fdArmP1 = bodyMotionArm('finger_dance', 'right', fd1, 0.95, 'right');
-    const fdArmP2 = bodyMotionArm('finger_dance', 'right', fd2, 2.75, 'right');
-    assert.equal(fdArmP1.palm, 'chin', 'finger_dance 第一乐句 (0.95s) 手掌应为脸颊猫爪 chin');
-    assert.equal(fdArmP2.palm, 'wave', 'finger_dance 第二乐句 (2.75s) 手掌应切换为头顶挥舞 wave');
-    assert.ok(fdArmP1.wrist.z > fdArmP2.wrist.z + 20, '第一乐句胸前猫爪 Z 深度应显著大于第二乐句头顶画圈');
+    const fdArmP1 = bodyMotionArm('finger_dance', 'right', fd1, 0.65, 'right');
+    const fdArmP2 = bodyMotionArm('finger_dance', 'right', fd2, 2.0, 'right');
+    const fdArmP3 = bodyMotionArm('finger_dance', 'right', fd3, 3.25, 'right');
+    assert.equal(fdArmP2.palm, 'chin', 'finger_dance P2 领舞侧应为托脸 chin 手势');
+    assert.equal(fdArmP3.palm, 'wave', 'finger_dance P3 头顶比心应切换为挥扬 wave 手势');
+    assert.ok(project(fdArmP3.wrist).y < project(fdArmP1.wrist).y - 90, 'P3 头顶比心手腕应显著高于 P1 胸前叠手');
   });
 
-  it('三段式热门宅舞 dance (5.2s) 在 0.8s / 2.5s / 4.2s 呈现显著不同的身体律动与手部编舞姿态', () => {
+  it('三段式流行主打舞 dance (5.2s) 在 0.65s / 2.35s / 4.55s 呈现显著不同的身体律动与手部编舞姿态', () => {
     const { getRosewatchMotion, bodyMotionArm } = motionMod;
-    const { solveArm } = rigMod;
+    const { solveArm, project } = rigMod;
 
-    // 乐句 1 (0.8s < 1.75s): Caramelldansen 兔耳头侧高频弹跳
-    const m1 = getRosewatchMotion('dance', 800);
-    const l1 = bodyMotionArm('dance', 'left', m1, 0.8, 'right');
-    const r1 = bodyMotionArm('dance', 'right', m1, 0.8, 'right');
+    // 乐句 1 (0.65s): APT. 居中交替叠手拍点
+    const m1 = getRosewatchMotion('dance', 650, 'right');
+    const l1 = bodyMotionArm('dance', 'left', m1, 0.65, 'right');
+    const r1 = bodyMotionArm('dance', 'right', m1, 0.65, 'right');
 
-    // 乐句 2 (1.75s <= 2.5s < 3.55s): 书记舞横向滑步 + 左右手交替前推镜头/托腮
-    const m2 = getRosewatchMotion('dance', 2500);
-    const l2 = bodyMotionArm('dance', 'left', m2, 2.5, 'right');
-    const r2 = bodyMotionArm('dance', 'right', m2, 2.5, 'right');
+    // 乐句 2 (2.35s): Super Shy 切步定格 + 不对称高举斜挥与胸前收手
+    const m2 = getRosewatchMotion('dance', 2350, 'right');
+    const l2 = bodyMotionArm('dance', 'left', m2, 2.35, 'right');
+    const r2 = bodyMotionArm('dance', 'right', m2, 2.35, 'right');
 
-    // 乐句 3 (4.2s >= 3.55s): 萝莉神 Drop 8 字电摇手腕旋转 + 双脚弹跳
-    const m3 = getRosewatchMotion('dance', 4200);
-    const l3 = bodyMotionArm('dance', 'left', m3, 4.2, 'right');
-    const r3 = bodyMotionArm('dance', 'right', m3, 4.2, 'right');
+    // 乐句 3 (4.55s): 《爱你》单脚轻踢 Ending Pose + 高举绽放/托脸定格
+    const m3 = getRosewatchMotion('dance', 4550, 'right');
+    const l3 = bodyMotionArm('dance', 'left', m3, 4.55, 'right');
+    const r3 = bodyMotionArm('dance', 'right', m3, 4.55, 'right');
 
-    // 1. 身体姿态三段差异：手指张力梯度 (0.65 / 0.45 / 0.85)、重心横移与 S 型反倾
-    assert.ok(Math.abs(m1.fingers - 0.65) < 1e-6, `0.8s fingers 应为 0.65，实际 ${m1.fingers}`);
-    assert.ok(Math.abs(m2.fingers - 0.45) < 1e-6, `2.5s fingers 应为 0.45，实际 ${m2.fingers}`);
-    assert.ok(Math.abs(m3.fingers - 0.85) < 1e-6, `4.2s fingers 应为 0.85，实际 ${m3.fingers}`);
-    assert.equal(Math.sign(m1.yaw), -Math.sign(m1.lean), '0.8s 兔耳摇应保持 S 型反向微倾');
-    assert.equal(Math.sign(m3.yaw), -Math.sign(m3.lean), '4.2s Drop 段应保持 S 型反向微倾');
-    assert.ok(Math.abs(m2.x - m1.x) > 25, `2.5s 书记舞横移 (${m2.x}) 应与 0.8s (${m1.x}) 明显区分`);
-    assert.ok(Math.abs(m3.x - m2.x) > 4, `4.2s 横移 (${m3.x}) 应与 2.5s (${m2.x}) 区分`);
+    // 1. 身体姿态三段差异：P1 居中、P2 阶梯定格侧移、P3 Ending 支撑重心与单脚轻踢
+    assert.ok(Math.abs(m1.x) < 1.5, `0.65s APT. 段应居中立稳，实际 x=${m1.x}`);
+    assert.ok(Math.abs(m2.x) > 15, `2.35s Super Shy 切步段应有清晰定格侧移，实际 x=${m2.x}`);
+    assert.ok(Math.abs(m3.x - m2.x) > 10, `4.55s Ending 重心 (${m3.x}) 应与 2.35s (${m2.x}) 区分`);
+    assert.ok(Math.abs(project(m3.left).y - project(m3.right).y) > 25, '4.55s Ending Pose 应有单脚俏皮轻踢');
 
     // 2. 手部编舞三段差异：
-    // 0.8s 双手对称举在头侧 ('wave' + 贴近头侧平面，Z 较小)
-    assert.equal(l1.palm, 'wave');
-    assert.equal(r1.palm, 'wave');
-    // 2.5s 左右手不对称交替：一侧前推镜头 ('wave'，大 +Z)，另一侧贴脸托腮 ('chin')
-    assert.notEqual(l2.palm, r2.palm, '2.5s 书记舞左右手应处于交替推镜/托腮的不对称手势');
+    // P2 不对称：一侧高举斜挥 ('wave')，另一侧胸前轻收 ('chin')
+    assert.notEqual(l2.palm, r2.palm, '2.35s Super Shy 左右手应处于高举斜挥与胸前轻收的不对称剪影');
     assert.ok(
       [l2.palm, r2.palm].includes('wave') && [l2.palm, r2.palm].includes('chin'),
-      '2.5s 应同时包含前推 wave 与托腮 chin 手势',
+      '2.35s 应同时包含高举 wave 与轻收 chin 手势',
     );
-    assert.ok(Math.abs(l2.wrist.z - r2.wrist.z) > 12, '2.5s 交替前推手与托腮手应呈现明显前后 Z 深度差');
-
-    // 4.2s 双手前伸 8 字电摇 ('wave')，前伸 Z 深度显著大于 0.8s 头侧兔耳，且正交相位使双手高度不同
-    assert.equal(l3.palm, 'wave');
+    // P3 Ending Pose：领舞侧斜上绽放 ('wave')，另一侧托脸定格 ('chin')
     assert.equal(r3.palm, 'wave');
-    assert.ok(l3.wrist.z > l1.wrist.z + 25, `4.2s 左手前伸 Z (${l3.wrist.z}) 应显著大于 0.8s 头侧兔耳 (${l1.wrist.z})`);
-    assert.ok(r3.wrist.z > r1.wrist.z + 25, `4.2s 右手前伸 Z (${r3.wrist.z}) 应显著大于 0.8s 头侧兔耳 (${r1.wrist.z})`);
+    assert.equal(l3.palm, 'chin');
 
     // 经 IK 求解后三段双手末端 3D 空间位置两两显著不同
     const solvedR1 = solveArm('right', r1).end;
     const solvedR2 = solveArm('right', r2).end;
     const solvedR3 = solveArm('right', r3).end;
     const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-    assert.ok(dist(solvedR1, solvedR2) > 25, '0.8s 与 2.5s 右手 IK 末端空间距离应 > 25');
-    assert.ok(dist(solvedR2, solvedR3) > 20, '2.5s 与 4.2s 右手 IK 末端空间距离应 > 20');
-    assert.ok(dist(solvedR1, solvedR3) > 25, '0.8s 与 4.2s 右手 IK 末端空间距离应 > 25');
+    assert.ok(dist(solvedR1, solvedR2) > 40, '0.65s 与 2.35s 右手 IK 末端空间距离应 > 40');
+    assert.ok(dist(solvedR2, solvedR3) > 25, '2.35s 与 4.55s 右手 IK 末端空间距离应 > 25');
+    assert.ok(dist(solvedR1, solvedR3) > 40, '0.65s 与 4.55s 右手 IK 末端空间距离应 > 40');
   });
 
   it('全动作矩阵 getRosewatchMotion / bodyMotionArm / dragMotionArm 有限性及骨骼长度守恒', () => {
@@ -1281,9 +1259,9 @@ describe('src/standingSkinnedMesh3d.ts', () => {
     }
   });
 
-  it('stepContinuousRigidArm 在全段 60Hz 大角度宅舞与大幅摆臂下零抽搐跳变，且手腕航向严格锁在 ±0.35 rad 内', () => {
+  it('stepContinuousRigidArm 在全段 60Hz 流行舞与大幅摆臂下零抽搐跳变，且手腕航向严格锁在 ±0.35 rad 内', () => {
     const { stepContinuousRigidArm, ROSEWATCH_ARM_REST } = skinnedMod;
-    const { bodyMotionArm, getRosewatchMotion } = motionMod;
+    const { bodyMotionArm, getRosewatchMotion, rosewatchActionDuration } = motionMod;
     const { project, solveArm } = rigMod;
     const wrap = (a) => { let d = a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
 
@@ -1291,30 +1269,60 @@ describe('src/standingSkinnedMesh3d.ts', () => {
       const rest = ROSEWATCH_ARM_REST[side];
       const state = { upperRot: 0, lowerRot: 0, upperSlide: 0, foreSlide: 0, ready: false };
       let prevU = 0, prevL = 0;
-      for (const action of ['dance', 'finger_dance', 'twist', 'wave', 'cheer']) {
-        state.ready = false;
-        for (let frame = 0; frame <= 180; frame++) {
-          const ageMs = (frame / 60) * 1000;
-          const motion = getRosewatchMotion(action, ageMs);
-          const intent = bodyMotionArm(action, side, motion, frame / 60, 1);
-          const solved = solveArm(side, intent);
-          const root2d = project(solved.root);
-          const el2d = project(solved.joint);
-          const wr2d = project(solved.end);
-          const rawHeading = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x) + 1.1; // 模拟大偏离手腕输入
-          const out = stepContinuousRigidArm(rest, root2d, el2d, wr2d, rawHeading, state);
-          assert.ok(Math.abs(out.lowerRot) <= 2.0001, `${action} 肘弯角超出解剖极限: ${out.lowerRot}`);
-          if (frame > 0) {
-            assert.ok(Math.abs(out.upperRot - prevU) < 0.45, `${action}@f${frame} ${side} 大臂出现抽搐跳变: ${out.upperRot - prevU}`);
-            assert.ok(Math.abs(out.lowerRot - prevL) < 0.45, `${action}@f${frame} ${side} 小臂出现抽搐跳变: ${out.lowerRot - prevL}`);
+      for (const action of ['dance', 'finger_dance', 'twist', 'wave', 'delight']) {
+        const totalFrames = Math.ceil((rosewatchActionDuration(action) / 1000) * 60);
+        for (const leads of ['left', 'right']) {
+          state.ready = false;
+          for (let frame = 0; frame <= totalFrames; frame++) {
+            const ageMs = (frame / 60) * 1000;
+            const motion = getRosewatchMotion(action, ageMs, leads);
+            const intent = bodyMotionArm(action, side, motion, frame / 60, leads);
+            const solved = solveArm(side, intent);
+            const root2d = project(solved.root);
+            const el2d = project(solved.joint);
+            const wr2d = project(solved.end);
+            const rawHeading = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x) + 1.1; // 模拟大偏离手腕输入
+            const out = stepContinuousRigidArm(rest, root2d, el2d, wr2d, rawHeading, state);
+            assert.ok(Math.abs(out.lowerRot) <= 2.0001, `${action} 肘弯角超出解剖极限: ${out.lowerRot}`);
+            if (frame > 0) {
+              assert.ok(Math.abs(out.upperRot - prevU) < 0.45, `${action}@f${frame} ${side} 大臂出现抽搐跳变: ${out.upperRot - prevU}`);
+              assert.ok(Math.abs(out.lowerRot - prevL) < 0.45, `${action}@f${frame} ${side} 小臂出现抽搐跳变: ${out.lowerRot - prevL}`);
+            }
+            const foreAng = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x);
+            const safe = out.safeHeadingFromFore(foreAng);
+            assert.ok(Math.abs(wrap(safe - foreAng)) <= 0.35, `手腕航向相对小臂不得异常偏折: ${wrap(safe - foreAng)}`);
+            prevU = out.upperRot;
+            prevL = out.lowerRot;
           }
-          const foreAng = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x);
-          const safe = out.safeHeadingFromFore(foreAng);
-          assert.ok(Math.abs(wrap(safe - foreAng)) <= 0.35, `手腕航向相对小臂不得异常偏折: ${wrap(safe - foreAng)}`);
-          prevU = out.upperRot;
-          prevL = out.lowerRot;
         }
       }
     }
+  });
+
+  it('新流行舞编舞满足居中卡点、不对称高低剪影与单脚轻踢 Ending Pose 契约', () => {
+    const { bodyMotionArm, getRosewatchMotion } = motionMod;
+    const { project } = rigMod;
+
+    // 1. finger_dance 前段（APT. 叠手律动）躯干居中无左右摆锤，双掌呈明显上下高低错落
+    const aptMotion = getRosewatchMotion('finger_dance', 650, 'right');
+    assert.ok(Math.abs(aptMotion.x) < 1.5, `APT. 律动段躯干应保持居中不左右摇摆，实际 x=${aptMotion.x}`);
+    const aptL = project(bodyMotionArm('finger_dance', 'left', aptMotion, 0.65, 'right').wrist);
+    const aptR = project(bodyMotionArm('finger_dance', 'right', aptMotion, 0.65, 'right').wrist);
+    assert.ok(Math.abs(aptL.y - aptR.y) > 18, `APT. 叠手双掌应具明显上下高度差，实际 |Δy|=${Math.abs(aptL.y - aptR.y)}`);
+
+    // 2. twist 与 dance 中段（Super Shy 切步斜挥）呈现明显不对称高低臂剪影
+    const twistMotion = getRosewatchMotion('twist', 1100, 'right');
+    const twL = project(bodyMotionArm('twist', 'left', twistMotion, 1.1, 'right').wrist);
+    const twR = project(bodyMotionArm('twist', 'right', twistMotion, 1.1, 'right').wrist);
+    assert.ok(Math.abs(twL.y - twR.y) > 65, `Super Shy 不对称斜挥双臂应具清晰高低落差，实际 |Δy|=${Math.abs(twL.y - twR.y)}`);
+
+    // 3. dance 尾声（《爱你》Ending Pose）呈现单脚俏皮轻踢（单脚明显抬离地面）
+    const endMotion = getRosewatchMotion('dance', 4550, 'right');
+    const liftDiff = Math.abs(project(endMotion.left).y - project(endMotion.right).y);
+    assert.ok(liftDiff > 25, `dance Ending Pose 应有单脚轻踢抬腿高度差，实际 ${liftDiff}`);
+
+    // 4. stand 待机收敛横向摆动，避免机械钟摆感
+    const standMotion = getRosewatchMotion('stand', 0, 'right');
+    assert.ok(Math.abs(standMotion.x) <= 2.0, `待机横向微移应 <= 2.0px，实际 ${standMotion.x}`);
   });
 });

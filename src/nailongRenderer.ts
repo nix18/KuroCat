@@ -707,7 +707,8 @@ export class NailongRenderer {
       dragLift * this.state.dragSwing * 0.12 +
       this.shy * 0.12 -
       this.huff * 0.11 +
-      dancing * Math.sin(this.motion.phase + 0.3) * 0.12 +
+      this.motion.lean * 0.45 +
+      dancing * Math.sin(this.motion.phase + 0.3) * 0.055 +
       petting * (petZone === 'head' ? 0.13 : -0.08);
     this.headTilt = this.headTiltSpring.step(expectedTilt, safeDt, 126, 12.2);
     const danceBeatNod = dancing * Math.sin(this.motion.phase * 2) * 3.8;
@@ -852,51 +853,70 @@ export class NailongRenderer {
         const cheer = Math.sin(time * 13 + (left ? 0 : 1.2)) * 16;
         goalTip = { x: SHOULDER[side].x + sign * 62, y: SHOULDER[side].y - 64 + cheer };
       } else if (action === 'finger_dance') {
-        // Douyin "今夜星光闪闪" twinkle figure-8 hand dance!
-        const cx = Math.cos(this.motion.phase * 1.5 + (left ? 0 : 1.57)) * 22;
-        const cy = Math.sin(this.motion.phase * 3) * 20;
-        goalTip = {
-          x: ART_CENTER + sign * 48 + cx,
-          y: (expressionAge < 2.0 ? 228 : 178) + cy,
-        };
-      } else if (action === 'dance') {
-        // Viral Douyin 《我是奶龙》 3-Phrase DJ Dance:
-        // 0.00–1.75s: "我是奶龙!" proud bunny/hat-side bounces
-        // 1.75–3.55s: Iconic "拍肚皮 / 揉大肚腩" chubby tummy pats & circles
-        // 3.55–5.20s: High-energy DJ alternating sky-pumps & disco waves
-        if (expressionAge < 1.75) {
-          const bounce = Math.sin(this.motion.phase * 2 + (left ? 0 : 0.6));
+        // 3-Phrase Pop Gesture Routine: APT. chest stack -> cheek-frame cute tilt -> overhead heart bloom
+        const beatIdx = Math.floor(expressionAge * 2.2);
+        const topNow = (beatIdx % 2 === 0 ? 1 : -1) * sign > 0;
+        if (expressionAge < 1.5) {
+          const hit = Math.sin(this.motion.phase * 2) * 10;
+          goalTip = { x: ART_CENTER + sign * 30, y: (topNow ? 278 : 316) + hit };
+        } else if (expressionAge < 2.85) {
+          const cheekSide = (Math.floor((expressionAge - 1.48) * 1.45) % 2 === 0 ? 1 : -1) * (actionSide === 'left' ? -1 : 1);
+          const isCheek = cheekSide * sign > 0;
+          const wave = Math.sin(this.motion.phase * 2) * 14;
+          goalTip = isCheek
+            ? { x: ART_CENTER + sign * 44, y: 214 }
+            : { x: SHOULDER[side].x + sign * (52 + wave * 0.6), y: 196 + Math.abs(wave) * 0.4 };
+        } else {
+          const bloom = clamp((expressionAge - 3.55) / 0.32, 0, 1);
           goalTip = {
-            x: ART_CENTER + sign * (72 + bounce * 12),
-            y: 192 - Math.abs(bounce) * 22,
+            x: ART_CENTER + sign * mix(38, 78, bloom),
+            y: mix(172, 186, bloom) + Math.sin(this.motion.phase) * 8,
           };
-        } else if (expressionAge < 3.55) {
+        }
+      } else if (action === 'dance') {
+        // 3-Phrase Pop Idol Medley:
+        // 0.00–1.75s: APT. alternating chest-stack hits -> crisp outward diagonal accent
+        // 1.75–3.50s: Iconic Douyin 《我是奶龙》 chubby belly-pat & tummy rubs (preserved!)
+        // 3.50–5.20s: 《爱你》 high-V star bloom -> playful single-leg kick Ending Pose
+        if (expressionAge < 1.75) {
+          const beatIdx = Math.floor(expressionAge * 2.233);
+          const topNow = (beatIdx % 2 === 0 ? 1 : -1) * sign > 0;
+          const hitOut = clamp((expressionAge - 1.18) / 0.22, 0, 1);
+          goalTip = {
+            x: mix(ART_CENTER + sign * 30, SHOULDER[side].x + sign * 64, hitOut),
+            y: mix(topNow ? 276 : 318, 296, hitOut) + Math.sin(this.motion.phase * 2) * 8,
+          };
+        } else if (expressionAge < 3.5) {
           const pat = Math.sin(this.motion.phase * 2 + (left ? 0 : Math.PI));
           const rub = Math.cos(this.motion.phase * 2 + (left ? 0 : Math.PI));
           goalTip = {
             x: ART_CENTER + sign * 36 + rub * 16,
             y: 326 + pat * 14,
           };
-        } else {
-          const alt = Math.sin(this.motion.phase * 1.5 + (left ? 0 : Math.PI));
+        } else if (expressionAge < 4.24) {
+          const bloom = clamp((expressionAge - 3.85) / 0.28, 0, 1);
           goalTip = {
-            x: SHOULDER[side].x + sign * (50 + alt * 22),
-            y: 238 - alt * 54,
+            x: ART_CENTER + sign * mix(40, 82, bloom),
+            y: mix(174, 186, bloom) - Math.abs(Math.sin(this.motion.phase)) * 10,
           };
+        } else {
+          // Idol Ending Pose: lead paw raised high cheering, other paw framing cheek!
+          const isLead = side === actionSide;
+          goalTip = isLead
+            ? { x: SHOULDER[side].x + sign * 62, y: 184 }
+            : { x: ART_CENTER + sign * 42, y: 218 };
         }
       } else if (action === 'twist') {
-        // Sassy hip-shake: one paw patting round belly, other paw pumping high, swapping sides!
-        const swap = Math.sin(this.motion.phase) * sign;
-        if (swap > 0) {
-          goalTip = {
-            x: SHOULDER[side].x + sign * 58,
-            y: 214 - swap * 34,
-          };
+        // Super Shy x 《爱你》 2-beat Hit-Hold-Switch: high waving paw + belly pat -> double-paw finale
+        const beat = expressionAge * 2.167;
+        const holdDir = (Math.floor(beat * 0.5) % 2 === 0 ? 1 : -1) * (actionSide === 'left' ? -1 : 1);
+        if (expressionAge >= 2.66) {
+          goalTip = { x: SHOULDER[side].x + sign * 64, y: 186 + Math.sin(beat * Math.PI) * 8 };
+        } else if (holdDir * sign > 0) {
+          const fan = Math.sin(beat * Math.PI * 2) * 14;
+          goalTip = { x: SHOULDER[side].x + sign * (54 + fan * 0.5), y: 194 + Math.abs(fan) * 0.35 };
         } else {
-          goalTip = {
-            x: ART_CENTER + sign * 38,
-            y: 324 + Math.sin(this.motion.phase * 2) * 10,
-          };
+          goalTip = { x: ART_CENTER + sign * 36, y: 324 + Math.sin(beat * Math.PI * 2) * 8 };
         }
       } else if (action === 'walk') {
         const swing = Math.sin(this.motion.phase + (left ? 0 : Math.PI));

@@ -792,7 +792,8 @@ export class RosewatchRenderer {
       dragLift * this.state.dragSwing * 0.105 +
       this.shy * 0.14 -
       this.huff * 0.105 +
-      dancing * Math.sin(this.motion.phase + 0.35) * 0.095 +
+      this.motion.lean * 0.48 +
+      dancing * Math.sin(this.motion.phase + 0.35) * 0.042 +
       glance * 0.088 +
       petting * (petZone === 'head' ? 0.12 : petZone === 'nose' ? -0.11 : 0);
     const previousTilt = this.headTilt;
@@ -806,7 +807,7 @@ export class RosewatchRenderer {
         : 0;
     this.bodyShift.x = mix(
       this.bodyShift.x,
-      this.gaze.x * 0.72 + reachShift + mouseLean + this.idleSway * 3.8,
+      this.gaze.x * 0.72 + reachShift + mouseLean + this.idleSway * 1.5,
       settle,
     );
 
