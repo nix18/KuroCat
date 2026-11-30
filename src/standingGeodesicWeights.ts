@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { rosewatchParts } from './rosewatchParts';
-import { armRest, project, type Side } from './rosewatchRig';
+import { type Side } from './rosewatchRig';
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
 
 /** 1x art-space bounding rects for Rosewatch's fused continuous 2-bone chiffon sleeves. */
 export const ROSEWATCH_SLEEVE_RECT: Record<Side, readonly [number, number, number, number]> = {
@@ -9,8 +14,62 @@ export const ROSEWATCH_SLEEVE_RECT: Record<Side, readonly [number, number, numbe
 };
 
 /**
+ * Exact visual centerline shoulder/elbow/wrist pivots measured from `rosewatch/parts.webp`
+ * so the elbow pivot sits dead-center inside the sleeve (preventing inner-edge lever over-bending).
+ */
+export const ROSEWATCH_ARM_REST: Record<Side, { shoulder: Point2D; elbow: Point2D; wrist: Point2D }> = {
+  left: { shoulder: { x: 210.0, y: 214.0 }, elbow: { x: 199.2, y: 310.0 }, wrist: { x: 156.0, y: 390.0 } },
+  right: { shoulder: { x: 346.2, y: 214.0 }, elbow: { x: 360.8, y: 310.0 }, wrist: { x: 397.0, y: 386.0 } },
+};
+
+/**
+ * Rigid 2-bone human-anatomy 2D IK solver (Law of Cosines).
+ * Strictly preserves exact upper-arm length `L1` and forearm length `L2` on every frame so skinned
+ * sleeves keep `scale === 1.0` (never pumping thicker/thinner). When `targetWrist` moves closer than
+ * the anatomical bend limit (3D foreshortening toward camera), `foreSlide` shifts rigidly along the
+ * forearm axis without changing sleeve width.
+ */
+export function solveRigidArm2D(
+  shoulder: Point2D,
+  targetWrist: Point2D,
+  guideElbow: Point2D,
+  L1: number,
+  L2: number,
+  defaultBendSign: 1 | -1 = 1,
+  maxBendRad = 2.0,
+): { elbow: Point2D; wrist: Point2D; foreSlide: number } {
+  const dx = targetWrist.x - shoulder.x;
+  const dy = targetWrist.y - shoulder.y;
+  const rawDist = Math.hypot(dx, dy);
+  const ux = rawDist > 1e-4 ? dx / rawDist : 0;
+  const uy = rawDist > 1e-4 ? dy / rawDist : 1;
+
+  const maxD = (L1 + L2) * 0.996;
+  const minD = Math.sqrt(Math.max(16, L1 * L1 + L2 * L2 + 2 * L1 * L2 * Math.cos(maxBendRad)));
+  const d = Math.max(minD, Math.min(maxD, rawDist));
+
+  // Purely longitudinal rigid slide (zero width scaling) only for extreme near-face foreshortening
+  const foreSlide = rawDist < minD ? Math.max(-20, (rawDist - minD) * 0.55) : 0;
+
+  const wrist = { x: shoulder.x + ux * d, y: shoulder.y + uy * d };
+  const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
+
+  const px = -uy, py = ux;
+  const gCross = (guideElbow.x - shoulder.x) * px + (guideElbow.y - shoulder.y) * py;
+  const sign = Math.abs(gCross) > 2 ? (gCross > 0 ? 1 : -1) : defaultBendSign;
+
+  const elbow = {
+    x: shoulder.x + ux * a + px * h * sign,
+    y: shoulder.y + uy * a + py * h * sign,
+  };
+  return { elbow, wrist, foreSlide };
+}
+
+/**
  * Fuses Rosewatch's `upperLeft/Right` and `lowerLeft/Right` into ONE seamless 2x chiffon sleeve
- * texture using a premultiplied convex partition across the elbow, preventing double-alpha darkening.
+ * texture using a premultiplied convex partition strictly inside the 100%-overlap full-width band
+ * (`artY = 310..322`), preventing both double-alpha darkening and inner-elbow notch shaving.
  */
 export function buildRosewatchSleeveCanvas(atlas: HTMLImageElement, side: Side): HTMLCanvasElement {
   const [rx, ry, rw, rh] = ROSEWATCH_SLEEVE_RECT[side];
@@ -35,8 +94,8 @@ export function buildRosewatchSleeveCanvas(atlas: HTMLImageElement, side: Side):
 
   const img = ctx.createImageData(w, h);
   const a = upper.data, b = lower.data, o = img.data;
-  const elbowY = project(armRest[side].elbow).y;
-  const y0 = elbowY - 9, y1 = elbowY + 9;
+  // Both upper & lower share 100% identical full sleeve width across artY = 310..322 (zero inner notch)
+  const y0 = 310, y1 = 322;
   for (let py = 0; py < h; py++) {
     const artY = ry + py * 0.5;
     const raw = Math.max(0, Math.min(1, (artY - y0) / (y1 - y0)));

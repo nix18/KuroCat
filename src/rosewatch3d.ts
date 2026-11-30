@@ -11,7 +11,7 @@ import {
 } from './standingArtMesh3d';
 import { paintRosewatchFaceDecal } from './standingFaceDecal2d';
 import { FLAT, flatPitch, flatYaw } from './standingFlatSpace';
-import { buildRosewatchSleeveCanvas, ROSEWATCH_SLEEVE_RECT } from './standingGeodesicWeights';
+import { buildRosewatchSleeveCanvas, ROSEWATCH_ARM_REST, ROSEWATCH_SLEEVE_RECT, solveRigidArm2D } from './standingGeodesicWeights';
 import { SkinnedArtMesh3D, type SkinBonePose } from './standingSkinnedMesh3d';
 
 type PartName = keyof typeof rosewatchParts;
@@ -183,24 +183,22 @@ export class RosewatchStage3D {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.minFilter = tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
-    const restSh = project(armRest[side].shoulder), restEl = project(armRest[side].elbow);
+    const { shoulder: restSh, elbow: restEl, wrist: restWr } = ROSEWATCH_ARM_REST[side];
+    const ax = restWr.x - restSh.x, ay = restWr.y - restSh.y, aLen = Math.hypot(ax, ay) || 1;
+    const ux = ax / aLen, uy = ay / aLen;
     const skinned = new SkinnedArtMesh3D({
-      map: tex, artRect: ROSEWATCH_SLEEVE_RECT[side], segX: 20, segY: 44,
+      map: tex, artRect: ROSEWATCH_SLEEVE_RECT[side], segX: 24, segY: 56,
       bones: [
         { name: 'upperArm', parent: -1, pivotX: restSh.x, pivotY: restSh.y },
         { name: 'forearm', parent: 0, pivotX: restEl.x, pivotY: restEl.y },
       ],
-      sampleWeights: (_x, y) => { const t = smoothstep(restEl.y - 18, restEl.y + 18, y); return [1 - t, t]; },
-      sampleFgMask: (_x, y) => smoothstep(restEl.y - 8, restEl.y + 24, y),
+      sampleWeights: (x, y) => { const t = smoothstep(-32, 32, (x - restEl.x) * ux + (y - restEl.y) * uy); return [1 - t, t]; },
+      sampleFgMask: (x, y) => smoothstep(-8, 24, (x - restEl.x) * ux + (y - restEl.y) * uy),
       reliefDepth: 10 * FLAT.relief, rimColor: RIM_COLOR, shadowTint: SHADOW_TINT,
       leftSideSplit: 1.0, bodyRenderOrder: 44, fgRenderOrder: 12,
     });
-    this.stage.bodyRoot.add(skinned.mesh);
-    this.stage.fgRoot.add(skinned.fgMesh);
-    return {
-      tex, skinned,
-      poses: [{ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }, { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }],
-    };
+    this.stage.bodyRoot.add(skinned.mesh); this.stage.fgRoot.add(skinned.fgMesh);
+    return { tex, skinned, poses: [{ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }, { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }] };
   }
 
   private syncTextures(atlas: HTMLImageElement, hair: Record<Side, HTMLImageElement> | null): void {
@@ -279,7 +277,7 @@ export class RosewatchStage3D {
     slot.holder.visible = Boolean(this.atlasTex && this.atlasImg);
     if (!slot.holder.visible || !this.atlasTex || !this.atlasImg) return;
     const reachComp = 1 - hand.reach * (zPos / Math.max(240, this.stage.focalLength));
-    const baseScale = PALM_SCALE[kind] * (1 + clamp((hand.arm.end.z - 12) * 0.0012, -0.04, 0.12)) * reachComp;
+    const baseScale = PALM_SCALE[kind] * (1 + clamp((hand.arm.end.z - 12) * 0.0008, -0.02, 0.04)) * reachComp;
     this.placeInRoot(slot.holder.position, wrist.x, wrist.y, zPos, pose.bodyShiftX, pose.bodyShiftY, hand.reach);
 
     if (kind === 'rest') {
@@ -436,28 +434,34 @@ export class RosewatchStage3D {
     this.headPart.setPose(0, 0, 0, 52);
     this.headPart.ctrl.setPoseHint(pose.headYaw, pose.headPitch);
 
-    // Seamless 2-bone DQ chiffon sleeves + pixel-welded non-ghosting single palm
+    // Rigid anatomical 2-bone DQ chiffon sleeves (constant L1/L2, scale === 1.0) + pixel-welded palm
     for (const side of SIDES) {
-      const rest = armRest[side], hand = pose.hands[side];
+      const hand = pose.hands[side];
       const farShade = clamp((side === 'right' ? pose.bodyYaw : -pose.bodyYaw) * 0.85, 0, 0.22);
-      const restSh = project(rest.shoulder), restEl = project(rest.elbow), restWr = project(rest.wrist);
+      const { shoulder: restSh, elbow: restEl, wrist: restWr } = ROSEWATCH_ARM_REST[side];
       const shLive = spinePoint2d(restSh.x, restSh.y);
       const rawRoot = project(hand.arm.root), rawEl = project(hand.arm.joint), rawWr = project(hand.arm.end);
       const dxSh = shLive.x - rawRoot.x, dySh = shLive.y - rawRoot.y;
       const root2d = { x: shLive.x, y: shLive.y };
-      const elbow2d = { x: rawEl.x + dxSh * (1 - hand.reach * 0.35), y: rawEl.y + dySh * (1 - hand.reach * 0.35) };
-      const wrist2d = { x: rawWr.x + dxSh * (1 - hand.reach), y: rawWr.y + dySh * (1 - hand.reach) };
+      const guideEl = { x: rawEl.x + dxSh * (1 - hand.reach * 0.35), y: rawEl.y + dySh * (1 - hand.reach * 0.35) };
+      const targetWr = { x: rawWr.x + dxSh * (1 - hand.reach), y: rawWr.y + dySh * (1 - hand.reach) };
       const zArm = clamp((hand.arm.joint.z + hand.arm.end.z) * 0.25, -12, 20);
 
-      let liveWrist = wrist2d;
+      const L1 = Math.hypot(restEl.x - restSh.x, restEl.y - restSh.y);
+      const L2 = Math.hypot(restWr.x - restEl.x, restWr.y - restEl.y);
+      const solved = solveRigidArm2D(root2d, targetWr, guideEl, L1, L2, side === 'left' ? 1 : -1);
+
+      let liveWrist = solved.wrist;
       const sleeve = this.sleeves[side];
       if (sleeve) {
-        const uScale = clamp(Math.hypot(elbow2d.x - root2d.x, elbow2d.y - root2d.y) / Math.max(1, Math.hypot(restEl.x - restSh.x, restEl.y - restSh.y)), 0.88, 1.12);
-        const lScale = clamp(Math.hypot(wrist2d.x - elbow2d.x, wrist2d.y - elbow2d.y) / Math.max(1, Math.hypot(restWr.x - restEl.x, restWr.y - restEl.y)), 0.88, 1.12);
-        const uDelta = wrapAngle(angle2d(root2d, elbow2d) - angle2d(restSh, restEl));
-        const lDelta = wrapAngle(angle2d(elbow2d, wrist2d) - angle2d(restEl, restWr) - uDelta);
-        Object.assign(sleeve.poses[0], { rot: uDelta, tx: root2d.x - restSh.x, ty: root2d.y - restSh.y, scale: uScale, z: zArm * FLAT.z });
-        Object.assign(sleeve.poses[1], { rot: lDelta, tx: 0, ty: 0, scale: lScale / uScale, z: 0 });
+        const restLowerAng = angle2d(restEl, restWr);
+        const uDelta = wrapAngle(angle2d(root2d, solved.elbow) - angle2d(restSh, restEl));
+        const lDelta = wrapAngle(angle2d(solved.elbow, solved.wrist) - restLowerAng - uDelta);
+        const slideAng = restLowerAng + lDelta;
+        Object.assign(sleeve.poses[0], { rot: uDelta, tx: root2d.x - restSh.x, ty: root2d.y - restSh.y, scale: 1, z: zArm * FLAT.z });
+        Object.assign(sleeve.poses[1], {
+          rot: lDelta, tx: Math.cos(slideAng) * solved.foreSlide, ty: Math.sin(slideAng) * solved.foreSlide, scale: 1, z: 0,
+        });
         sleeve.skinned.syncBones(sleeve.poses, ART_CENTER, this.stage.artMidY, this.stage.focalLength, 0, 0, hand.overDesk, hand.overDesk, farShade);
         liveWrist = sleeve.skinned.transformPointByBone(1, restWr.x, restWr.y);
       }

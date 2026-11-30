@@ -2,12 +2,21 @@ import * as THREE from 'three';
 import {
   bakeGeodesicWeights,
   pruneTransparentQuads,
+  ROSEWATCH_ARM_REST,
   sampleAlphaGridFromCanvas,
+  solveRigidArm2D,
   type AlphaMaskGrid,
   type GeodesicBoneSeed,
 } from './standingGeodesicWeights';
 
-export { bakeGeodesicWeights, sampleAlphaGridFromCanvas, type AlphaMaskGrid, type GeodesicBoneSeed };
+export {
+  bakeGeodesicWeights,
+  ROSEWATCH_ARM_REST,
+  sampleAlphaGridFromCanvas,
+  solveRigidArm2D,
+  type AlphaMaskGrid,
+  type GeodesicBoneSeed,
+};
 
 /** Maximum number of 2D Dual-Quaternion bones supported by the single-mesh shader. */
 export const MAX_SKIN_BONES = 12;

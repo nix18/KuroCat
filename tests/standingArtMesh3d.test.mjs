@@ -1244,4 +1244,33 @@ describe('src/standingSkinnedMesh3d.ts', () => {
     fullRig.dispose();
     prunedRig.dispose();
   });
+
+  it('solveRigidArm2D 严格保持人体刚性大臂 L1 与小臂 L2 恒定骨长（scale=1 零泵动）并遵守屈肘极限', () => {
+    const { solveRigidArm2D, ROSEWATCH_ARM_REST } = skinnedMod;
+    for (const side of ['left', 'right']) {
+      const { shoulder, elbow, wrist } = ROSEWATCH_ARM_REST[side];
+      const L1 = Math.hypot(elbow.x - shoulder.x, elbow.y - shoulder.y);
+      const L2 = Math.hypot(wrist.x - elbow.x, wrist.y - elbow.y);
+      const sign = side === 'left' ? 1 : -1;
+
+      const targets = [
+        { x: shoulder.x - 40, y: shoulder.y + 130 }, // 自然下垂
+        { x: shoulder.x + 25, y: shoulder.y + 135 }, // 打字内收
+        { x: shoulder.x - 85, y: shoulder.y - 75 },  // 宅舞高举
+        { x: shoulder.x + 260, y: shoulder.y + 20 }, // 超限伸展
+        { x: shoulder.x + 10, y: shoulder.y - 25 },  // 极近脸部透视缩短
+      ];
+      for (const tgt of targets) {
+        const res = solveRigidArm2D(shoulder, tgt, elbow, L1, L2, sign);
+        const d1 = Math.hypot(res.elbow.x - shoulder.x, res.elbow.y - shoulder.y);
+        const d2 = Math.hypot(res.wrist.x - res.elbow.x, res.wrist.y - res.elbow.y);
+        assert.ok(Math.abs(d1 - L1) < 1e-4, `${side} 大臂骨长必须严格等于 ${L1}，实际 ${d1}`);
+        assert.ok(Math.abs(d2 - L2) < 1e-4, `${side} 小臂骨长必须严格等于 ${L2}，实际 ${d2}`);
+        assert.ok(res.foreSlide <= 0 && res.foreSlide >= -20, `foreSlide 应落在 [-20, 0]，实际 ${res.foreSlide}`);
+      }
+      // 极近目标时应触发纵向微滑而非拉伸/压扁宽度
+      const near = solveRigidArm2D(shoulder, { x: shoulder.x + 12, y: shoulder.y - 20 }, elbow, L1, L2, sign);
+      assert.ok(near.foreSlide < -5, `极近目标应启用纵向微滑 foreSlide < -5，实际 ${near.foreSlide}`);
+    }
+  });
 });
