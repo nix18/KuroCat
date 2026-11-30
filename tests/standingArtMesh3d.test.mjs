@@ -1251,7 +1251,7 @@ describe('src/standingSkinnedMesh3d.ts', () => {
       const { shoulder, elbow, wrist } = ROSEWATCH_ARM_REST[side];
       const L1 = Math.hypot(elbow.x - shoulder.x, elbow.y - shoulder.y);
       const L2 = Math.hypot(wrist.x - elbow.x, wrist.y - elbow.y);
-      const sign = side === 'left' ? 1 : -1;
+      const sideSign = side === 'left' ? -1 : 1;
 
       const targets = [
         { x: shoulder.x - 40, y: shoulder.y + 130 }, // 自然下垂
@@ -1260,17 +1260,61 @@ describe('src/standingSkinnedMesh3d.ts', () => {
         { x: shoulder.x + 260, y: shoulder.y + 20 }, // 超限伸展
         { x: shoulder.x + 10, y: shoulder.y - 25 },  // 极近脸部透视缩短
       ];
+      let prevSign = 0;
       for (const tgt of targets) {
-        const res = solveRigidArm2D(shoulder, tgt, elbow, L1, L2, sign);
+        const res = solveRigidArm2D(shoulder, tgt, elbow, L1, L2, sideSign, prevSign);
+        prevSign = res.bendSign;
         const d1 = Math.hypot(res.elbow.x - shoulder.x, res.elbow.y - shoulder.y);
         const d2 = Math.hypot(res.wrist.x - res.elbow.x, res.wrist.y - res.elbow.y);
         assert.ok(Math.abs(d1 - L1) < 1e-4, `${side} 大臂骨长必须严格等于 ${L1}，实际 ${d1}`);
         assert.ok(Math.abs(d2 - L2) < 1e-4, `${side} 小臂骨长必须严格等于 ${L2}，实际 ${d2}`);
         assert.ok(res.foreSlide <= 0 && res.foreSlide >= -20, `foreSlide 应落在 [-20, 0]，实际 ${res.foreSlide}`);
       }
+      // 屈肘状态下即使 guideElbow 突然跨线反向，滞回锁也必须保持同侧不跳变抽搐
+      const bentTarget = { x: shoulder.x + sideSign * 80, y: shoulder.y + 80 };
+      const first = solveRigidArm2D(shoulder, bentTarget, { x: shoulder.x + sideSign * 90, y: shoulder.y + 40 }, L1, L2, sideSign, 0);
+      const flipped = solveRigidArm2D(shoulder, bentTarget, { x: shoulder.x - sideSign * 90, y: shoulder.y + 40 }, L1, L2, sideSign, first.bendSign);
+      assert.equal(flipped.bendSign, first.bendSign, `${side} 屈肘大角度时不得发生肘侧跳变抽搐`);
       // 极近目标时应触发纵向微滑而非拉伸/压扁宽度
-      const near = solveRigidArm2D(shoulder, { x: shoulder.x + 12, y: shoulder.y - 20 }, elbow, L1, L2, sign);
+      const near = solveRigidArm2D(shoulder, { x: shoulder.x + 12, y: shoulder.y - 20 }, elbow, L1, L2, sideSign, first.bendSign);
       assert.ok(near.foreSlide < -5, `极近目标应启用纵向微滑 foreSlide < -5，实际 ${near.foreSlide}`);
+    }
+  });
+
+  it('stepContinuousRigidArm 在全段 60Hz 大角度宅舞与大幅摆臂下零抽搐跳变，且手腕航向严格锁在 ±0.35 rad 内', () => {
+    const { stepContinuousRigidArm, ROSEWATCH_ARM_REST } = skinnedMod;
+    const { bodyMotionArm, getRosewatchMotion } = motionMod;
+    const { project, solveArm } = rigMod;
+    const wrap = (a) => { let d = a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
+
+    for (const side of ['left', 'right']) {
+      const rest = ROSEWATCH_ARM_REST[side];
+      const state = { upperRot: 0, lowerRot: 0, upperSlide: 0, foreSlide: 0, ready: false };
+      let prevU = 0, prevL = 0;
+      for (const action of ['dance', 'finger_dance', 'twist', 'wave', 'cheer']) {
+        state.ready = false;
+        for (let frame = 0; frame <= 180; frame++) {
+          const ageMs = (frame / 60) * 1000;
+          const motion = getRosewatchMotion(action, ageMs);
+          const intent = bodyMotionArm(action, side, motion, frame / 60, 1);
+          const solved = solveArm(side, intent);
+          const root2d = project(solved.root);
+          const el2d = project(solved.joint);
+          const wr2d = project(solved.end);
+          const rawHeading = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x) + 1.1; // 模拟大偏离手腕输入
+          const out = stepContinuousRigidArm(rest, root2d, el2d, wr2d, rawHeading, state);
+          assert.ok(Math.abs(out.lowerRot) <= 2.0001, `${action} 肘弯角超出解剖极限: ${out.lowerRot}`);
+          if (frame > 0) {
+            assert.ok(Math.abs(out.upperRot - prevU) < 0.45, `${action}@f${frame} ${side} 大臂出现抽搐跳变: ${out.upperRot - prevU}`);
+            assert.ok(Math.abs(out.lowerRot - prevL) < 0.45, `${action}@f${frame} ${side} 小臂出现抽搐跳变: ${out.lowerRot - prevL}`);
+          }
+          const foreAng = Math.atan2(wr2d.y - el2d.y, wr2d.x - el2d.x);
+          const safe = out.safeHeadingFromFore(foreAng);
+          assert.ok(Math.abs(wrap(safe - foreAng)) <= 0.35, `手腕航向相对小臂不得异常偏折: ${wrap(safe - foreAng)}`);
+          prevU = out.upperRot;
+          prevL = out.lowerRot;
+        }
+      }
     }
   });
 });

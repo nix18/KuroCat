@@ -11,7 +11,7 @@ import {
 } from './standingArtMesh3d';
 import { paintRosewatchFaceDecal } from './standingFaceDecal2d';
 import { FLAT, flatPitch, flatYaw } from './standingFlatSpace';
-import { buildRosewatchSleeveCanvas, ROSEWATCH_ARM_REST, ROSEWATCH_SLEEVE_RECT, solveRigidArm2D } from './standingGeodesicWeights';
+import { buildRosewatchSleeveCanvas, ROSEWATCH_ARM_REST, ROSEWATCH_SLEEVE_RECT, stepContinuousRigidArm, type ContinuousArmState } from './standingGeodesicWeights';
 import { SkinnedArtMesh3D, type SkinBonePose } from './standingSkinnedMesh3d';
 
 type PartName = keyof typeof rosewatchParts;
@@ -30,7 +30,6 @@ const HAIR_SPECS = {
 const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
 const smoothstep = (e0: number, e1: number, x: number): number => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
 const angle2d = (a: Point2, b: Point2): number => Math.atan2(b.y - a.y, b.x - a.x);
-const wrapAngle = (a: number): number => { let d = a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
 
 /** Per-frame articulated 3D pose & facial expression state passed from `RosewatchRenderer`. */
 export interface RosewatchPoseSnapshot {
@@ -59,6 +58,7 @@ interface SeamlessSleeveRig {
   tex: THREE.CanvasTexture;
   skinned: SkinnedArtMesh3D;
   poses: [SkinBonePose, SkinBonePose];
+  armState: ContinuousArmState;
 }
 
 /** Flat-space bisque figurine 2.5D stage for Rosewatch (`铃兰·时光花园`) with seamless 2-bone DQ chiffon sleeves. */
@@ -198,7 +198,11 @@ export class RosewatchStage3D {
       leftSideSplit: 1.0, bodyRenderOrder: 44, fgRenderOrder: 12,
     });
     this.stage.bodyRoot.add(skinned.mesh); this.stage.fgRoot.add(skinned.fgMesh);
-    return { tex, skinned, poses: [{ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }, { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }] };
+    return {
+      tex, skinned,
+      armState: { upperRot: 0, lowerRot: 0, upperSlide: 0, foreSlide: 0, ready: false },
+      poses: [{ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }, { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }],
+    };
   }
 
   private syncTextures(atlas: HTMLImageElement, hair: Record<Side, HTMLImageElement> | null): void {
@@ -271,7 +275,7 @@ export class RosewatchStage3D {
 
   private updatePalmSlot(
     slot: PalmSlot3D, side: Side, kind: Palm, hand: RosewatchPoseSnapshot['hands'][Side],
-    pose: RosewatchPoseSnapshot, zPos: number, renderOrder: number, depthShade: number, wrist: Point2,
+    pose: RosewatchPoseSnapshot, zPos: number, renderOrder: number, depthShade: number, wrist: Point2, heading: number,
   ): void {
     zPos *= FLAT.z;
     slot.holder.visible = Boolean(this.atlasTex && this.atlasImg);
@@ -283,11 +287,11 @@ export class RosewatchStage3D {
     if (kind === 'rest') {
       const rest = armRest[side];
       const [sx, sy, sw, sh, ax, ay] = rosewatchParts[rest.hand];
-      const anchor = project(rest.wrist);
+      const anchor = ROSEWATCH_ARM_REST[side].wrist;
       slot.part.ctrl.setMap(this.atlasTex);
       slot.part.ctrl.setAtlasRegion(sx, sy, sw, sh, this.atlasImg.naturalWidth, this.atlasImg.naturalHeight);
       slot.part.setArtRect(ax, ay, sw * 0.5, sh * 0.5, anchor.x, anchor.y, 0);
-      slot.holder.rotation.set(0, pose.bodyYaw * 0.35, -(hand.heading - angle2d(anchor, project(rest.fingertip))));
+      slot.holder.rotation.set(0, pose.bodyYaw * 0.35, -(heading - angle2d(anchor, project(rest.fingertip))));
       slot.holder.scale.set(baseScale, baseScale, 1);
       slot.part.setPose(0, 0, 0, renderOrder, { opacity: 1, mirrorU: false, depthShade, waveAmp: 0, lengthScale: 1 });
       slot.part.ctrl.setPoseHint(pose.bodyYaw * 0.45, 0);
@@ -297,23 +301,23 @@ export class RosewatchStage3D {
     const [sx, sy, sw, sh, ax, ay] = rosewatchParts[PALM_PARTS[kind]];
     const dw = sw * 0.5, dh = sh * 0.5;
     const pf = project(hand.arm.fingers);
-    const foreshorten = kind === 'keys' ? clamp(Math.hypot(pf.x, pf.y), 0.52, 1.15) : kind === 'cover' ? 1.12 : 1.04;
+    const foreshorten = kind === 'keys' ? clamp(Math.hypot(pf.x, pf.y), 0.72, 1.08) : kind === 'cover' ? 1.08 : 1.02;
     const useRefSide = kind === 'wave' ? side === 'right' : side === 'left';
-    const roll = kind === 'wave' ? hand.palmRoll : 0;
-    const widthScale = baseScale * (kind === 'cover' ? 1.1 : kind === 'wave' ? Math.max(0.76, Math.cos(roll * 0.72)) : 1);
+    const roll = kind === 'wave' ? clamp(hand.palmRoll, -0.52, 0.52) : 0;
+    const widthScale = baseScale * (kind === 'cover' ? 1.08 : kind === 'wave' ? Math.max(0.84, Math.cos(roll * 0.65)) : 1);
     const fingerCurl = kind === 'wave' && pose.motionFingers > 0.01 ? pose.motionFingers : 0;
 
     slot.part.ctrl.setMap(this.atlasTex);
     slot.part.ctrl.setAtlasRegion(sx, sy, sw, sh, this.atlasImg.naturalWidth, this.atlasImg.naturalHeight);
     slot.part.setArtRect(useRefSide ? ax : -(ax + dw), ay, dw, dh, 0, 0, 0);
-    slot.holder.rotation.set(kind === 'keys' ? 0.16 : 0, (useRefSide ? 1 : -1) * roll * 0.52 + pose.bodyYaw * 0.25, -(hand.heading + Math.PI * 0.5));
+    slot.holder.rotation.set(kind === 'keys' ? 0.14 : 0, (useRefSide ? 1 : -1) * roll * 0.42 + pose.bodyYaw * 0.25, -(heading + Math.PI * 0.5));
     slot.holder.scale.set(widthScale, foreshorten * baseScale, 1);
     slot.part.setPose(0, 0, 0, renderOrder, {
       opacity: 1, mirrorU: !useRefSide, depthShade,
       waveAmp: fingerCurl * 2.6, wavePhase: pose.motionPhase * 1.64 + (side === 'left' ? 1.2 : 0),
       lengthScale: 1 - fingerCurl * 0.11,
     });
-    slot.part.ctrl.setPoseHint(roll * 0.5 + pose.bodyYaw * 0.3, kind === 'keys' ? 0.16 : 0);
+    slot.part.ctrl.setPoseHint(roll * 0.42 + pose.bodyYaw * 0.3, kind === 'keys' ? 0.14 : 0);
   }
 
   private updateFaceDecal(atlas: HTMLImageElement, pose: RosewatchPoseSnapshot): void {
@@ -434,36 +438,29 @@ export class RosewatchStage3D {
     this.headPart.setPose(0, 0, 0, 52);
     this.headPart.ctrl.setPoseHint(pose.headYaw, pose.headPitch);
 
-    // Rigid anatomical 2-bone DQ chiffon sleeves (constant L1/L2, scale === 1.0) + pixel-welded palm
+    // Branch-free rigid-width 2-bone DQ chiffon sleeves (scale === 1.0, zero twitch) + cuff-locked palm
     for (const side of SIDES) {
       const hand = pose.hands[side];
       const farShade = clamp((side === 'right' ? pose.bodyYaw : -pose.bodyYaw) * 0.85, 0, 0.22);
-      const { shoulder: restSh, elbow: restEl, wrist: restWr } = ROSEWATCH_ARM_REST[side];
-      const shLive = spinePoint2d(restSh.x, restSh.y);
+      const rest = ROSEWATCH_ARM_REST[side];
+      const shLive = spinePoint2d(rest.shoulder.x, rest.shoulder.y);
       const rawRoot = project(hand.arm.root), rawEl = project(hand.arm.joint), rawWr = project(hand.arm.end);
       const dxSh = shLive.x - rawRoot.x, dySh = shLive.y - rawRoot.y;
       const root2d = { x: shLive.x, y: shLive.y };
-      const guideEl = { x: rawEl.x + dxSh * (1 - hand.reach * 0.35), y: rawEl.y + dySh * (1 - hand.reach * 0.35) };
-      const targetWr = { x: rawWr.x + dxSh * (1 - hand.reach), y: rawWr.y + dySh * (1 - hand.reach) };
+      const elbow2d = { x: rawEl.x + dxSh * (1 - hand.reach * 0.35), y: rawEl.y + dySh * (1 - hand.reach * 0.35) };
+      const wrist2d = { x: rawWr.x + dxSh * (1 - hand.reach), y: rawWr.y + dySh * (1 - hand.reach) };
       const zArm = clamp((hand.arm.joint.z + hand.arm.end.z) * 0.25, -12, 20);
 
-      const L1 = Math.hypot(restEl.x - restSh.x, restEl.y - restSh.y);
-      const L2 = Math.hypot(restWr.x - restEl.x, restWr.y - restEl.y);
-      const solved = solveRigidArm2D(root2d, targetWr, guideEl, L1, L2, side === 'left' ? 1 : -1);
-
-      let liveWrist = solved.wrist;
+      let liveWrist = wrist2d, safeHeading = hand.heading;
       const sleeve = this.sleeves[side];
       if (sleeve) {
-        const restLowerAng = angle2d(restEl, restWr);
-        const uDelta = wrapAngle(angle2d(root2d, solved.elbow) - angle2d(restSh, restEl));
-        const lDelta = wrapAngle(angle2d(solved.elbow, solved.wrist) - restLowerAng - uDelta);
-        const slideAng = restLowerAng + lDelta;
-        Object.assign(sleeve.poses[0], { rot: uDelta, tx: root2d.x - restSh.x, ty: root2d.y - restSh.y, scale: 1, z: zArm * FLAT.z });
-        Object.assign(sleeve.poses[1], {
-          rot: lDelta, tx: Math.cos(slideAng) * solved.foreSlide, ty: Math.sin(slideAng) * solved.foreSlide, scale: 1, z: 0,
-        });
+        const step = stepContinuousRigidArm(rest, root2d, elbow2d, wrist2d, hand.heading, sleeve.armState);
+        Object.assign(sleeve.poses[0], { rot: step.upperRot, tx: root2d.x - rest.shoulder.x, ty: root2d.y - rest.shoulder.y, scale: 1, z: zArm * FLAT.z });
+        Object.assign(sleeve.poses[1], { rot: step.lowerRot, tx: step.lowerTx, ty: step.lowerTy, scale: 1, z: 0 });
         sleeve.skinned.syncBones(sleeve.poses, ART_CENTER, this.stage.artMidY, this.stage.focalLength, 0, 0, hand.overDesk, hand.overDesk, farShade);
-        liveWrist = sleeve.skinned.transformPointByBone(1, restWr.x, restWr.y);
+        const liveEl = sleeve.skinned.transformPointByBone(0, rest.elbow.x, rest.elbow.y);
+        liveWrist = sleeve.skinned.transformPointByBone(1, rest.wrist.x, rest.wrist.y);
+        safeHeading = step.safeHeadingFromFore(angle2d(liveEl, liveWrist));
       }
 
       const palmSlot = this.palms[side];
@@ -471,7 +468,7 @@ export class RosewatchStage3D {
       if (palmSlot.holder.parent !== targetRoot) targetRoot.add(palmSlot.holder);
       const activeKind = hand.palmBlend >= 0.5 ? hand.palm : hand.previousPalm;
       const palmOrder = hand.overDesk ? 14 : 56;
-      this.updatePalmSlot(palmSlot, side, activeKind, hand, pose, zArm + 1, palmOrder, farShade * 0.5, liveWrist);
+      this.updatePalmSlot(palmSlot, side, activeKind, hand, pose, zArm + 1, palmOrder, farShade * 0.5, liveWrist, safeHeading);
     }
 
     this.syncedFrame = true;

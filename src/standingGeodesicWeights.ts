@@ -23,11 +23,10 @@ export const ROSEWATCH_ARM_REST: Record<Side, { shoulder: Point2D; elbow: Point2
 };
 
 /**
- * Rigid 2-bone human-anatomy 2D IK solver (Law of Cosines).
- * Strictly preserves exact upper-arm length `L1` and forearm length `L2` on every frame so skinned
- * sleeves keep `scale === 1.0` (never pumping thicker/thinner). When `targetWrist` moves closer than
- * the anatomical bend limit (3D foreshortening toward camera), `foreSlide` shifts rigidly along the
- * forearm axis without changing sleeve width.
+ * Rigid 2-bone human-anatomy 2D IK solver (Law of Cosines) with anti-twitch hysteresis.
+ * Strictly preserves exact upper-arm length `L1` and forearm length `L2` (`scale === 1.0`).
+ * Uses an outward-downward anatomical elbow pole plus bent-arm hysteresis (`prevBendSign` stays
+ * locked whenever `h > 22px`) so the forearm can NEVER snap or twitch across the arm at large angles.
  */
 export function solveRigidArm2D(
   shoulder: Point2D,
@@ -35,9 +34,10 @@ export function solveRigidArm2D(
   guideElbow: Point2D,
   L1: number,
   L2: number,
-  defaultBendSign: 1 | -1 = 1,
+  sideSign: -1 | 1 = -1,
+  prevBendSign: -1 | 0 | 1 = 0,
   maxBendRad = 2.0,
-): { elbow: Point2D; wrist: Point2D; foreSlide: number } {
+): { elbow: Point2D; wrist: Point2D; foreSlide: number; bendSign: -1 | 1 } {
   const dx = targetWrist.x - shoulder.x;
   const dy = targetWrist.y - shoulder.y;
   const rawDist = Math.hypot(dx, dy);
@@ -55,15 +55,117 @@ export function solveRigidArm2D(
   const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
   const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
 
+  // Anatomical outward-downward pole blended gently with 3D guideElbow; hysteresis locks side when bent
   const px = -uy, py = ux;
-  const gCross = (guideElbow.x - shoulder.x) * px + (guideElbow.y - shoulder.y) * py;
-  const sign = Math.abs(gCross) > 2 ? (gCross > 0 ? 1 : -1) : defaultBendSign;
+  const gx = guideElbow.x - shoulder.x, gy = guideElbow.y - shoulder.y;
+  const gLen = Math.hypot(gx, gy) || 1;
+  const poleX = sideSign * 0.78 + (gx / gLen) * 0.3;
+  const poleY = 0.62 + (gy / gLen) * 0.3;
+  const score = poleX * px + poleY * py;
+  const preferred: -1 | 1 = score >= 0 ? 1 : -1;
+  const bendSign: -1 | 1 = prevBendSign !== 0 && h > 22 ? prevBendSign : preferred;
 
   const elbow = {
-    x: shoulder.x + ux * a + px * h * sign,
-    y: shoulder.y + uy * a + py * h * sign,
+    x: shoulder.x + ux * a + px * h * bendSign,
+    y: shoulder.y + uy * a + py * h * bendSign,
   };
-  return { elbow, wrist, foreSlide };
+  return { elbow, wrist, foreSlide, bendSign };
+}
+
+export interface ContinuousArmState {
+  upperRot: number;
+  lowerRot: number;
+  upperSlide: number;
+  foreSlide: number;
+  ready: boolean;
+}
+
+const wrapRad = (a: number): number => {
+  let d = a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+};
+
+/**
+ * Topologically continuous elbow-bend mapping on S¹ (`[-π, π] -> [-1.95, 1.95]`):
+ * linear 1:1 across normal anatomical flexion (`|a| <= 1.95`), then smoothly eases back to `0` at
+ * `±π` so crossing a 3D foreshortening singularity NEVER produces a `-2 <-> +2` (`230°`) cliff snap.
+ */
+function safePeriodicElbowBend(rawL: number): number {
+  const a = wrapRad(rawL);
+  const abs = Math.abs(a);
+  const limit = 1.95;
+  if (abs <= limit) return a;
+  const t = (abs - limit) / (Math.PI - limit);
+  const smooth = 1 - t * t * (3 - 2 * t);
+  return Math.sign(a) * limit * smooth;
+}
+
+/**
+ * Branch-free continuous rigid-width 2-bone arm pose solver driven directly by smooth 3D-IK
+ * projections `(root2d, elbow2d, wrist2d)`. Keeps `scale === 1.0` on every frame (zero width
+ * pumping), is topologically continuous across `±π` with per-frame angular slew limiting (zero
+ * large-angle twitching), handles 3D foreshortening via bounded longitudinal rigid sliding, and
+ * clamps wrist heading within anatomical human flexion (`±0.34 rad`) of the rendered forearm cuff.
+ */
+export function stepContinuousRigidArm(
+  rest: { shoulder: Point2D; elbow: Point2D; wrist: Point2D },
+  root2d: Point2D,
+  elbow2d: Point2D,
+  wrist2d: Point2D,
+  rawHeading: number,
+  state: ContinuousArmState,
+): {
+  upperRot: number;
+  lowerRot: number;
+  lowerTx: number;
+  lowerTy: number;
+  safeHeadingFromFore: (liveForeAng: number) => number;
+} {
+  const restUpperAng = Math.atan2(rest.elbow.y - rest.shoulder.y, rest.elbow.x - rest.shoulder.x);
+  const restLowerAng = Math.atan2(rest.wrist.y - rest.elbow.y, rest.wrist.x - rest.elbow.x);
+  const L1 = Math.max(1, Math.hypot(rest.elbow.x - rest.shoulder.x, rest.elbow.y - rest.shoulder.y));
+  const L2 = Math.max(1, Math.hypot(rest.wrist.x - rest.elbow.x, rest.wrist.y - rest.elbow.y));
+
+  const liveU = Math.hypot(elbow2d.x - root2d.x, elbow2d.y - root2d.y);
+  const liveL = Math.hypot(wrist2d.x - elbow2d.x, wrist2d.y - elbow2d.y);
+  const liveUpperAng = liveU > 4 ? Math.atan2(elbow2d.y - root2d.y, elbow2d.x - root2d.x) : restUpperAng;
+  const liveLowerAng = liveL > 4 ? Math.atan2(wrist2d.y - elbow2d.y, wrist2d.x - elbow2d.x) : liveUpperAng + wrapRad(restLowerAng - restUpperAng);
+
+  const rawU = wrapRad(liveUpperAng - restUpperAng);
+  const targetL = safePeriodicElbowBend(liveLowerAng - restLowerAng - rawU);
+  const targetUSlide = Math.max(-16, Math.min(4, liveU - L1));
+  const targetFSlide = Math.max(-20, Math.min(4, liveL - L2));
+
+  if (!state.ready) {
+    state.upperRot = rawU;
+    state.lowerRot = targetL;
+    state.upperSlide = targetUSlide;
+    state.foreSlide = targetFSlide;
+    state.ready = true;
+  } else {
+    // Continuous unwrap + bounded per-frame angular slew (≤0.24 rad/frame) makes 1-frame twitch impossible
+    const du = Math.max(-0.24, Math.min(0.24, wrapRad(rawU - state.upperRot) * 0.48));
+    const dl = Math.max(-0.24, Math.min(0.24, (targetL - state.lowerRot) * 0.45));
+    state.upperRot += du;
+    state.lowerRot += dl;
+    state.upperSlide += Math.max(-4, Math.min(4, (targetUSlide - state.upperSlide) * 0.38));
+    state.foreSlide += Math.max(-4, Math.min(4, (targetFSlide - state.foreSlide) * 0.38));
+  }
+
+  const slideAng = restLowerAng + state.lowerRot;
+  const lowerTx = Math.cos(restUpperAng) * state.upperSlide + Math.cos(slideAng) * state.foreSlide;
+  const lowerTy = Math.sin(restUpperAng) * state.upperSlide + Math.sin(slideAng) * state.foreSlide;
+
+  return {
+    upperRot: state.upperRot,
+    lowerRot: state.lowerRot,
+    lowerTx,
+    lowerTy,
+    safeHeadingFromFore: (liveForeAng: number) =>
+      liveForeAng + Math.max(-0.34, Math.min(0.34, wrapRad(rawHeading - liveForeAng))),
+  };
 }
 
 /**

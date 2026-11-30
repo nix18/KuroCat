@@ -5,7 +5,9 @@ import {
   ROSEWATCH_ARM_REST,
   sampleAlphaGridFromCanvas,
   solveRigidArm2D,
+  stepContinuousRigidArm,
   type AlphaMaskGrid,
+  type ContinuousArmState,
   type GeodesicBoneSeed,
 } from './standingGeodesicWeights';
 
@@ -14,7 +16,9 @@ export {
   ROSEWATCH_ARM_REST,
   sampleAlphaGridFromCanvas,
   solveRigidArm2D,
+  stepContinuousRigidArm,
   type AlphaMaskGrid,
+  type ContinuousArmState,
   type GeodesicBoneSeed,
 };
 
