@@ -8,7 +8,14 @@ import {
   paintNailongUnifiedFace,
 } from './standingFaceDecal2d';
 import { FLAT, flatPitch, flatYaw, sleeveRotation } from './standingFlatSpace';
-import { SkinnedArtMesh3D, type SkinBonePose, type SkinBoneRest } from './standingSkinnedMesh3d';
+import {
+  bakeGeodesicWeights,
+  sampleAlphaGridFromCanvas,
+  SkinnedArtMesh3D,
+  type GeodesicBoneSeed,
+  type SkinBonePose,
+  type SkinBoneRest,
+} from './standingSkinnedMesh3d';
 
 /** `mad_hatter` = tailored blue jacket + top hat; `classic` = clothes-free internet-classic Nailong. */
 export type NailongVariant = 'mad_hatter' | 'classic';
@@ -55,42 +62,79 @@ export interface NailongPoseInput {
 interface RigAnchors {
   neckY: number;
   leftShoulder: { x: number; y: number };
-  rightShoulder: { x: number; y: number };
+  leftElbow: { x: number; y: number };
   leftRestPaw: { x: number; y: number };
+  rightShoulder: { x: number; y: number };
+  rightElbow: { x: number; y: number };
   rightRestPaw: { x: number; y: number };
-  armpitSlope: number;
   legSplitY: number;
+  tailBase: { x: number; y: number };
 }
 
 const MAD_HATTER_ANCHORS: RigAnchors = {
   neckY: 224,
   leftShoulder: { x: 164, y: 268 },
-  rightShoulder: { x: 336, y: 268 },
+  leftElbow: { x: 132, y: 297 },
   leftRestPaw: { x: 100, y: 326 },
+  rightShoulder: { x: 336, y: 268 },
+  rightElbow: { x: 368, y: 297 },
   rightRestPaw: { x: 400, y: 326 },
-  armpitSlope: 0.2,
-  legSplitY: 364,
+  legSplitY: 366,
+  tailBase: { x: 336, y: 356 },
 };
 
 const CLASSIC_ANCHORS: RigAnchors = {
   neckY: 236,
   leftShoulder: { x: 182, y: 268 },
-  rightShoulder: { x: 318, y: 268 },
+  leftElbow: { x: 145, y: 302 },
   leftRestPaw: { x: 108, y: 336 },
+  rightShoulder: { x: 318, y: 268 },
+  rightElbow: { x: 355, y: 302 },
   rightRestPaw: { x: 392, y: 336 },
-  armpitSlope: 0.25,
-  legSplitY: 376,
+  legSplitY: 378,
+  tailBase: { x: 336, y: 372 },
 };
 
+function buildSeeds(classic: boolean): GeodesicBoneSeed[] {
+  if (classic) {
+    return [
+      { boneIdx: 0, ax: 226, ay: 374, bx: 274, by: 374, radius: 14, falloff: 24 },
+      { boneIdx: 1, ax: 250, ay: 266, bx: 250, by: 350, radius: 44, falloff: 22 },
+      // Wide lower/mid belly seed keeps both pear flanks 100% locked to torso during arm lifts
+      { boneIdx: 1, ax: 196, ay: 326, bx: 304, by: 326, radius: 34, falloff: 20 },
+      { boneIdx: 2, ax: 250, ay: 146, bx: 250, by: 208, radius: 40, falloff: 20 },
+      { boneIdx: 3, ax: 168, ay: 278, bx: 148, by: 298, radius: 9, falloff: 15 },
+      { boneIdx: 4, ax: 138, ay: 310, bx: 108, by: 336, radius: 10, falloff: 15 },
+      { boneIdx: 5, ax: 332, ay: 278, bx: 352, by: 298, radius: 9, falloff: 15 },
+      { boneIdx: 6, ax: 362, ay: 310, bx: 392, by: 336, radius: 10, falloff: 15 },
+      { boneIdx: 7, ax: 208, ay: 396, bx: 208, by: 432, radius: 14, falloff: 18 },
+      { boneIdx: 8, ax: 292, ay: 396, bx: 292, by: 432, radius: 14, falloff: 18 },
+      { boneIdx: 9, ax: 344, ay: 372, bx: 360, by: 366, radius: 7, falloff: 14 },
+    ];
+  }
+  return [
+    { boneIdx: 0, ax: 226, ay: 366, bx: 274, by: 366, radius: 14, falloff: 22 },
+    { boneIdx: 1, ax: 250, ay: 256, bx: 250, by: 346, radius: 46, falloff: 22 },
+    { boneIdx: 1, ax: 196, ay: 324, bx: 304, by: 324, radius: 34, falloff: 20 },
+    { boneIdx: 2, ax: 250, ay: 48, bx: 250, by: 200, radius: 40, falloff: 20 },
+    { boneIdx: 3, ax: 156, ay: 273, bx: 136, by: 293, radius: 9, falloff: 15 },
+    { boneIdx: 4, ax: 124, ay: 304, bx: 100, by: 326, radius: 10, falloff: 15 },
+    { boneIdx: 5, ax: 344, ay: 273, bx: 364, by: 293, radius: 9, falloff: 15 },
+    { boneIdx: 6, ax: 376, ay: 304, bx: 400, by: 326, radius: 10, falloff: 15 },
+    { boneIdx: 7, ax: 210, ay: 386, bx: 210, by: 428, radius: 14, falloff: 18 },
+    { boneIdx: 8, ax: 290, ay: 386, bx: 290, by: 428, radius: 14, falloff: 18 },
+    { boneIdx: 9, ax: 334, ay: 368, bx: 358, by: 354, radius: 8, falloff: 14 },
+  ];
+}
+
 function createBonePose(): SkinBonePose {
-  return { rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 };
+  return { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 };
 }
 
 /**
- * Single-image 2.5D Linear Blend Skinning (LBS) stage for Nailong (`mad_hatter` & `classic`).
- * Renders the entire character (head, neck, torso, sleeves/arms, paws, legs, tail) on ONE continuous
- * subdivided mesh driven by a 7-bone hierarchy in flat space (`FLAT`), guaranteeing zero neck tearing,
- * zero shoulder gaps, and zero sleeve/forearm clipping across every animation.
+ * Single-image 10-bone 2D Dual-Quaternion (DQ) volume-preserving skeletal stage for Nailong
+ * (`mad_hatter` & `classic`). Uses Alpha-aware geodesic weight baking so bone influences strictly
+ * follow connected plush silhouettes with zero volume collapse, zero cross-gap stretch, and zero tears.
  */
 export class NailongStage3D {
   private readonly stage = new StandingArtMeshStage(ART_CENTER, ART_TOP, ART_SCALE);
@@ -124,56 +168,28 @@ export class NailongStage3D {
     this.liveTex.magFilter = THREE.LinearFilter;
     this.liveTex.generateMipmaps = false;
 
-    // 7-bone hierarchy: 0 pelvis -> 1 torso -> (2 head, 3 leftArm, 4 rightArm) & 0 -> (5 leftLeg, 6 rightLeg)
+    // 10-bone hierarchy: pelvis -> torso -> (head, 2-bone leftArm, 2-bone rightArm, tail) + pelvis -> legs
     this.bones = [
       { name: 'pelvis', parent: -1, pivotX: 250, pivotY: 432 },
       { name: 'torso', parent: 0, pivotX: 250, pivotY: 344 },
       { name: 'head', parent: 1, pivotX: 250, pivotY: a.neckY },
-      { name: 'leftArm', parent: 1, pivotX: a.leftShoulder.x, pivotY: a.leftShoulder.y },
-      { name: 'rightArm', parent: 1, pivotX: a.rightShoulder.x, pivotY: a.rightShoulder.y },
+      { name: 'leftUpperArm', parent: 1, pivotX: a.leftShoulder.x, pivotY: a.leftShoulder.y },
+      { name: 'leftForearm', parent: 3, pivotX: a.leftElbow.x, pivotY: a.leftElbow.y },
+      { name: 'rightUpperArm', parent: 1, pivotX: a.rightShoulder.x, pivotY: a.rightShoulder.y },
+      { name: 'rightForearm', parent: 5, pivotX: a.rightElbow.x, pivotY: a.rightElbow.y },
       { name: 'leftLeg', parent: 0, pivotX: 210, pivotY: a.legSplitY },
       { name: 'rightLeg', parent: 0, pivotX: 290, pivotY: a.legSplitY },
+      { name: 'tail', parent: 1, pivotX: a.tailBase.x, pivotY: a.tailBase.y },
     ];
     this.poses = this.bones.map(() => createBonePose());
 
-    const armCapsuleWeight = (
-      artX: number, artY: number,
-      sh: { x: number; y: number }, paw: { x: number; y: number },
-    ): number => {
-      const ax = paw.x - sh.x, ay = paw.y - sh.y;
-      const len = Math.hypot(ax, ay) || 1;
-      const ux = ax / len, uy = ay / len;
-      const dx = artX - sh.x, dy = artY - sh.y;
-      const along = dx * ux + dy * uy;
-      const perp = Math.abs(dx * uy - dy * ux);
-      const maxPerp = this.classic ? 27 : 24;
-      return smoothstep(-5, 14, along)
-        * smoothstep(len + 38, len + 22, along)
-        * smoothstep(maxPerp + 6, maxPerp - 6, perp);
-    };
-
-    const sampleWeights = (artX: number, artY: number): readonly number[] => {
-      // Smooth neck blend: 1.0 rigid head above neckY-16, fading cleanly into torso over 32px
-      const headW = smoothstep(a.neckY + 14, a.neckY - 16, artY);
-
-      // Exact arm-capsule weighting excludes belly hips and tail so raising arms never pulls flanks
-      const leftArmW = armCapsuleWeight(artX, artY, a.leftShoulder, a.leftRestPaw) * (1 - headW);
-      const rightArmW = armCapsuleWeight(artX, artY, a.rightShoulder, a.rightRestPaw) * (1 - headW);
-
-      // Smooth hip-to-foot blend split cleanly across centerline x=250
-      const legBand = smoothstep(a.legSplitY - 12, a.legSplitY + 20, artY);
-      const leftSide = smoothstep(256, 244, artX);
-      const leftLegW = legBand * leftSide;
-      const rightLegW = legBand * (1 - leftSide);
-
-      const used = Math.min(1, headW + leftArmW + rightArmW + leftLegW + rightLegW);
-      const torsoW = (1 - used) * smoothstep(a.legSplitY + 18, a.legSplitY - 14, artY);
-      const pelvisW = Math.max(0, 1 - used - torsoW);
-      return [pelvisW, torsoW, headW, leftArmW, rightArmW, leftLegW, rightLegW];
-    };
+    // Bake geodesic weights strictly through opaque pixels (zero armpit, hip, or tail leakage)
+    const alphaGrid = sampleAlphaGridFromCanvas(this.baseCanvas, 140, 154);
+    const sampleWeights = bakeGeodesicWeights(
+      alphaGrid, 140, 154, NAILONG_UNIFIED_RECT, this.bones.length, buildSeeds(this.classic), 20,
+    );
 
     const sampleFgMask = (artX: number, artY: number): number => {
-      // Softly mask only the paw tips so they can appear over the 3D keyboard when typing
       const armBandY = smoothstep(240, 260, artY) * smoothstep(374, 350, artY);
       const dL = Math.hypot(artX - a.leftRestPaw.x, artY - a.leftRestPaw.y);
       const dR = Math.hypot(artX - a.rightRestPaw.x, artY - a.rightRestPaw.y);
@@ -183,12 +199,13 @@ export class NailongStage3D {
     this.skinned = new SkinnedArtMesh3D({
       map: this.liveTex,
       artRect: NAILONG_UNIFIED_RECT,
-      segX: 48,
-      segY: 56,
+      segX: 64,
+      segY: 72,
       bones: this.bones,
       sampleWeights,
       sampleFgMask,
-      reliefDepth: 22 * FLAT.relief,
+      alphaMask: { data: alphaGrid, width: 140, height: 154 },
+      reliefDepth: 20 * FLAT.relief,
       rimColor: RIM_COLOR,
       shadowTint: SHADOW_TINT,
     });
@@ -196,89 +213,95 @@ export class NailongStage3D {
     this.stage.fgRoot.add(this.skinned.fgMesh);
   }
 
-  /** Synchronizes flat-space 7-bone skeletal pose and dirty-throttled face expression overlay. */
+  /** Synchronizes flat-space 10-bone volume-preserving DQ pose and dirty-throttled face overlay. */
   public syncPose(p: NailongPoseInput): void {
     this.stage.syncViewport(p.logicalW, p.logicalH, p.bodyShiftX, p.bodyShiftY);
 
     const bodyYaw = flatYaw(p.motion.yaw * 0.85 + p.gazeX * 0.03 + p.idleSway * 0.03, FLAT.bodyYaw);
     const bodyPitch = flatPitch(p.gazeY * 0.03 + p.headNod * 0.008 + p.bowed * 0.14 + p.privacyBow * 0.12);
-    const lean = clamp(p.motion.lean * 0.58 + p.idleSway * 0.022 + p.gazeX * 0.003, -0.16, 0.16);
-    const headTilt = clamp(p.headTilt, -0.16, 0.16);
-    const squash = clamp(p.squashValue * 0.065, -0.08, 0.09);
+    const lean = clamp(p.motion.lean * 0.56 + p.idleSway * 0.02 + p.gazeX * 0.003, -0.15, 0.15);
+    const headTilt = clamp(p.headTilt, -0.15, 0.15);
+    const bounceY = clamp(p.squashValue * 4.5 + p.breath * 1.4, -5, 6);
 
-    // 0) Pelvis: grounded squash & breathing bounce
+    // 0) Pelvis: gentle bounce with rigid uniform scale (zero aspect distortion)
     const pelvis = this.poses[0];
     pelvis.rot = 0;
     pelvis.tx = 0;
-    pelvis.ty = 0;
-    pelvis.scaleX = 1 + squash + p.breath * 0.012;
-    pelvis.scaleY = 1 - squash * 0.85 - p.breath * 0.01;
+    pelvis.ty = bounceY;
+    pelvis.scale = 1 + clamp(p.breath * 0.008 - p.squashValue * 0.015, -0.025, 0.025);
     pelvis.z = 0;
 
-    // 1) Torso: upper-body dance sway & lean
+    // 1) Torso: upper-body dance lean & sway
     const torso = this.poses[1];
     torso.rot = lean;
-    torso.tx = p.idleSway * 1.6;
-    torso.ty = p.bowed * 3.5;
-    torso.scaleX = 1;
-    torso.scaleY = 1;
+    torso.tx = p.idleSway * 1.4;
+    torso.ty = p.bowed * 3.0;
+    torso.scale = 1;
     torso.z = 0;
 
-    // 2) Head: tilt + nod smoothly blended across neck weights (zero tearing)
+    // 2) Head: smooth neck bend with volume-preserving DQ rotation
     const head = this.poses[2];
-    head.rot = headTilt + clamp(p.hatTilt * 0.25, -0.06, 0.06);
-    head.tx = clamp(p.gazeX * 0.75, -4, 4);
-    head.ty = clamp(p.headNod * 0.55 + p.bowed * 5 + p.privacyBow * 4 - p.hatLift * 0.2, -5, 9);
-    head.scaleX = 1;
-    head.scaleY = 1;
+    head.rot = headTilt + clamp(p.hatTilt * 0.2, -0.05, 0.05);
+    head.tx = clamp(p.gazeX * 0.65, -3.5, 3.5);
+    head.ty = clamp(p.headNod * 0.5 + p.bowed * 4.5 + p.privacyBow * 3.5 - p.hatLift * 0.18, -4.5, 8);
+    head.scale = 1;
     head.z = 2 * FLAT.z;
 
-    // 3 & 4) Left & Right Arms: whole sleeve + forearm + paw rotates cleanly from shoulder pivot
+    // 3–6) Articulated 2-bone arms: upper arm absorbs 58% at shoulder, forearm smoothly flexes 42% at elbow
     const a = this.anchors;
     for (const side of ['left', 'right'] as const) {
       const left = side === 'left';
       const armIn = p.arms[side];
-      const bone = this.poses[left ? 3 : 4];
-      const pivot = left ? a.leftShoulder : a.rightShoulder;
+      const upper = this.poses[left ? 3 : 5];
+      const fore = this.poses[left ? 4 : 6];
+      const sh = left ? a.leftShoulder : a.rightShoulder;
       const restPaw = left ? a.leftRestPaw : a.rightRestPaw;
-      const restLen = Math.hypot(restPaw.x - pivot.x, restPaw.y - pivot.y) || 84;
-
-      const dx = armIn.tipX - pivot.x;
-      const dyUp = pivot.y - armIn.tipY;
+      const dx = armIn.tipX - sh.x;
+      const dyUp = sh.y - armIn.tipY;
       const dist = Math.hypot(dx, dyUp);
-      const rawDelta = dist > 4
-        ? sleeveRotation(pivot, restPaw, dx / dist, dyUp / dist)
-        : 0;
-      // Keep arm swings in-plane and anatomical so shoulder skinning stays silky smooth without armpit fold
-      const delta = left ? clamp(rawDelta, -0.52, 1.58) : clamp(rawDelta, -1.58, 0.52);
-      const lenScale = clamp(dist / restLen, 0.92, 1.08);
+      const rawDelta = dist > 4 ? sleeveRotation(sh, restPaw, dx / dist, dyUp / dist) : 0;
+      const total = left ? clamp(rawDelta, -0.46, 1.52) : clamp(rawDelta, -1.52, 0.46);
+      const upperShare = total * 0.58;
+      const foreShare = total * 0.42;
 
-      bone.rot = delta - lean * 0.5;
-      bone.tx = 0;
-      bone.ty = 0;
-      bone.scaleX = lenScale;
-      bone.scaleY = lenScale;
-      bone.z = clamp(armIn.depthZ * 0.6, -8, 16) * FLAT.z;
+      upper.rot = upperShare - lean * 0.45;
+      upper.tx = 0;
+      upper.ty = 0;
+      upper.scale = 1;
+      upper.z = clamp(armIn.depthZ * 0.35, -6, 10) * FLAT.z;
+
+      fore.rot = foreShare;
+      fore.tx = 0;
+      fore.ty = 0;
+      fore.scale = 1;
+      fore.z = clamp(armIn.depthZ * 0.35, -6, 10) * FLAT.z;
     }
 
-    // 5 & 6) Left & Right Legs: step lift, toe-tap & drag dangle fused to lower belly
+    // 7 & 8) Left & Right Legs: step lift, toe-tap & drag dangle fused to lower belly
     for (const side of ['left', 'right'] as const) {
       const left = side === 'left', sign = left ? -1 : 1;
-      const bone = this.poses[left ? 5 : 6];
+      const bone = this.poses[left ? 7 : 8];
       const projFoot = project(p.motion[side]);
-      const lift = clamp((680 - projFoot.y) * 0.32, -8, 22);
-      const stepX = clamp((projFoot.x - (left ? 257 : 301)) * 0.3, -14, 14);
-      const dragDangle = p.dragLift * Math.sin(p.now * 0.009 + (left ? 0 : 1.4)) * 0.14;
+      const lift = clamp((680 - projFoot.y) * 0.3, -7, 20);
+      const stepX = clamp((projFoot.x - (left ? 257 : 301)) * 0.28, -12, 12);
+      const dragDangle = p.dragLift * Math.sin(p.now * 0.009 + (left ? 0 : 1.4)) * 0.12;
       const tapPhase = clamp((((p.now + (left ? 0 : 3200)) % 7600) - 6900) / 700, 0, 1);
-      const toeTap = Math.sin(tapPhase * Math.PI) * (1 - Math.max(p.working, p.bowed)) * 4.5;
+      const toeTap = Math.sin(tapPhase * Math.PI) * (1 - Math.max(p.working, p.bowed)) * 4;
 
-      bone.rot = dragDangle + sign * lift * 0.006;
-      bone.tx = stepX * 0.65;
-      bone.ty = -(lift * 0.55 + toeTap * 0.45);
-      bone.scaleX = 1;
-      bone.scaleY = 1;
-      bone.z = clamp(p.motion[side].z * 0.4, -6, 12) * FLAT.z;
+      bone.rot = dragDangle + sign * lift * 0.005;
+      bone.tx = stepX * 0.6;
+      bone.ty = -(lift * 0.5 + toeTap * 0.4);
+      bone.scale = 1;
+      bone.z = clamp(p.motion[side].z * 0.35, -5, 10) * FLAT.z;
     }
+
+    // 9) Independent wagging tail (completely isolated from right arm by Alpha geodesic barrier)
+    const tail = this.poses[9];
+    tail.rot = clamp(p.tailAngle * 0.42, -0.26, 0.26);
+    tail.tx = 0;
+    tail.ty = 0;
+    tail.scale = 1;
+    tail.z = -4 * FLAT.z;
 
     this.hasForegroundArms = p.arms.left.overDesk || p.arms.right.overDesk;
     this.updateFaceTexture(p);

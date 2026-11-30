@@ -1131,7 +1131,7 @@ describe('src/standingFlatSpace.ts', () => {
 });
 
 describe('src/standingSkinnedMesh3d.ts', () => {
-  it('SkinnedArtMesh3D 顶点骨骼权重严格归一化为 1.0，零姿态下恒等映射，父子骨骼层级旋转精确叠加', () => {
+  it('SkinnedArtMesh3D 顶点骨骼权重严格归一化为 1.0，零姿态恒等映射，父子 2D DQ 骨骼层级旋转精确叠加', () => {
     const { SkinnedArtMesh3D } = skinnedMod;
     const bones = [
       { name: 'torso', parent: -1, pivotX: 250, pivotY: 340 },
@@ -1154,16 +1154,16 @@ describe('src/standingSkinnedMesh3d.ts', () => {
       assert.ok(Math.abs(sum - 1) < 1e-5, `顶点 ${i} 骨骼权重和应为 1.0，实际 ${sum}`);
     }
 
-    const identity = bones.map(() => ({ rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 }));
+    const identity = bones.map(() => ({ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }));
     rig.syncBones(identity, 250, 230, 1400, 0, 0, false, false);
     const idPt = rig.transformPointByBone(2, 100, 326);
     assert.ok(Math.abs(idPt.x - 100) < 1e-5 && Math.abs(idPt.y - 326) < 1e-5, '零姿态应恒等映射');
 
     // 父骨骼平移 (+10, -5) 且子骨骼顺时针旋转 90° (π/2)
     const posed = [
-      { rot: 0, tx: 10, ty: -5, scaleX: 1, scaleY: 1, z: 0 },
-      { rot: 0, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 },
-      { rot: Math.PI / 2, tx: 0, ty: 0, scaleX: 1, scaleY: 1, z: 0 },
+      { rot: 0, tx: 10, ty: -5, scale: 1, z: 0 },
+      { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 },
+      { rot: Math.PI / 2, tx: 0, ty: 0, scale: 1, z: 0 },
     ];
     rig.syncBones(posed, 250, 230, 1400, 0.1, 0.05, true, false);
     // 左臂尖端相对枢轴 (-64, 0) 顺时针旋转 90° -> (0, -64)，叠加父平移 (+10, -5) -> (174, 199)
@@ -1172,5 +1172,76 @@ describe('src/standingSkinnedMesh3d.ts', () => {
     assert.equal(rig.fgMesh.material.uniforms.uFgActive.value.x, 1);
     assert.equal(rig.fgMesh.material.uniforms.uFgActive.value.y, 0);
     rig.dispose();
+  });
+
+  it('2D 双四元数保体积蒙皮在 90° 关节半权重处保持 100% 半径零塌陷（无 LBS cos(45°) 缩瘪）', () => {
+    const { SkinnedArtMesh3D, evalDQSkinPoint } = skinnedMod;
+    const pivot = { x: 164, y: 268 };
+    const bones = [
+      { name: 'torso', parent: -1, pivotX: 250, pivotY: 340 },
+      { name: 'arm', parent: 0, pivotX: pivot.x, pivotY: pivot.y },
+    ];
+    const rig = new SkinnedArtMesh3D({
+      map: new THREE.Texture(),
+      artRect: [40, 0, 420, 460],
+      segX: 4,
+      segY: 4,
+      bones,
+      sampleWeights: () => [0.5, 0.5],
+    });
+    rig.syncBones([
+      { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 },
+      { rot: Math.PI / 2, tx: 0, ty: 0, scale: 1, z: 0 },
+    ], 250, 230, 1400, 0, 0, false, false);
+
+    // 关节边缘测试点距离枢轴 20px：50%/50% 混合后必须仍距离枢轴精确 20px 且旋转 45°
+    const testX = pivot.x - 20, testY = pivot.y;
+    const out = evalDQSkinPoint(testX, testY, rig.dq0, rig.dq1, [0, 1], [0.5, 0.5]);
+    const radius = Math.hypot(out.x - pivot.x, out.y - pivot.y);
+    assert.ok(Math.abs(radius - 20) < 1e-4, `DQ 蒙皮半径必须严格保持 20px 零瘪陷，实际 ${radius}`);
+    const ang = Math.atan2(out.y - pivot.y, out.x - pivot.x);
+    assert.ok(Math.abs(ang - (-Math.PI * 0.75)) < 1e-4, `期望旋转至 -135° (-2.356)，实际 ${ang}`);
+    rig.dispose();
+  });
+
+  it('bakeGeodesicWeights 严格沿不透明像素传播权重，透明空隙完全阻断跨区域穿透', () => {
+    const { bakeGeodesicWeights } = skinnedMod;
+    const gw = 40, gh = 40;
+    const alpha = new Uint8Array(gw * gh);
+    // 构造两块被透明空隙隔开的实体：左岛 x∈[4..12] (手臂) 与右岛 x∈[22..35] (肚皮)
+    for (let y = 10; y < 30; y++) {
+      for (let x = 4; x <= 12; x++) alpha[y * gw + x] = 255;
+      for (let x = 22; x <= 35; x++) alpha[y * gw + x] = 255;
+    }
+    const sampler = bakeGeodesicWeights(alpha, gw, gh, [0, 0, 40, 40], 2, [
+      { boneIdx: 0, ax: 28, ay: 15, bx: 28, by: 25, radius: 2, falloff: 8 },
+      { boneIdx: 1, ax: 8, ay: 15, bx: 8, by: 25, radius: 2, falloff: 8 },
+    ]);
+    // 肚皮区域内：手臂骨 (1) 权重必须严格为 0，躯干骨 (0) 权重大于 0
+    const bellyW = sampler(24, 20);
+    assert.ok(bellyW[0] > 0.5 && bellyW[1] === 0, `肚皮不应受到隔离手臂骨影响，实际 [${bellyW}]`);
+    // 手臂区域内：躯干骨 (0) 权重必须严格为 0，手臂骨 (1) 权重大于 0
+    const armW = sampler(8, 20);
+    assert.ok(armW[1] > 0.5 && armW[0] === 0, `隔离手臂不应受到肚皮骨影响，实际 [${armW}]`);
+
+    // 传入 alphaMask 时应剪除全透明背景四边形，阻断跨空隙三角面拉伸
+    const { SkinnedArtMesh3D } = skinnedMod;
+    const fullRig = new SkinnedArtMesh3D({
+      map: new THREE.Texture(), artRect: [0, 0, 40, 40], segX: 20, segY: 20,
+      bones: [{ name: 'b0', parent: -1, pivotX: 28, pivotY: 20 }, { name: 'b1', parent: 0, pivotX: 8, pivotY: 20 }],
+      sampleWeights: sampler,
+    });
+    const prunedRig = new SkinnedArtMesh3D({
+      map: new THREE.Texture(), artRect: [0, 0, 40, 40], segX: 20, segY: 20,
+      bones: [{ name: 'b0', parent: -1, pivotX: 28, pivotY: 20 }, { name: 'b1', parent: 0, pivotX: 8, pivotY: 20 }],
+      sampleWeights: sampler,
+      alphaMask: { data: alpha, width: gw, height: gh },
+    });
+    assert.ok(
+      prunedRig.mesh.geometry.index.count < fullRig.mesh.geometry.index.count * 0.5,
+      '透明空隙四边形应被大量剪除，防止跨腋下/腕尾三角面拉伸',
+    );
+    fullRig.dispose();
+    prunedRig.dispose();
   });
 });

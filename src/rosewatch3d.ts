@@ -11,6 +11,8 @@ import {
 } from './standingArtMesh3d';
 import { paintRosewatchFaceDecal } from './standingFaceDecal2d';
 import { FLAT, flatPitch, flatYaw } from './standingFlatSpace';
+import { buildRosewatchSleeveCanvas, ROSEWATCH_SLEEVE_RECT } from './standingGeodesicWeights';
+import { SkinnedArtMesh3D, type SkinBonePose } from './standingSkinnedMesh3d';
 
 type PartName = keyof typeof rosewatchParts;
 type Point2 = { x: number; y: number };
@@ -26,7 +28,9 @@ const HAIR_SPECS = {
   right: { x: 312, y: 139, width: 80, height: 164, fallback: 'hairRight' as const },
 };
 const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+const smoothstep = (e0: number, e1: number, x: number): number => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
 const angle2d = (a: Point2, b: Point2): number => Math.atan2(b.y - a.y, b.x - a.x);
+const wrapAngle = (a: number): number => { let d = a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; };
 
 /** Per-frame articulated 3D pose & facial expression state passed from `RosewatchRenderer`. */
 export interface RosewatchPoseSnapshot {
@@ -51,12 +55,13 @@ export interface RosewatchPoseSnapshot {
 
 interface LimbRig3D { name: PartName; boneGroup: THREE.Group; alignGroup: THREE.Group; part: ArtSpritePart3D; }
 interface PalmSlot3D { holder: THREE.Group; part: ArtSpritePart3D; }
-interface ForearmRig3D {
-  assembly: THREE.Group; elbowGroup: THREE.Group; elbowPart: ArtSpritePart3D;
-  lower: LimbRig3D; palmCurr: PalmSlot3D; palmPrev: PalmSlot3D;
+interface SeamlessSleeveRig {
+  tex: THREE.CanvasTexture;
+  skinned: SkinnedArtMesh3D;
+  poses: [SkinBonePose, SkinBonePose];
 }
 
-/** Boutique Bisque Figurine Relief 3D curved-mesh stage for Rosewatch (`鈴蘭·時光花園`). */
+/** Flat-space bisque figurine 2.5D stage for Rosewatch (`铃兰·时光花园`) with seamless 2-bone DQ chiffon sleeves. */
 export class RosewatchStage3D {
   public readonly stage = new StandingArtMeshStage(ART_CENTER, ART_TOP, ART_SCALE);
 
@@ -67,6 +72,7 @@ export class RosewatchStage3D {
   private atlasTex: THREE.Texture | null = null;
   private hairImgs: Record<Side, HTMLImageElement | null> = { left: null, right: null };
   private hairTex: Record<Side, THREE.Texture | null> = { left: null, right: null };
+  private sleeves: Record<Side, SeamlessSleeveRig | null> = { left: null, right: null };
   private lastFocal = 0;
   private syncedFrame = false;
 
@@ -78,7 +84,7 @@ export class RosewatchStage3D {
   private readonly skirtPart: ArtSpritePart3D; private readonly bodicePart: ArtSpritePart3D;
   private readonly watchPart: ArtSpritePart3D; private readonly headPart: ArtSpritePart3D;
   private readonly outerHair: Record<Side, ArtSpritePart3D>; private readonly innerHair: Record<Side, ArtSpritePart3D>;
-  private readonly upperArms: Record<Side, LimbRig3D>; private readonly forearms: Record<Side, ForearmRig3D>;
+  private readonly palms: Record<Side, PalmSlot3D>;
 
   constructor() {
     this.placeholderTex.needsUpdate = true;
@@ -133,9 +139,8 @@ export class RosewatchStage3D {
     this.headGroup.add(this.headPart.mesh);
     this.stage.bodyRoot.add(this.headGroup);
 
-    this.upperArms = { left: this.makeLimb('upperLeft', 10, 14, 11), right: this.makeLimb('upperRight', 10, 14, 11) };
-    this.forearms = { left: this.makeForearm('left'), right: this.makeForearm('right') };
-    for (const side of SIDES) this.stage.bodyRoot.add(this.upperArms[side].boneGroup, this.forearms[side].assembly);
+    this.palms = { left: this.makePalmSlot(), right: this.makePalmSlot() };
+    for (const side of SIDES) this.stage.bodyRoot.add(this.palms[side].holder);
   }
 
   private makePart(name: PartName, segX: number, segY: number, reliefKind: ReliefKind, reliefDepth: number): ArtSpritePart3D {
@@ -155,42 +160,47 @@ export class RosewatchStage3D {
 
   private makeLimb(name: PartName, segX: number, segY: number, depth: number): LimbRig3D {
     const part = this.makePart(name, segX, segY, RELIEF_KIND.RIBBON_LIMB, depth);
-    const alignGroup = new THREE.Group();
-    alignGroup.add(part.mesh);
-    const boneGroup = new THREE.Group();
-    boneGroup.rotation.order = 'YXZ';
-    boneGroup.add(alignGroup);
+    const alignGroup = new THREE.Group(); alignGroup.add(part.mesh);
+    const boneGroup = new THREE.Group(); boneGroup.rotation.order = 'YXZ'; boneGroup.add(alignGroup);
     return { name, boneGroup, alignGroup, part };
   }
 
   private makeAnchoredPart(name: PartName, segX: number, segY: number, kind: ReliefKind, depth: number, anchor: Point2) {
     const part = this.makePart(name, segX, segY, kind, depth);
     this.placePartFromAtlas(part, name, anchor.x, anchor.y, 0);
-    const group = new THREE.Group();
-    group.rotation.order = 'YXZ';
-    group.add(part.mesh);
+    const group = new THREE.Group(); group.rotation.order = 'YXZ'; group.add(part.mesh);
     return { group, part };
   }
 
   private makePalmSlot(): PalmSlot3D {
     const part = this.makePart('palmDown', 10, 10, RELIEF_KIND.ELLIPSOID, 7);
-    const holder = new THREE.Group();
-    holder.rotation.order = 'YXZ';
-    holder.add(part.mesh);
+    const holder = new THREE.Group(); holder.rotation.order = 'YXZ'; holder.add(part.mesh);
     return { holder, part };
   }
 
-  private makeForearm(side: Side): ForearmRig3D {
-    const elbowName: PartName = side === 'left' ? 'elbowLeft' : 'elbowRight';
-    const { group: elbowGroup, part: elbowPart } = this.makeAnchoredPart(
-      elbowName, 8, 8, RELIEF_KIND.ELLIPSOID, 9, project(armRest[side].elbow),
-    );
-    const lower = this.makeLimb(side === 'left' ? 'lowerLeft' : 'lowerRight', 10, 14, 11);
-    const palmCurr = this.makePalmSlot();
-    const palmPrev = this.makePalmSlot();
-    const assembly = new THREE.Group();
-    assembly.add(elbowGroup, lower.boneGroup, palmPrev.holder, palmCurr.holder);
-    return { assembly, elbowGroup, elbowPart, lower, palmCurr, palmPrev };
+  private buildSleeveRig(atlas: HTMLImageElement, side: Side): SeamlessSleeveRig {
+    const tex = new THREE.CanvasTexture(buildRosewatchSleeveCanvas(atlas, side));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.minFilter = tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    const restSh = project(armRest[side].shoulder), restEl = project(armRest[side].elbow);
+    const skinned = new SkinnedArtMesh3D({
+      map: tex, artRect: ROSEWATCH_SLEEVE_RECT[side], segX: 20, segY: 44,
+      bones: [
+        { name: 'upperArm', parent: -1, pivotX: restSh.x, pivotY: restSh.y },
+        { name: 'forearm', parent: 0, pivotX: restEl.x, pivotY: restEl.y },
+      ],
+      sampleWeights: (_x, y) => { const t = smoothstep(restEl.y - 18, restEl.y + 18, y); return [1 - t, t]; },
+      sampleFgMask: (_x, y) => smoothstep(restEl.y - 8, restEl.y + 24, y),
+      reliefDepth: 10 * FLAT.relief, rimColor: RIM_COLOR, shadowTint: SHADOW_TINT,
+      leftSideSplit: 1.0, bodyRenderOrder: 44, fgRenderOrder: 12,
+    });
+    this.stage.bodyRoot.add(skinned.mesh);
+    this.stage.fgRoot.add(skinned.fgMesh);
+    return {
+      tex, skinned,
+      poses: [{ rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }, { rot: 0, tx: 0, ty: 0, scale: 1, z: 0 }],
+    };
   }
 
   private syncTextures(atlas: HTMLImageElement, hair: Record<Side, HTMLImageElement> | null): void {
@@ -204,17 +214,18 @@ export class RosewatchStage3D {
         part.ctrl.setMap(this.atlasTex!);
         part.ctrl.setAtlasRegion(sx, sy, sw, sh, atlas.naturalWidth, atlas.naturalHeight);
       };
-      bind(this.skirtPart, 'skirt');
-      bind(this.bodicePart, 'bodice');
-      bind(this.watchPart, 'watch');
+      bind(this.skirtPart, 'skirt'); bind(this.bodicePart, 'bodice'); bind(this.watchPart, 'watch');
       for (const side of SIDES) {
         bind(this.legs[side].part, this.legs[side].name);
         bind(this.shoes[side].part, side === 'left' ? 'shoeLeft' : 'shoeRight');
         bind(this.innerHair[side], side === 'left' ? 'innerHairLeft' : 'innerHairRight');
-        bind(this.upperArms[side].part, this.upperArms[side].name);
-        bind(this.forearms[side].elbowPart, side === 'left' ? 'elbowLeft' : 'elbowRight');
-        bind(this.forearms[side].lower.part, this.forearms[side].lower.name);
         if (!this.hairTex[side]) bind(this.outerHair[side], HAIR_SPECS[side].fallback);
+        const prev = this.sleeves[side];
+        if (prev) {
+          this.stage.bodyRoot.remove(prev.skinned.mesh); this.stage.fgRoot.remove(prev.skinned.fgMesh);
+          prev.skinned.dispose(); prev.tex.dispose();
+        }
+        this.sleeves[side] = this.buildSleeveRig(atlas, side);
       }
     }
     for (const side of SIDES) {
@@ -261,13 +272,12 @@ export class RosewatchStage3D {
   }
 
   private updatePalmSlot(
-    slot: PalmSlot3D, side: Side, kind: Palm, alpha: number, hand: RosewatchPoseSnapshot['hands'][Side],
-    pose: RosewatchPoseSnapshot, zPos: number, renderOrder: number, depthShade: number, wristOverride?: Point2,
+    slot: PalmSlot3D, side: Side, kind: Palm, hand: RosewatchPoseSnapshot['hands'][Side],
+    pose: RosewatchPoseSnapshot, zPos: number, renderOrder: number, depthShade: number, wrist: Point2,
   ): void {
     zPos *= FLAT.z;
-    slot.holder.visible = alpha > 0.01 && Boolean(this.atlasTex && this.atlasImg);
+    slot.holder.visible = Boolean(this.atlasTex && this.atlasImg);
     if (!slot.holder.visible || !this.atlasTex || !this.atlasImg) return;
-    const wrist = wristOverride ?? project(hand.arm.end);
     const reachComp = 1 - hand.reach * (zPos / Math.max(240, this.stage.focalLength));
     const baseScale = PALM_SCALE[kind] * (1 + clamp((hand.arm.end.z - 12) * 0.0012, -0.04, 0.12)) * reachComp;
     this.placeInRoot(slot.holder.position, wrist.x, wrist.y, zPos, pose.bodyShiftX, pose.bodyShiftY, hand.reach);
@@ -281,7 +291,7 @@ export class RosewatchStage3D {
       slot.part.setArtRect(ax, ay, sw * 0.5, sh * 0.5, anchor.x, anchor.y, 0);
       slot.holder.rotation.set(0, pose.bodyYaw * 0.35, -(hand.heading - angle2d(anchor, project(rest.fingertip))));
       slot.holder.scale.set(baseScale, baseScale, 1);
-      slot.part.setPose(0, 0, 0, renderOrder, { opacity: alpha, mirrorU: false, depthShade, waveAmp: 0, lengthScale: 1 });
+      slot.part.setPose(0, 0, 0, renderOrder, { opacity: 1, mirrorU: false, depthShade, waveAmp: 0, lengthScale: 1 });
       slot.part.ctrl.setPoseHint(pose.bodyYaw * 0.45, 0);
       return;
     }
@@ -301,7 +311,7 @@ export class RosewatchStage3D {
     slot.holder.rotation.set(kind === 'keys' ? 0.16 : 0, (useRefSide ? 1 : -1) * roll * 0.52 + pose.bodyYaw * 0.25, -(hand.heading + Math.PI * 0.5));
     slot.holder.scale.set(widthScale, foreshorten * baseScale, 1);
     slot.part.setPose(0, 0, 0, renderOrder, {
-      opacity: alpha, mirrorU: !useRefSide, depthShade,
+      opacity: 1, mirrorU: !useRefSide, depthShade,
       waveAmp: fingerCurl * 2.6, wavePhase: pose.motionPhase * 1.64 + (side === 'left' ? 1.2 : 0),
       lengthScale: 1 - fingerCurl * 0.11,
     });
@@ -317,17 +327,14 @@ export class RosewatchStage3D {
       q(f.petAmount, 40), q(f.hoverWarmth, 40), q(f.yawn, 50), q(f.sparkleX, 32), q(f.sparkleY, 32),
       q(Math.sin(pose.now * 0.0052), 16),
     ].join('|');
-
-    this.faceDecal.update(sig, (ctx, w, h) => {
-      paintRosewatchFaceDecal(ctx, w, h, atlas, { now: pose.now, ...f });
-    });
+    this.faceDecal.update(sig, (ctx, w, h) => paintRosewatchFaceDecal(ctx, w, h, atlas, { now: pose.now, ...f }));
   }
 
   private resolveLogicalH(layout: DaFeiYuLayout): number {
     return layout.logicalH ?? (layout.logicalW >= 540 ? 456 : layout.logicalW >= 480 ? 450 : 440);
   }
 
-  /** Updates curved 3D meshes and renders `bodyScene` onto unscaled logical `ctx`. */
+  /** Updates curved 3D meshes + seamless 2-bone DQ sleeves and renders `bodyScene` onto `ctx`. */
   public renderBody(
     renderer: THREE.WebGLRenderer, ctx: CanvasRenderingContext2D, layout: DaFeiYuLayout,
     atlas: HTMLImageElement, hair: Record<Side, HTMLImageElement> | null, rawPose: RosewatchPoseSnapshot,
@@ -369,20 +376,21 @@ export class RosewatchStage3D {
       shoe.part.ctrl.setPoseHint(pose.bodyYaw * 0.55, -legData.toeTap * 0.12);
     }
 
+    // Align skirt rotation closely with spineGroup so waist lace & bodice never shear into an overlap seam
     const [, , skSw, skSh, skAx, skAy] = rosewatchParts.skirt;
     const bounce = clamp(pose.skirtBounce, -0.45, 0.7);
     const compression = clamp(1 - Math.max(0, pose.motionDown) * 0.00218 - bounce * 0.045, 0.84, 1.08);
-    this.skirtGroup.position.copy(this.stage.artToStage(WAIST.x, WAIST.y, 0));
-    this.skirtGroup.rotation.set(0, pose.bodyYaw * 0.88, -pose.torsoLean * 0.55);
+    this.skirtGroup.position.copy(this.stage.artToStage(WAIST.x, WAIST.y, 1));
+    this.skirtGroup.rotation.set(0, pose.bodyYaw * 0.96, -pose.torsoLean * 0.85);
     this.skirtPart.setArtRect(skAx, WAIST.y + (skAy - WAIST.y) * compression, skSw * 0.5, skSh * 0.5, WAIST.x, WAIST.y, 0);
     this.skirtPart.setPose(0, 0, 0, 24, {
-      pleatAmp: 4.0, pleatFreq: 7, pleatPhase: pose.bodyYaw * 0.85, midShift: pose.skirtDrift,
-      waveAmp: 1.5 + Math.abs(pose.skirtDrift) * 0.06, wavePhase: pose.now * 0.0038,
-      flare: Math.max(-0.04, bounce * 0.13 + Math.abs(pose.skirtDrift) * 0.0012), lengthScale: compression,
+      pleatAmp: 3.6, pleatFreq: 7, pleatPhase: pose.bodyYaw * 0.85, midShift: pose.skirtDrift,
+      waveAmp: 1.4 + Math.abs(pose.skirtDrift) * 0.05, wavePhase: pose.now * 0.0038,
+      flare: Math.max(-0.04, bounce * 0.12 + Math.abs(pose.skirtDrift) * 0.0012), lengthScale: compression,
     });
-    this.skirtPart.ctrl.setPoseHint(pose.bodyYaw * 0.88, 0);
+    this.skirtPart.ctrl.setPoseHint(pose.bodyYaw * 0.96, 0);
 
-    this.spineGroup.position.copy(this.stage.artToStage(WAIST.x, WAIST.y, 4));
+    this.spineGroup.position.copy(this.stage.artToStage(WAIST.x, WAIST.y, 3));
     this.spineGroup.rotation.set(0, pose.bodyYaw, -pose.torsoLean);
     this.bodiceScaleGroup.scale.set(pose.breathScaleX, pose.breathScaleY, 1);
     this.bodicePart.setPose(0, 0, 0, 40);
@@ -391,21 +399,20 @@ export class RosewatchStage3D {
     this.watchPart.setPose(0, 0, 0, 46);
     this.watchPart.ctrl.setPoseHint(pose.bodyYaw, 0);
 
-    // Exact spine-anchored helper (matches spineGroup Euler(0, bodyYaw, -torsoLean, 'YXZ') + breathScale)
     const cy = Math.cos(pose.bodyYaw), sy = Math.sin(pose.bodyYaw);
     const cl = Math.cos(pose.torsoLean), sl = Math.sin(pose.torsoLean);
     const spinePoint2d = (artX: number, artY: number) => {
       const lx = (artX - WAIST.x) * pose.breathScaleX, ly = (WAIST.y - artY) * pose.breathScaleY;
       const x1 = lx * cl + ly * sl, y1 = -lx * sl + ly * cl;
-      return { x: WAIST.x + x1 * cy, y: WAIST.y - y1, z: 4 - x1 * sy };
+      return { x: WAIST.x + x1 * cy, y: WAIST.y - y1, z: 3 - x1 * sy };
     };
 
     this.updateFaceDecal(atlas, pose);
     const neckLive = spinePoint2d(NECK.x, NECK.y);
-    const headMicroX = clamp(pose.face.gazeX * 0.45, -2.5, 2.5);
-    const headMicroY = clamp(pose.headOffsetY, -8, 12) * 0.45;
-    this.headGroup.position.copy(this.stage.artToStage(neckLive.x + headMicroX, neckLive.y + headMicroY, neckLive.z + 1 + pose.headPitch * 5));
-    this.headGroup.rotation.set(pose.headPitch, pose.headYaw, -clamp(pose.headRoll, -0.16, 0.16));
+    const headMicroX = clamp(pose.face.gazeX * 0.25, -1.4, 1.4);
+    const headMicroY = clamp(pose.headOffsetY * 0.25, -2.5, 3.0);
+    this.headGroup.position.copy(this.stage.artToStage(neckLive.x + headMicroX, neckLive.y + headMicroY, neckLive.z + 1 + pose.headPitch * 4));
+    this.headGroup.rotation.set(pose.headPitch, pose.headYaw, -clamp(pose.headRoll, -0.15, 0.15));
     this.headGroup.scale.set(pose.headScaleX, pose.headScaleY, 1);
     const time = pose.now * 0.001, floatScale = clamp(1 - pose.hairFloat * 0.14, 0.88, 1.12);
     for (const side of SIDES) {
@@ -429,65 +436,56 @@ export class RosewatchStage3D {
     this.headPart.setPose(0, 0, 0, 52);
     this.headPart.ctrl.setPoseHint(pose.headYaw, pose.headPitch);
 
+    // Seamless 2-bone DQ chiffon sleeves + pixel-welded non-ghosting single palm
     for (const side of SIDES) {
       const rest = armRest[side], hand = pose.hands[side];
       const farShade = clamp((side === 'right' ? pose.bodyYaw : -pose.bodyYaw) * 0.85, 0, 0.22);
-      const restShoulder2d = project(rest.shoulder), restElbow2d = project(rest.elbow);
-      const shLive = spinePoint2d(restShoulder2d.x, restShoulder2d.y);
-      const rawRoot = project(hand.arm.root), rawElbow = project(hand.arm.joint), rawWrist = project(hand.arm.end);
+      const restSh = project(rest.shoulder), restEl = project(rest.elbow), restWr = project(rest.wrist);
+      const shLive = spinePoint2d(restSh.x, restSh.y);
+      const rawRoot = project(hand.arm.root), rawEl = project(hand.arm.joint), rawWr = project(hand.arm.end);
       const dxSh = shLive.x - rawRoot.x, dySh = shLive.y - rawRoot.y;
       const root2d = { x: shLive.x, y: shLive.y };
-      const elbow2d = { x: rawElbow.x + dxSh * (1 - hand.reach * 0.35), y: rawElbow.y + dySh * (1 - hand.reach * 0.35) };
-      const wrist2d = { x: rawWrist.x + dxSh * (1 - hand.reach), y: rawWrist.y + dySh * (1 - hand.reach) };
-      const zArm = clamp((hand.arm.joint.z + hand.arm.end.z) * 0.28, -14, 24);
+      const elbow2d = { x: rawEl.x + dxSh * (1 - hand.reach * 0.35), y: rawEl.y + dySh * (1 - hand.reach * 0.35) };
+      const wrist2d = { x: rawWr.x + dxSh * (1 - hand.reach), y: rawWr.y + dySh * (1 - hand.reach) };
+      const zArm = clamp((hand.arm.joint.z + hand.arm.end.z) * 0.25, -12, 20);
 
-      this.updateLimb(
-        this.upperArms[side], restShoulder2d, restElbow2d, root2d, elbow2d,
-        zArm, pose, pose.bodyYaw * 0.65, 0,
-        44, { depthShade: farShade, flare: -clamp((hand.fold - 0.3) * 0.12, 0, 0.08) }, hand.reach,
-      );
-
-      const fa = this.forearms[side];
-      const targetRoot = hand.overDesk ? this.stage.fgRoot : this.stage.bodyRoot;
-      if (fa.assembly.parent !== targetRoot) targetRoot.add(fa.assembly);
-
-      const baseOrder = hand.overDesk ? 12 : 56;
-      const reachComp = 1 - hand.reach * ((zArm * FLAT.z) / Math.max(240, this.stage.focalLength));
-
-      fa.elbowPart.mesh.visible = hand.fold > 0.14;
-      if (fa.elbowPart.mesh.visible) {
-        this.placeInRoot(fa.elbowGroup.position, elbow2d.x, elbow2d.y, zArm * FLAT.z, pose.bodyShiftX, pose.bodyShiftY, hand.reach);
-        fa.elbowGroup.rotation.set(0, 0, -(angle2d(root2d, elbow2d) - angle2d(restShoulder2d, restElbow2d)));
-        fa.elbowGroup.scale.set(0.88 * reachComp, 0.92 * reachComp, 1);
-        fa.elbowPart.setPose(0, 0, 0, baseOrder - 1, { opacity: clamp((hand.fold - 0.14) * 1.4, 0, 0.85), depthShade: farShade * 0.7 });
-        fa.elbowPart.ctrl.setPoseHint(pose.bodyYaw * 0.45, 0);
+      let liveWrist = wrist2d;
+      const sleeve = this.sleeves[side];
+      if (sleeve) {
+        const uScale = clamp(Math.hypot(elbow2d.x - root2d.x, elbow2d.y - root2d.y) / Math.max(1, Math.hypot(restEl.x - restSh.x, restEl.y - restSh.y)), 0.88, 1.12);
+        const lScale = clamp(Math.hypot(wrist2d.x - elbow2d.x, wrist2d.y - elbow2d.y) / Math.max(1, Math.hypot(restWr.x - restEl.x, restWr.y - restEl.y)), 0.88, 1.12);
+        const uDelta = wrapAngle(angle2d(root2d, elbow2d) - angle2d(restSh, restEl));
+        const lDelta = wrapAngle(angle2d(elbow2d, wrist2d) - angle2d(restEl, restWr) - uDelta);
+        Object.assign(sleeve.poses[0], { rot: uDelta, tx: root2d.x - restSh.x, ty: root2d.y - restSh.y, scale: uScale, z: zArm * FLAT.z });
+        Object.assign(sleeve.poses[1], { rot: lDelta, tx: 0, ty: 0, scale: lScale / uScale, z: 0 });
+        sleeve.skinned.syncBones(sleeve.poses, ART_CENTER, this.stage.artMidY, this.stage.focalLength, 0, 0, hand.overDesk, hand.overDesk, farShade);
+        liveWrist = sleeve.skinned.transformPointByBone(1, restWr.x, restWr.y);
       }
 
-      this.updateLimb(
-        fa.lower, restElbow2d, project(rest.wrist), elbow2d, wrist2d, zArm, pose,
-        pose.bodyYaw * 0.45, hand.overDesk ? 0.08 : 0, baseOrder, { depthShade: farShade * 0.6 }, hand.reach,
-      );
-      this.updatePalmSlot(fa.palmPrev, side, hand.previousPalm, 1 - hand.palmBlend, hand, pose, zArm + 1, baseOrder + 2, farShade * 0.5, wrist2d);
-      this.updatePalmSlot(fa.palmCurr, side, hand.palm, hand.palmBlend, hand, pose, zArm + 1.5, baseOrder + 3, farShade * 0.5, wrist2d);
+      const palmSlot = this.palms[side];
+      const targetRoot = hand.overDesk ? this.stage.fgRoot : this.stage.bodyRoot;
+      if (palmSlot.holder.parent !== targetRoot) targetRoot.add(palmSlot.holder);
+      const activeKind = hand.palmBlend >= 0.5 ? hand.palm : hand.previousPalm;
+      const palmOrder = hand.overDesk ? 14 : 56;
+      this.updatePalmSlot(palmSlot, side, activeKind, hand, pose, zArm + 1, palmOrder, farShade * 0.5, liveWrist);
     }
 
     this.syncedFrame = true;
     return this.stage.renderPass(renderer, ctx, false, layout.logicalW, logicalH);
   }
 
-  /** Renders over-desk forearms & palms (`fgScene`) directly onto logical `ctx`. */
+  /** Renders over-desk sleeve forearms & palms (`fgScene`) directly onto logical `ctx`. */
   public renderForeground(renderer: THREE.WebGLRenderer, ctx: CanvasRenderingContext2D, layout: DaFeiYuLayout): boolean {
     if (!this.syncedFrame) return false;
-    if (this.stage.fgRoot.children.length === 0) return true;
     return this.stage.renderPass(renderer, ctx, true, layout.logicalW, this.resolveLogicalH(layout));
   }
 
-  /** Disposes all GPU geometries, shader materials, offscreen face decal, and textures. */
+  /** Disposes all GPU geometries, shader materials, skinned sleeves, face decal, and textures. */
   public dispose(): void {
     for (const part of this.allParts) part.dispose();
     this.allParts.length = 0;
-    this.faceDecal.dispose();
-    this.placeholderTex.dispose();
+    for (const side of SIDES) { this.sleeves[side]?.skinned.dispose(); this.sleeves[side]?.tex.dispose(); this.sleeves[side] = null; }
+    this.faceDecal.dispose(); this.placeholderTex.dispose();
     this.atlasTex?.dispose(); this.hairTex.left?.dispose(); this.hairTex.right?.dispose();
     this.atlasTex = this.atlasImg = null;
     this.hairTex = { left: null, right: null }; this.hairImgs = { left: null, right: null };

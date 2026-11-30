@@ -276,9 +276,9 @@ export function buildNailongUnifiedBaseCanvas(
     ctx.drawImage(atlas, sx, sy, sw, sh, ax, ay, sw * 0.5, sh * 0.5);
   };
 
-  // 1) Tail (lowered to right hip below right-arm capsule) + symmetric grounded legs behind the jacket hem
+  // 1) Tail (seated at right hip with clean air gap below right forearm/paw) + symmetric grounded legs
   const [tSx, tSy, tSw, tSh, tAx, tAy] = nailongParts.tail;
-  ctx.drawImage(atlas, tSx, tSy, tSw, tSh, tAx, tAy + 22, tSw * 0.5, tSh * 0.5);
+  ctx.drawImage(atlas, tSx, tSy, tSw, tSh, tAx - 8, tAy + 32, tSw * 0.5, tSh * 0.5);
   const [lsx, lsy, lsw, lsh] = nailongParts.leg;
   const legW = lsw * 0.5, legH = lsh * 0.5;
   ctx.save();

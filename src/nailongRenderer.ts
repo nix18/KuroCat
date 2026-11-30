@@ -1594,6 +1594,14 @@ export class NailongRenderer {
       ctx.closePath();
       ctx.fill();
 
+      if (this.variant === 'classic' && this.classicReady() && this.classicImg) {
+        ctx.drawImage(this.classicImg, 100.3, 112.0, 299.3, 334.0);
+        this.drawBlush(ctx);
+        this.drawEyes(ctx, now);
+        this.drawMouth(ctx);
+        ctx.restore();
+        ctx.restore();
+      } else {
       const clampedTilt = clamp(this.headTilt, -0.14, 0.14);
       ctx.save();
       ctx.translate(
@@ -1609,15 +1617,11 @@ export class NailongRenderer {
       this.drawMouth(ctx);
       ctx.save();
       ctx.translate(clamp(this.gaze.x * 0.35 + liveYaw * 10, -8, 8), clamp(this.gaze.y * 0.25, -2.5, 2.5));
-      if (this.variant !== 'classic') this.drawHatAssembly(ctx, now);
+      this.drawHatAssembly(ctx, now);
       ctx.restore();
       ctx.restore();
 
-      if (this.variant === 'classic' && this.classicReady() && this.classicImg) {
-        ctx.drawImage(this.classicImg, 100.3, 112.0, 299.3, 334.0);
-      } else {
-        this.drawCylindricalTorso2D(ctx, liveYaw * 1.35, 36);
-      }
+      this.drawCylindricalTorso2D(ctx, liveYaw * 1.35, 36);
 
       for (const side of SIDES) {
         if (!this.arms[side].overDesk) {
@@ -1638,7 +1642,7 @@ export class NailongRenderer {
             ctx.closePath();
           }
           ctx.clip();
-          if (this.variant !== 'classic') this.part(ctx, 'torso');
+          this.part(ctx, 'torso');
           ctx.restore();
         }
       }
@@ -1649,11 +1653,12 @@ export class NailongRenderer {
       ctx.rotate(this.bowtieSpring.value * 0.32);
       ctx.scale(1 + this.bowtieSpring.value * 0.1, 1 - this.bowtieSpring.value * 0.07);
       ctx.translate(-250, -264);
-      if (this.variant !== 'classic') this.part(ctx, 'bowtie');
+      this.part(ctx, 'bowtie');
       ctx.restore();
 
       ctx.restore();
       ctx.restore();
+      }
     }
 
     if (peek < 0.3) {
@@ -1675,6 +1680,7 @@ export class NailongRenderer {
         // Fall back to 2D foreground pass below
       }
     }
+    if (this.variant === 'classic') return;
     ctx.save();
     this.scene(ctx, layout);
     for (const side of SIDES) {
