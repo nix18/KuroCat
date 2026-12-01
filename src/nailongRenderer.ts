@@ -17,6 +17,7 @@ import {
 import { jumpMotion, point, project, type Side } from './rosewatchRig';
 import type { RosewatchTouchZone } from './rosewatchRenderer';
 import { drawFlexVerticalSprite, Spring1D } from './springPhysics';
+import { StandingActivityScheduler } from './standingActivityScheduler';
 
 type Point = { x: number; y: number };
 type Part = keyof typeof nailongParts;
@@ -145,7 +146,7 @@ export class NailongRenderer {
   private target: Point | null = null;
   private action: RosewatchAction | null = null;
   private actionAt = 0;
-  private idleAt = performance.now() + 1200;
+  private activityScheduler = new StandingActivityScheduler();
   private idleQueue: RosewatchAction[] = [];
   private lastIdleAction: RosewatchAction | null = null;
   private actionSide: Side = 'right';
@@ -199,6 +200,9 @@ export class NailongRenderer {
   public setVariant(variant: NailongVariant): void {
     if (variant === this.variant) return;
     this.variant = variant;
+    this.action = null;
+    this.reaction = null;
+    this.activityScheduler.reset();
     this.stage3d?.dispose();
     this.stage3d = null;
   }
@@ -265,6 +269,7 @@ export class NailongRenderer {
       this.mark(['bang'], 'left', now + 70);
     } else if (!state.dragging && this.state.dragging && this.state.dragLift > 0.16) {
       this.dragReleasedAt = now;
+      this.activityScheduler.recordDragRelease(now);
       this.squashSpring.impulse(3.2);
       this.hatLiftSpring.impulse(18);
       this.bowtieSpring.impulse(2.5);
@@ -280,7 +285,7 @@ export class NailongRenderer {
     this.action = action;
     this.actionAt = now;
     this.actionSide = Math.random() < 0.5 ? 'left' : 'right';
-    this.idleAt = now + rosewatchActionDuration(action) + 2100 + Math.random() * 1800;
+    this.activityScheduler.recordActionStarted(now + rosewatchActionDuration(action));
     this.reaction = null;
     if (action === 'jump' || action === 'delight' || action === 'dance') {
       this.squashSpring.impulse(2.4);
@@ -336,6 +341,7 @@ export class NailongRenderer {
     this.waveAt = this.jumpAt = -10000;
     this.target = null;
     this.action = null;
+    this.activityScheduler.reset();
     this.motion = getRosewatchMotion(null, 0);
     this.pet = null;
     this.petAmount = 0;
@@ -389,6 +395,7 @@ export class NailongRenderer {
 
   public onPrivacyTyping(): void {
     this.privacyAt = performance.now();
+    this.activityScheduler.recordPrivacyTyping(this.privacyAt);
     this.headNodSpring.impulse(7);
     this.hatLiftSpring.impulse(-8);
   }
@@ -400,6 +407,7 @@ export class NailongRenderer {
   public onMouseAction(now: number): void {
     if (!this.state.dragging) {
       this.mouseAt = now;
+      this.activityScheduler.recordMouse(now);
       this.reaction = null;
     }
   }
@@ -407,6 +415,7 @@ export class NailongRenderer {
   public onKeyDown(vk: number, id: string, pt: Point, layout: DaFeiYuLayout, repeat: boolean): void {
     const now = performance.now();
     this.reaction = null;
+    this.activityScheduler.recordKey(now, repeat);
     const prior = SIDES.find((side) => this.arms[side].held.has(vk));
     const handBoundary =
       layout.keyPoint && id !== 'space'
@@ -471,6 +480,7 @@ export class NailongRenderer {
       start: current?.start ?? now,
       until: now + (zone === 'nose' ? 480 : 960),
     };
+    this.activityScheduler.recordPet(now);
     this.squashSpring.impulse(0.55);
     this.hatTiltSpring.impulse((Math.random() - 0.5) * 0.6);
   }
@@ -501,6 +511,7 @@ export class NailongRenderer {
               : 'dance';
     const side: Side = zone.startsWith('left') ? 'left' : 'right';
     this.reaction = { action, side, start: now };
+    this.activityScheduler.recordTapReaction(now + rosewatchActionDuration(action));
     this.squashSpring.impulse(1.8);
     this.hatLiftSpring.impulse(-22);
     this.mark(ACTION_MARKS[action], side === 'left' ? 'right' : 'left', now + 140);
@@ -638,12 +649,12 @@ export class NailongRenderer {
       layout.privacyMode ||
       (layout.peekAmount ?? 0) > 0.05;
     if (occupied) {
-      this.idleAt = Math.max(this.idleAt, now + 2200);
       if (this.action) this.action = null;
-    } else if (now > this.idleAt) {
-      this.playIdle(now);
     }
     if (this.action && now - this.actionAt > rosewatchActionDuration(this.action)) this.action = null;
+    if (this.activityScheduler.shouldTrigger(now, occupied, this.action !== null)) {
+      this.playIdle(now);
+    }
 
     const idleFactor = occupied || this.action ? 0.22 : 1.0;
     this.idleSway = mix(
@@ -679,7 +690,7 @@ export class NailongRenderer {
         : 0;
     this.bodyShift.x = mix(
       this.bodyShift.x,
-      this.gaze.x * 0.9 + reachShift + mouseLean + this.idleSway * 4.5,
+      this.gaze.x * 0.9 + reachShift + mouseLean + this.idleSway * 1.8,
       settle,
     );
 

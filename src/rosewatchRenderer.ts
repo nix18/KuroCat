@@ -3,6 +3,7 @@ import type { DaFeiYuLayout } from './dafeiyuRenderer';
 import type { PetTapZone } from './petInteraction';
 import { drawCatEmotionMark, type CatEmotionMark } from './catEmotionMarks';
 import type { RosewatchPoseSnapshot, RosewatchStage3D } from './rosewatch3d';
+import { StandingActivityScheduler } from './standingActivityScheduler';
 import { rosewatchParts } from './rosewatchParts';
 import atlasUrl from './assets/rosewatch/parts.webp';
 import hairLeftUrl from './assets/rosewatch/hair-left.webp';
@@ -209,7 +210,7 @@ export class RosewatchRenderer {
   private target: Point | null = null;
   private action: RosewatchAction | null = null;
   private actionAt = 0;
-  private idleAt = performance.now() + 1400;
+  private activityScheduler = new StandingActivityScheduler();
   private idleQueue: RosewatchAction[] = [];
   private lastIdleAction: RosewatchAction | null = null;
   private actionSide: Side = 'right';
@@ -308,6 +309,7 @@ export class RosewatchRenderer {
       this.mark(['bang'], 'left', now + 80);
     } else if (!state.dragging && this.state.dragging && this.state.dragLift > 0.16) {
       this.dragReleasedAt = now;
+      this.activityScheduler.recordDragRelease(now);
       this.bodySquashSpring.impulse(2.8);
       this.skirtBounceSpring.impulse(2.6);
       this.hairFloatSpring.impulse(2.4);
@@ -323,7 +325,7 @@ export class RosewatchRenderer {
     this.action = action;
     this.actionAt = now;
     this.actionSide = Math.random() < 0.5 ? 'left' : 'right';
-    this.idleAt = now + rosewatchActionDuration(action) + 2200 + Math.random() * 1900;
+    this.activityScheduler.recordActionStarted(now + rosewatchActionDuration(action));
     this.reaction = null;
     if (action === 'jump' || action === 'delight' || action === 'dance') {
       this.bodySquashSpring.impulse(1.8);
@@ -380,6 +382,7 @@ export class RosewatchRenderer {
     this.waveAt = this.jumpAt = -10000;
     this.target = null;
     this.action = null;
+    this.activityScheduler.reset();
     this.motion = getRosewatchMotion(null, 0);
     this.pet = null;
     this.petAmount = 0;
@@ -439,6 +442,7 @@ export class RosewatchRenderer {
 
   public onPrivacyTyping(): void {
     this.privacyAt = performance.now();
+    this.activityScheduler.recordPrivacyTyping(this.privacyAt);
     this.headNodSpring.impulse(6);
   }
 
@@ -449,6 +453,7 @@ export class RosewatchRenderer {
   public onMouseAction(now: number): void {
     if (!this.state.dragging) {
       this.mouseAt = now;
+      this.activityScheduler.recordMouse(now);
       this.reaction = null;
     }
   }
@@ -456,6 +461,7 @@ export class RosewatchRenderer {
   public onKeyDown(vk: number, id: string, point: Point, layout: DaFeiYuLayout, repeat: boolean): void {
     const now = performance.now();
     this.reaction = null;
+    this.activityScheduler.recordKey(now, repeat);
     const prior = SIDES.find((side) => this.hands[side].held.has(vk));
     const handBoundary =
       layout.keyPoint && id !== 'space'
@@ -570,6 +576,7 @@ export class RosewatchRenderer {
       start: current?.start ?? now,
       until: now + (zone === 'nose' ? 480 : 960),
     };
+    this.activityScheduler.recordPet(now);
     this.headNodSpring.impulse(zone === 'head' ? 3.5 : zone === 'chin' ? -4.0 : 2.0);
   }
 
@@ -600,6 +607,7 @@ export class RosewatchRenderer {
                 : 'delight';
     const side = zone.startsWith('left') ? 'left' : 'right';
     this.reaction = { action, side, start: now };
+    this.activityScheduler.recordTapReaction(now + rosewatchActionDuration(action));
     this.bodySquashSpring.impulse(action === 'delight' ? 1.8 : 0.9);
     this.mark(ACTION_MARKS[action], side === 'left' ? 'right' : 'left', now + 155);
   }
@@ -758,12 +766,12 @@ export class RosewatchRenderer {
       layout.privacyMode ||
       (layout.peekAmount ?? 0) > 0.05;
     if (occupied) {
-      this.idleAt = Math.max(this.idleAt, now + 2400);
       if (this.action) this.action = null;
-    } else if (now > this.idleAt) {
-      this.playIdle(now);
     }
     if (this.action && now - this.actionAt > rosewatchActionDuration(this.action)) this.action = null;
+    if (this.activityScheduler.shouldTrigger(now, occupied, this.action !== null)) {
+      this.playIdle(now);
+    }
 
     // Lively contrapposto idol groove so she stays expressively alive even between dances
     const idleFactor = occupied || this.action ? 0.22 : 1.0;

@@ -18,6 +18,7 @@ let stageMod;
 let motionMod;
 let flatMod;
 let skinnedMod;
+let schedulerMod;
 
 function assertFinitePoint3(pt, label) {
   assert.ok(Number.isFinite(pt.x), `${label}.x 应为有限数，实际为 ${pt.x}`);
@@ -46,6 +47,7 @@ before(async () => {
       path.join(projectRoot, 'src/rosewatchMotion.ts'),
       path.join(projectRoot, 'src/standingFlatSpace.ts'),
       path.join(projectRoot, 'src/standingSkinnedMesh3d.ts'),
+      path.join(projectRoot, 'src/standingActivityScheduler.ts'),
     ],
     outdir: tmpDir,
     bundle: true,
@@ -73,6 +75,7 @@ before(async () => {
   motionMod = await import(pathToFileURL(path.join(tmpDir, 'rosewatchMotion.mjs')).href);
   flatMod = await import(pathToFileURL(path.join(tmpDir, 'standingFlatSpace.mjs')).href);
   skinnedMod = await import(pathToFileURL(path.join(tmpDir, 'standingSkinnedMesh3d.mjs')).href);
+  schedulerMod = await import(pathToFileURL(path.join(tmpDir, 'standingActivityScheduler.mjs')).href);
 });
 
 after(() => {
@@ -1324,5 +1327,73 @@ describe('src/standingSkinnedMesh3d.ts', () => {
     // 4. stand 待机收敛横向摆动，避免机械钟摆感
     const standMotion = getRosewatchMotion('stand', 0, 'right');
     assert.ok(Math.abs(standMotion.x) <= 2.0, `待机横向微移应 <= 2.0px，实际 ${standMotion.x}`);
+  });
+});
+
+describe('src/standingActivityScheduler.ts', () => {
+  it('初次开启约 1.2s 后仅触发 1 次开场随机动作，后续无人操作绝不自动轮播', () => {
+    const { StandingActivityScheduler } = schedulerMod;
+    const sched = new StandingActivityScheduler();
+
+    // 首次更新在 t=1000 武装开场倒计时 -> 到 t=2199 不触发，t=2200 触发开场
+    assert.equal(sched.shouldTrigger(1000, false, false), false);
+    assert.equal(sched.shouldTrigger(2199, false, false), false);
+    assert.equal(sched.shouldTrigger(2200, false, false), true, '初次开启 1.2s 后应触发 1 次开场随机动作');
+    sched.recordActionStarted(2200 + 4000, 0.5);
+
+    // 后续无人活动长达 5 分钟内永不再自动触发
+    for (let t = 6300; t <= 310000; t += 1000) {
+      assert.equal(sched.shouldTrigger(t, false, false), false, `无人状态下 t=${t}ms 不得自动触发动作`);
+    }
+
+    // 切品种/重置后重新武装 1 次开场随机动作
+    sched.reset();
+    assert.equal(sched.shouldTrigger(400000, false, false), false);
+    assert.equal(sched.shouldTrigger(401200, false, false), true, 'reset 后应重新触发 1 次开场随机动作');
+  });
+
+  it('键鼠活跃需达阈值（含节流防抖）并停手 1.8s 才触发，且严格受 18–28s 冷却与近期窗口约束', () => {
+    const { StandingActivityScheduler } = schedulerMod;
+    const sched = new StandingActivityScheduler();
+
+    // 消费开场动作（在 t=5000 结束，rand=0.5 -> 冷却至 5000 + 18000 + 5000 = 28000）
+    sched.recordActionStarted(5000, 0.5);
+
+    // 1. 冷却期内打字并停手：不触发，且超过 8s 窗口后不产生延迟幽灵触发
+    for (let i = 0; i < 10; i++) sched.recordKey(10000 + i * 120, false);
+    assert.equal(sched.shouldTrigger(13500, false, false), false, '冷却期内不得触发');
+    assert.equal(sched.shouldTrigger(29000, false, false), false, '冷却前早已停手的陈旧活跃不得延迟触发');
+
+    // 2. 高频 repeat 键与 <260ms 鼠标抖动被节流过滤，未满 8 点不触发
+    for (let i = 0; i < 12; i++) sched.recordKey(30000 + i * 30, i > 0); // 仅第 1 次有效，其余 <180ms repeat 被忽略
+    for (let i = 0; i < 10; i++) sched.recordMouse(30500 + i * 50); // 每 260ms 才计 1 点（~2点）
+    assert.equal(sched.shouldTrigger(33500, false, false), false, '未达有效活跃阈值不应触发');
+
+    // 3. 冷却已过且有效敲击达标（8 次非重复按键），停手 1.8s 后精准触发，随后再次进入冷却
+    for (let i = 0; i < 8; i++) sched.recordKey(35000 + i * 150, false); // lastActivityAt = 36050
+    assert.equal(sched.shouldTrigger(37500, false, false), false, '停手不足 1.8s 不应打断用户');
+    assert.equal(sched.shouldTrigger(37900, false, false), true, '停手 >= 1.8s 且过冷却应触发随机动作');
+    sched.recordActionStarted(37900 + 3600, 0);
+    assert.equal(sched.shouldTrigger(45000, false, false), false, '刚播完进入新冷却后不得立刻再次触发');
+  });
+
+  it('拖拽放下、主动抚摸与直接点击反应协调触发，开场前点击不重复播开场动作', () => {
+    const { StandingActivityScheduler } = schedulerMod;
+    const sched = new StandingActivityScheduler();
+
+    // 开场前直接点击角色 -> 消费开场，后续安静待机不再补播开场
+    assert.equal(sched.shouldTrigger(1000, false, false), false);
+    sched.recordTapReaction(1500 + 2000); // reaction ends 3500, cooldown = 3500 + 13500 = 17000
+    assert.equal(sched.shouldTrigger(4000, false, false), false, '直接点击后不应再补播开场动作');
+
+    // 拖拽放下落地 750ms 后在满足 dragDropCooldownMs (8s) 时自然响应
+    sched.recordDragRelease(12000);
+    assert.equal(sched.shouldTrigger(12500, false, false), false, '落地未满 750ms 暂不触发');
+    assert.equal(sched.shouldTrigger(12800, false, false), true, '落地满 750ms 且距上次动作结束 >= 8s 应响应');
+    sched.recordActionStarted(12800 + 2200, 0); // ends 15000, cooldown until 33000
+
+    // 主动抚摸 4 次（每次 +2 点，间隔 >= 450ms）停手 1.8s 后触发
+    for (let i = 0; i < 4; i++) sched.recordPet(34000 + i * 500); // last = 35500
+    assert.equal(sched.shouldTrigger(37400, false, false), true, '累计 4 次抚摸停手 1.8s 且过冷却应触发');
   });
 });
