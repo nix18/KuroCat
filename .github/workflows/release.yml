@@ -81,7 +81,7 @@ jobs:
 
   build-macos:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.linux_only) }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -367,7 +367,14 @@ jobs:
             KuroCat-*-kylin-v10-${{ matrix.arch }}.deb
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) &&
+      (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success' || needs.build-linux-kylin-v10.result == 'success') &&
+      needs.build-windows.result != 'failure' &&
+      needs.build-macos.result != 'failure' &&
+      needs.build-linux.result != 'failure' &&
+      needs.build-linux-kylin-v10.result != 'failure'
     needs: [build-windows, build-macos, build-linux, build-linux-kylin-v10]
     runs-on: ubuntu-latest
     steps:
