@@ -24,7 +24,7 @@
 
 ## 🎬 实机演示
 
-完整保留上游 **6 款 3D/2D 官方猫咪 + 大肥鱼鲸鱼娘 + MCP 参数化自定义猫咪**，并新增可扩展的 **2.5D 分层灵动角色框架**（示例内置「铃兰」与「奶龙·疯帽子」）：
+完整保留上游 **6 款 3D/2D 官方猫咪 + 大肥鱼鲸鱼娘 + MCP 参数化自定义猫咪**，并新增可扩展的 **2.5D 单图 2D 双四元数（DQ）测地蒙皮角色框架**（内置「铃兰」、「奶龙·疯帽子」与无衣「奶龙·经典原版」三款实机动态示例）：
 
 <table>
   <tr>
@@ -39,16 +39,24 @@
       <strong>🐳 大肥鱼（鲸鱼娘）与多形态键鼠联动</strong>
     </td>
   </tr>
+</table>
+
+<table>
   <tr>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/rosewatch-preview.png" alt="2.5D 角色示例：铃兰 + 3D 键鼠 + Codex 状态气泡" width="280" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/rosewatch-demo.webp" alt="2.5D 角色动态演示：铃兰 + 3D 键鼠打字 + Codex 状态气泡 + 流行舞" width="240" />
       <br />
-      <strong>🌸 2.5D 角色示例：铃兰（二阶弹簧物理 + 飘逸发丝/裙摆）</strong>
+      <strong>🌸 铃兰·时光花园（双骨无缝 DQ 雪纺袖 + 流行卡点编舞）</strong>
     </td>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/nailong-preview.png" alt="2.5D 角色示例：奶龙疯帽子 + 3D 键鼠 + Codex 状态气泡" width="280" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/nailong-demo.webp" alt="2.5D 角色动态演示：奶龙疯帽子 + 3D 键鼠打字 + Codex 状态气泡 + 流行舞" width="240" />
       <br />
-      <strong>🎩 2.5D 角色示例：奶龙·疯帽子（礼帽/羽毛/怀表动态联动）</strong>
+      <strong>🎩 奶龙·疯帽子（10 骨骼测地蒙皮 + 礼帽/怀表联动）</strong>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <img src="docs/nailong-classic-demo.webp" alt="2.5D 角色动态演示：奶龙经典原版 + 3D 键鼠打字 + Claude 状态气泡 + 流行舞" width="240" />
+      <br />
+      <strong>💛 奶龙·经典原版（无衣圆润单图 DQ 蒙皮 + 灵动尾摆）</strong>
     </td>
   </tr>
 </table>
@@ -79,7 +87,7 @@
 
 在完整继承上游 KuroCat `v5.1.7`（3D/2D 猫咪、大肥鱼、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、多会话 AI 状态气泡、双语鱼形名牌、全屏避让、低内存运行时、跨平台原生优化）的基础上，本衍生版重点增强：
 
-- **🧩 可扩展 2.5D 角色框架**：内置共享二阶弹簧物理（`Spring1D`）与多段柔性形变（`drawFlexVerticalSprite`），支持 2.5D 视线视差、12 种动作演出、3D 键鼠/触控板联动，不局限于特定角色，可快速扩展任意二次元/毛绒/IP 角色。
+- **🧩 可扩展 2.5D 角色框架与 2D DQ 测地蒙皮**：内置共享二阶弹簧物理（`Spring1D`）、扁平空间约束（`FLAT`）、12 骨骼 2D 双四元数（DQ）保体积测地蒙皮与无抽搐刚体连续袖管解算，融合流行卡点/偶像编舞及「开场 1 次随机动作 + 键鼠活跃停手触发」克制陪伴调度，支持快速扩展任意二次元/毛绒/IP 角色。
 - **💬 贴头居中 AI 状态气泡**：修复自定义角色（含小缩放与 OBS 场景）的 `Codex` / `Claude` / `MCP` 状态提示框定位，气泡水平精准居中于角色头部上方约 0.5 cm，并自动向屏幕上缘安全约束，避免偏远或截断。
 - **🍎 macOS 深度桌面适配**：支持 2.5D 角色无缝搭配黑/白 MacBook 键盘与 Magic Trackpad，完善站立角色轮廓点击穿透与 Universal 构建打包。
 - **⚡ 多平台流水线同步**：完整继承上游 Windows / macOS Universal / Linux (`amd64` + `arm64`) / 银河麒麟 V10 多平台 GitHub Actions 自动构建与单元测试。

@@ -24,7 +24,7 @@
 
 ## 🎬 Live Showcase
 
-Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, plus an extensible **2.5D layered character engine** (bundled examples: Rosewatch & Mad Hatter Nailong):
+Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, plus an extensible **2.5D single-image 2D Dual-Quaternion (DQ) geodesic-skinned character engine** (bundled live animated demos: Rosewatch, Mad Hatter Nailong & Classic Nailong):
 
 <table>
   <tr>
@@ -39,16 +39,24 @@ Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, p
       <strong>🐳 BigFish &amp; Multi-Layout 3D Desk Sync</strong>
     </td>
   </tr>
+</table>
+
+<table>
   <tr>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/rosewatch-preview.png" alt="2.5D character example: Rosewatch with 3D desk and Codex status pill" width="280" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/rosewatch-demo.webp" alt="2.5D animated demo: Rosewatch typing on 3D desk with Codex status bubble and pop dance" width="240" />
       <br />
-      <strong>🌸 2.5D Example: Rosewatch (2nd-Order Spring Physics &amp; Flowing Hair/Skirt)</strong>
+      <strong>🌸 Rosewatch (Seamless 2-Bone DQ Chiffon Sleeves &amp; Pop Dance)</strong>
     </td>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/nailong-preview.png" alt="2.5D character example: Mad Hatter Nailong with 3D desk and Codex status pill" width="280" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/nailong-demo.webp" alt="2.5D animated demo: Mad Hatter Nailong typing on 3D desk with Codex status bubble and pop dance" width="240" />
       <br />
-      <strong>🎩 2.5D Example: Mad Hatter Nailong (Bouncing Top Hat, Feather &amp; Pocket Watch)</strong>
+      <strong>🎩 Mad Hatter Nailong (10-Bone Geodesic DQ Skinning &amp; Hat Physics)</strong>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <img src="docs/nailong-classic-demo.webp" alt="2.5D animated demo: Classic Nailong typing on 3D desk with Claude status bubble and pop dance" width="240" />
+      <br />
+      <strong>💛 Classic Nailong (Clothes-Free Plush Single-Image DQ Rig &amp; Tail Wag)</strong>
     </td>
   </tr>
 </table>
@@ -79,7 +87,7 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 Built on top of upstream KuroCat `v5.1.7` (3D/2D cats, BigFish, password privacy guard, OBS transparent & Live Chroma capture, multi-session AI status bubbles, fish name tags, fullscreen yield, and low-memory runtime):
 
-- **🧩 Extensible 2.5D Character Engine**: Shared 2nd-order damped spring physics (`Spring1D`) and curved strip deformation (`drawFlexVerticalSprite`) with 2.5D cursor parallax, 12 expressive motions, and real 3D keyboard/mouse/trackpad sync — designed to adapt any anime, plush, or mascot character cleanly.
+- **🧩 Extensible 2.5D Character Engine & 2D DQ Geodesic Skinning**: Shared 2nd-order damped spring physics (`Spring1D`), flat-space depth constraints (`FLAT`), 12-bone 2D Dual-Quaternion (DQ) volume-preserving geodesic skinning, zero-twitch continuous rigid sleeves, modern pop/K-Pop & idol choreography, and user-activity-driven opening + pause scheduling — built to adapt any anime, plush, or mascot character cleanly.
 - **💬 Head-Centered AI Status Bubbles**: Calibrated vertical clearance (~0.5 cm above character head/hat) and horizontal head-center tracking for standing custom characters across normal scale, small scale, and OBS mode, with safe screen-edge clamping.
 - **🍎 macOS Native Desk Integration**: Full MacBook black/white finish & Magic Trackpad 3D desk support for 2.5D characters, standing silhouette click-through hit-testing, and Universal macOS packaging.
 - **⚡ Upstream Multi-Platform CI**: Unified GitHub Actions pipeline building Windows, macOS Universal, Linux (`amd64` / `arm64`), and KylinOS V10 with automated Rust unit tests.
