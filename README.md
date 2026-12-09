@@ -28,15 +28,20 @@
 
 <table>
   <tr>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/hero-demo.webp" alt="KuroCat 3D 小黑猫实机演示" width="320" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/hero-demo.webp" alt="KuroCat 3D 小黑猫实机演示" width="240" />
       <br />
-      <strong>🐈‍⬛ 3D / 2D 官方猫咪 &amp; 奶蛙 3D（含皮肤广场、名牌、耳机与午睡互动）</strong>
+      <strong>🐈‍⬛ 3D / 2D 官方猫咪 &amp; 奶蛙 3D（皮肤广场与互动）</strong>
     </td>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 款高清 Q 版伴侣帆船钓鱼实机演示" width="320" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/whale-demo.webp" alt="KuroCat 4× 高清大肥鱼鲸鱼娘实机演示" width="240" />
       <br />
-      <strong>⛵ 全员适配上游 v5.2.2 帆船钓鱼（草帽/皇冠 + Live2D 盯漂 + 专属尾巴摇摆）</strong>
+      <strong>🐳 大肥鱼（4× AI 超分重制 · 鲸鱼尾第三只手）</strong>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 款高清 Q 版伴侣帆船钓鱼实机演示" width="240" />
+      <br />
+      <strong>⛵ 全员适配 v5.2.2 帆船钓鱼（草帽/皇冠 + 专属尾巴）</strong>
     </td>
   </tr>
 </table>

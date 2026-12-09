@@ -28,15 +28,20 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 uni
 
 <table>
   <tr>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/hero-demo-en.webp" alt="KuroCat 3D Black Cat demo" width="320" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/hero-demo-en.webp" alt="KuroCat 3D Black Cat demo" width="240" />
       <br />
-      <strong>🐈‍⬛ Official 3D / 2D Cats &amp; Naiwa 3D (Skins Plaza, Name Tags, Headset &amp; Naps)</strong>
+      <strong>🐈‍⬛ Official 3D / 2D Cats &amp; Naiwa 3D (Skins Plaza)</strong>
     </td>
-    <td align="center" width="50%" valign="top">
-      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 HD Chibi Companions Sailboat Fishing demo" width="320" />
+    <td align="center" width="33%" valign="top">
+      <img src="docs/whale-demo-en.webp" alt="KuroCat 4x HD BigFish demo" width="240" />
       <br />
-      <strong>⛵ Full v5.2.2 Sailboat Fishing Support for All 13 HD Chibis (Sunhat/Crown &amp; Signature Tails)</strong>
+      <strong>🐳 BigFish (4× AI HD Remaster &amp; Whale Tail)</strong>
+    </td>
+    <td align="center" width="33%" valign="top">
+      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 HD Chibi Companions Sailboat Fishing demo" width="240" />
+      <br />
+      <strong>⛵ v5.2.2 Sailboat Fishing for All 13 Chibis</strong>
     </td>
   </tr>
 </table>
