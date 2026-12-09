@@ -54,6 +54,22 @@ import {
   saveKnittingPersisted,
   type KnittingPersistedState,
 } from './knittingState';
+import {
+  PACHINKO_CHANNEL_NAME,
+  PACHINKO_STORAGE_KEY,
+  applySilentTypingCharge,
+  buildPachinkoSnapshot,
+  ensureLuminousHex,
+  loadPachinkoPersisted,
+  normalizePachinkoPersisted,
+  savePachinkoPersisted,
+  type PachinkoCharacterTheme,
+  type PachinkoHeadwearTier,
+  type PachinkoMenuCommand,
+  type PachinkoPersistedState,
+  type PachinkoSnapshot,
+} from './pachinkoTypes';
+import type { PachinkoOverlayController } from './pachinkoOverlay';
 import type { AccessoryStage3D } from './wardrobeAccessories';
 import type { CustomParts3DStage } from './wardrobeParts3d';
 import {
@@ -608,6 +624,7 @@ function shouldShowSantaHatBubble(): boolean {
       !privacyActive &&
       !treatModeActive &&
       !fishingSnapshot.active &&
+      !pachinkoSnapshot.active &&
       !tailPickerOpen,
   );
 }
@@ -1278,6 +1295,7 @@ function startTreatModeDesktop(flavor?: string): void {
   closeContextMenu();
   engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
+  if (pachinkoSnapshot.active) stopPachinkoDesktop();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
@@ -1306,6 +1324,292 @@ function startTreatModeDesktop(flavor?: string): void {
     renderTreatHud(activeTreatEngine.getTreatStatus());
   }
   syncSantaHatBubbleUI();
+}
+
+// ---- Starlight Pachinko Workshop (100% Skin-Plaza & 2D/3D Compatible Overlay) ----
+const pachinkoHudCanvasEl = document.getElementById('pachinko-hud-canvas') as HTMLCanvasElement | null;
+const pachinkoTopBarEl = document.getElementById('pachinko-top-bar') as HTMLDivElement | null;
+const pachinkoModalEl = document.getElementById('pachinko-modal') as HTMLDivElement | null;
+
+let pachinkoPersisted: PachinkoPersistedState = loadPachinkoPersisted();
+let pachinkoSnapshot: PachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, { active: false });
+let pachinkoController: PachinkoOverlayController | null = null;
+let pachinkoLoadingPromise: Promise<PachinkoOverlayController | null> | null = null;
+let pachinkoIdleDisposeTimer: number | null = null;
+let pachinkoTypingSaveTimer: number | null = null;
+let pachinkoLastSyncedActive = false;
+const PACHINKO_IDLE_DISPOSE_MS = 8000;
+const pachinkoChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(PACHINKO_CHANNEL_NAME) : null;
+
+function resolvePachinkoCharacterTheme(): PachinkoCharacterTheme {
+  const breedId = settings.catBreed || 'black';
+  const imported = wardrobeState.importedSkins.find((s) => s.id === breedId);
+  const cachedAssets = wardrobeAssetsCache.get(breedId);
+  const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
+  const skin = imported?.skin ?? activeCat;
+  const is3dNow = Boolean(active3d && engine3d);
+  const rawPrimary =
+    cachedAssets?.sprite2d?.animeChibi?.sleevePalette?.bright ||
+    cachedAssets?.procedural3d?.accentColor ||
+    skin?.accentColor ||
+    skin?.eyeColorTop ||
+    '#7dd3fc';
+  const rawSecondary = skin?.accentSideColor || skin?.furColor || '#c4b5fd';
+  const primary = ensureLuminousHex(rawPrimary, '#7dd3fc');
+  const secondary = ensureLuminousHex(rawSecondary, '#c4b5fd');
+  const glow = ensureLuminousHex(skin?.accentColor || rawPrimary, primary);
+
+  let tier: PachinkoHeadwearTier = getActiveBubbleHeadwearTier();
+  if (breedId === 'nailong') {
+    tier = 'tall';
+  } else if (tier === 'none' && !isNonCatBreedId(breedId) && shouldWearHeadphonesNow()) {
+    tier = 'hat';
+  }
+
+  return {
+    id: breedId,
+    name: imported?.name || activeCat?.name || breedId,
+    isPlaza: Boolean(imported || activeCat?.builtin === false),
+    is3d: is3dNow,
+    primary,
+    secondary,
+    glow,
+    headwearTier: tier,
+  };
+}
+
+function broadcastPachinkoSnapshot(saveDisk = true): void {
+  if (saveDisk) {
+    savePachinkoPersisted(pachinkoPersisted);
+  }
+  try {
+    pachinkoChannel?.postMessage({ type: 'state', snapshot: pachinkoSnapshot });
+  } catch {
+    // ignore closed channel
+  }
+}
+
+function cancelPendingPachinkoDispose(): void {
+  if (pachinkoIdleDisposeTimer !== null) {
+    window.clearTimeout(pachinkoIdleDisposeTimer);
+    pachinkoIdleDisposeTimer = null;
+  }
+}
+
+function schedulePendingPachinkoDispose(): void {
+  cancelPendingPachinkoDispose();
+  if (!pachinkoController) return;
+  pachinkoIdleDisposeTimer = window.setTimeout(() => {
+    pachinkoIdleDisposeTimer = null;
+    if (pachinkoSnapshot.active || !pachinkoController) return;
+    pachinkoController.dispose();
+    pachinkoController = null;
+    if (isTauriRuntime) {
+      void invoke('trim_idle_memory', { force: true }).catch(() => {});
+    }
+  }, PACHINKO_IDLE_DISPOSE_MS);
+}
+
+async function ensurePachinkoController(): Promise<PachinkoOverlayController | null> {
+  if (pachinkoController) return pachinkoController;
+  if (!pachinkoHudCanvasEl || !pachinkoTopBarEl || !pachinkoModalEl) return null;
+  if (!pachinkoLoadingPromise) {
+    pachinkoLoadingPromise = import('./pachinkoOverlay')
+      .then(({ PachinkoOverlayController }) => {
+        const ctrl = new PachinkoOverlayController(
+          pachinkoHudCanvasEl,
+          pachinkoTopBarEl,
+          pachinkoModalEl,
+          pachinkoPersisted,
+          {
+            onSnapshotChange(nextSnap) {
+              pachinkoPersisted = normalizePachinkoPersisted(nextSnap);
+              pachinkoSnapshot = nextSnap;
+              broadcastPachinkoSnapshot(true);
+            },
+            onExitRequested() {
+              stopPachinkoDesktop();
+            },
+            onDragWindowRequested() {
+              requestFishingWindowDrag?.();
+            },
+            onContextMenuRequested(clientX, clientY) {
+              openContextMenu(clientX, clientY);
+            },
+            onTriggerPetReaction(kind) {
+              if (privacyActive) return;
+              const ev: PetInteractionEvent =
+                kind === 'boop'
+                  ? { kind: 'emotion', emotion: 'happy' }
+                  : kind === 'curious'
+                    ? { kind: 'emotion', emotion: 'curious' }
+                    : { kind: 'emotion', emotion: 'happy' };
+              const target = active3d && engine3d ? engine3d : engine;
+              if (target) {
+                applyPetInteraction(target, Boolean(active3d && engine3d), ev);
+              }
+              syncPetInteractionToLive(ev);
+            },
+            getCharacterTheme() {
+              return resolvePachinkoCharacterTheme();
+            },
+            isSoundMuted() {
+              return Boolean(settings.soundMuted);
+            },
+            getSoundVolume() {
+              const v = Number(settings.soundVolume);
+              return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.7;
+            },
+          },
+        );
+        pachinkoController = ctrl;
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Pachinko] failed to load pachinko module:', err);
+        return null;
+      })
+      .finally(() => {
+        pachinkoLoadingPromise = null;
+      });
+  }
+  return await pachinkoLoadingPromise;
+}
+
+async function startPachinkoDesktop(): Promise<void> {
+  cancelPendingPachinkoDispose();
+  if (privacyActive || displaySleeping) return;
+  closeContextMenu();
+  engine3d?.cancelHandover();
+  if (tailPickerOpen) closeTailPicker();
+  if (treatModeActive) cleanupTreatModeDesktop(true);
+  if (fishingSnapshot.active) stopFishingDesktop();
+  if (
+    currentPeekEdge !== 'none' ||
+    (engine?.getPeekEdge() ?? 'none') !== 'none' ||
+    (engine3d?.getPeekEdge() ?? 'none') !== 'none'
+  ) {
+    setAllPeekEdge('none');
+    scheduleAgentBubbleLayout();
+    void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+  }
+
+  const ctrl = await ensurePachinkoController();
+  if (!ctrl) return;
+  ctrl.applyPersistedState(pachinkoPersisted);
+  ctrl.start();
+  pachinkoSnapshot = ctrl.getSnapshot();
+  pachinkoLastSyncedActive = true;
+  syncSantaHatBubbleUI();
+  if (isTauriRuntime) {
+    void invoke('set_overlay_capture', { active: true }).catch(() => {});
+  }
+  broadcastPachinkoSnapshot(true);
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+function stopPachinkoDesktop(): void {
+  if (pachinkoController?.isActive()) {
+    pachinkoController.stop();
+  }
+  const wasActive = pachinkoSnapshot.active || pachinkoLastSyncedActive;
+  pachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, { active: false });
+  pachinkoLastSyncedActive = false;
+  if (wasActive && isTauriRuntime) {
+    void invoke('set_overlay_capture', { active: false }).catch(() => {});
+  }
+  syncSantaHatBubbleUI();
+  broadcastPachinkoSnapshot(true);
+  schedulePendingPachinkoDispose();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
+  if (!cmd || typeof cmd.action !== 'string') return;
+  if (cmd.action === 'toggle') {
+    if (pachinkoSnapshot.active) stopPachinkoDesktop();
+    else void startPachinkoDesktop();
+  } else if (cmd.action === 'start') {
+    void startPachinkoDesktop();
+  } else if (cmd.action === 'stop') {
+    stopPachinkoDesktop();
+  } else if (cmd.action === 'set-rule-mode') {
+    pachinkoPersisted = { ...pachinkoPersisted, ruleMode: cmd.mode };
+    pachinkoController?.setRuleMode(cmd.mode);
+    pachinkoSnapshot = pachinkoController
+      ? pachinkoController.getSnapshot()
+      : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+    broadcastPachinkoSnapshot(true);
+  } else if (cmd.action === 'set-board') {
+    pachinkoPersisted = { ...pachinkoPersisted, boardId: cmd.boardId };
+    pachinkoController?.setBoard(cmd.boardId);
+    pachinkoSnapshot = pachinkoController
+      ? pachinkoController.getSnapshot()
+      : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+    broadcastPachinkoSnapshot(true);
+  } else if (cmd.action === 'set-theme') {
+    if (pachinkoPersisted.unlockedThemes.indexOf(cmd.themeId) >= 0) {
+      pachinkoPersisted = { ...pachinkoPersisted, themeId: cmd.themeId };
+      pachinkoController?.setTheme(cmd.themeId);
+      pachinkoSnapshot = pachinkoController
+        ? pachinkoController.getSnapshot()
+        : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+      broadcastPachinkoSnapshot(true);
+    }
+  }
+}
+
+function recordPachinkoTypingCharge(count = 1): void {
+  const { next, gainedFocusMarbles, gainedGoldMarbles } = applySilentTypingCharge(
+    pachinkoPersisted,
+    count,
+  );
+  pachinkoPersisted = next;
+  if (pachinkoController) {
+    pachinkoController.applyPersistedState(next);
+    pachinkoSnapshot = pachinkoController.getSnapshot();
+  } else {
+    pachinkoSnapshot = buildPachinkoSnapshot(next, { active: pachinkoSnapshot.active });
+  }
+  if (gainedFocusMarbles > 0 || gainedGoldMarbles > 0) {
+    broadcastPachinkoSnapshot(true);
+  } else if (pachinkoTypingSaveTimer === null) {
+    pachinkoTypingSaveTimer = window.setTimeout(() => {
+      pachinkoTypingSaveTimer = null;
+      broadcastPachinkoSnapshot(true);
+    }, 8000);
+  }
+}
+
+if (pachinkoChannel) {
+  pachinkoChannel.onmessage = (ev) => {
+    const msg = ev.data as { type?: string; cmd?: PachinkoMenuCommand } | null;
+    if (msg?.type === 'command' && msg.cmd) {
+      handlePachinkoMenuCommand(msg.cmd);
+    } else if (msg?.type === 'request-state') {
+      broadcastPachinkoSnapshot(false);
+    }
+  };
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === PACHINKO_STORAGE_KEY && ev.newValue) {
+      try {
+        const parsed = normalizePachinkoPersisted(JSON.parse(ev.newValue));
+        pachinkoPersisted = parsed;
+        pachinkoController?.applyPersistedState(parsed);
+      } catch {
+        // ignore malformed storage
+      }
+    }
+  });
+  (window as unknown as Record<string, unknown>).__kurocatPachinkoDev = {
+    start: () => void startPachinkoDesktop(),
+    stop: () => stopPachinkoDesktop(),
+    getSnapshot: () => pachinkoSnapshot,
+    getCharacterTheme: () => resolvePachinkoCharacterTheme(),
+  };
 }
 
 // ---- Desktop 3D & 2D Fishing Mode (Cats + DaFeiYu) & Typing-to-Cast Bridge ----
@@ -1582,6 +1886,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
+  if (pachinkoSnapshot.active) stopPachinkoDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -3129,6 +3434,7 @@ function isHoverFadeSuppressedLocally(): boolean {
     privacyActive ||
     treatModeActive ||
     fishingSnapshot.active ||
+    pachinkoSnapshot.active ||
     tailPickerOpen ||
     opacitySliderDragging ||
     draggingNow ||
@@ -3204,6 +3510,8 @@ function syncMenuUI(): void {
   engine3d?.syncPrivacyLabel();
   engine?.syncPrivacyLabel();
   fishingController?.refreshLocale?.();
+  pachinkoController?.refreshLocale();
+  pachinkoController?.refreshCharacterTheme();
 
   if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
     setHoverFadeState(false, true);
@@ -3575,7 +3883,9 @@ function closeContextMenu(): void {
     syncWindowInteractiveState();
     syncWin7OverlayFn?.(false);
   }
-  void invoke('close_context_menu');
+  if (isTauriRuntime) {
+    void invoke('close_context_menu').catch(() => {});
+  }
 }
 
 function openContextMenu(clientX: number, clientY: number): void {
@@ -3615,6 +3925,9 @@ async function openTailPicker(): Promise<void> {
   }
   if (fishingSnapshot.active) {
     stopFishingDesktop();
+  }
+  if (pachinkoSnapshot.active) {
+    stopPachinkoDesktop();
   }
   tailPickerLoading = true;
   try {
@@ -4272,6 +4585,11 @@ async function bootstrap(): Promise<void> {
         syncMenuUI();
       });
       syncMenuUI();
+      if (q.get('pachinko') === '1') {
+        window.setTimeout(() => {
+          void startPachinkoDesktop();
+        }, 240);
+      }
       const mapCodeToVk = (e: KeyboardEvent): number => {
         if (e.code === 'Space') return 0x20;
         if (e.code === 'Enter') return 0x0d;
@@ -4291,7 +4609,10 @@ async function bootstrap(): Promise<void> {
         if (vk && engine3d) engine3d.onKeyUp(vk);
       });
       const isInsideOverlayUi = (target: EventTarget | null): boolean =>
-        Boolean(target instanceof HTMLElement && target.closest('#update-toast'));
+        Boolean(
+          target instanceof HTMLElement &&
+            target.closest('#update-toast, #pachinko-hud-canvas, #pachinko-top-bar, #pachinko-modal'),
+        );
       window.addEventListener('pointermove', (e) => {
         if (!engine3d || isInsideOverlayUi(e.target)) return;
         const nx = e.clientX / Math.max(1, window.innerWidth);
@@ -4618,6 +4939,7 @@ async function bootstrap(): Promise<void> {
         engine?.setSantaHatVisible(false);
       }
       // Only invalidate cached binary assets when a skin's importedAt changed or newly gained open-character assets
+      pachinkoController?.refreshCharacterTheme();
       for (const s of wardrobeState.importedSkins || []) {
         const prevTs = wardrobeSkinTimestamps.get(s.id);
         const cached = wardrobeAssetsCache.get(s.id);
@@ -4728,6 +5050,7 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener('resize', () => {
     if (tailPickerOpen) syncTailPickerBounds();
+    if (pachinkoSnapshot.active) pachinkoController?.resize();
   });
   tailPickerBarEl.addEventListener('animationend', () => {
     if (!tailPickerOpen) return;
@@ -4905,6 +5228,9 @@ async function bootstrap(): Promise<void> {
           (p.vk === 27 || p.vk === 32 || p.vk === 38 || p.vk === 87);
         if (!p.repeat && !isModifierVk(p.vk) && !isFocusedFishingControl) {
           recordFocusFishingInput({ kind: 'key', vk: p.vk, repeat: p.repeat });
+          if (!pachinkoSnapshot.active) {
+            recordPachinkoTypingCharge(1);
+          }
         }
         if (fishingSnapshot.active) {
           break;
@@ -5081,6 +5407,9 @@ async function bootstrap(): Promise<void> {
       if (treatModeActive) {
         cleanupTreatModeDesktop(true);
       }
+      if (pachinkoSnapshot.active) {
+        stopPachinkoDesktop();
+      }
     }
     engine?.setPrivacyMode(privacyActive);
     engine3d?.setPrivacyMode(privacyActive);
@@ -5097,6 +5426,9 @@ async function bootstrap(): Promise<void> {
     }
     if (fishingSnapshot.active) {
       stopFishingDesktop();
+    }
+    if (pachinkoSnapshot.active) {
+      stopPachinkoDesktop();
     }
     if (tailPickerOpen) {
       closeTailPicker();
@@ -5123,6 +5455,7 @@ async function bootstrap(): Promise<void> {
     if (displaySleeping === sleeping) return;
     displaySleeping = sleeping;
     fishingController?.onDisplaySleep?.(sleeping);
+    pachinkoController?.onDisplaySleep(sleeping);
     engine?.setDisplaySleeping(sleeping);
     engine3d?.setDisplaySleeping(sleeping);
     if (active3d && engine3d) {
@@ -5628,7 +5961,7 @@ async function bootstrap(): Promise<void> {
   const handleCanvasMouseDown = async (e: MouseEvent) => {
     if (e.button !== 0) return;
     closeContextMenu();
-    if (fishingSnapshot.active) return;
+    if (fishingSnapshot.active || pachinkoSnapshot.active) return;
     if (treatModeActive) {
       e.preventDefault();
       e.stopPropagation();
@@ -5881,7 +6214,7 @@ async function bootstrap(): Promise<void> {
     if (tailPickerOpen) {
       closeTailPicker();
     }
-    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active) return;
+    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active && !pachinkoSnapshot.active) return;
     openContextMenu(e.clientX, e.clientY);
   };
   canvas3dContextMenuListener = handleCanvasContextMenu;
@@ -6409,6 +6742,12 @@ async function bootstrap(): Promise<void> {
           const inner = fishingCrownChoiceEl.querySelector<HTMLElement>('.kc-crown-choice-inner');
           pushElementOverlayRect(inner || fishingCrownChoiceEl, 12);
         }
+        if (pachinkoTopBarEl && !pachinkoTopBarEl.classList.contains('hidden')) {
+          pushElementOverlayRect(pachinkoTopBarEl, 999);
+        }
+        if (pachinkoModalEl && !pachinkoModalEl.classList.contains('hidden')) {
+          pushElementOverlayRect(pachinkoModalEl, 14);
+        }
 
         const key = rects.join(',');
         if (!focusMenu && key === lastOverlayKey) return;
@@ -6534,9 +6873,16 @@ async function bootstrap(): Promise<void> {
             fishingHudCanvasEl.width > 0 &&
             fishingHudCanvasEl.height > 0,
         );
+        const pachinkoHudVisible = Boolean(
+          pachinkoSnapshot.active &&
+            pachinkoHudCanvasEl &&
+            !pachinkoHudCanvasEl.classList.contains('hidden') &&
+            pachinkoHudCanvasEl.width > 0 &&
+            pachinkoHudCanvasEl.height > 0,
+        );
         const needTreatHitBackdrop = treatModeActive;
         let sourceCtx: CanvasRenderingContext2D = petCtx;
-        if ((hudVisible && fishingHudCanvasEl) || needTreatHitBackdrop) {
+        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needTreatHitBackdrop) {
           if (!win7CompositeCanvas) {
             win7CompositeCanvas = document.createElement('canvas');
             win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
@@ -6559,6 +6905,9 @@ async function bootstrap(): Promise<void> {
             win7CompositeCtx.drawImage(canvas, 0, 0, w, h);
             if (hudVisible && fishingHudCanvasEl) {
               win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+            }
+            if (pachinkoHudVisible && pachinkoHudCanvasEl) {
+              win7CompositeCtx.drawImage(pachinkoHudCanvasEl, 0, 0, w, h);
             }
             sourceCtx = win7CompositeCtx;
           }

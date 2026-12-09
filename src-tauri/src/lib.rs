@@ -1379,6 +1379,7 @@ pub struct AppState {
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
+    pub overlay_capture: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
@@ -3624,6 +3625,14 @@ fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) 
         if win_needs_win7_ulw() {
             win7_layered::release_fishing_capture();
         }
+    }
+}
+
+#[tauri::command]
+fn set_overlay_capture(app: AppHandle, state: State<'_, AppState>, active: bool) {
+    state.overlay_capture.store(active, Ordering::Release);
+    if active {
+        handover_stage::cancel(&app);
     }
 }
 
@@ -8272,6 +8281,7 @@ fn start_hit_test_loop(
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
+    let overlay_capture = app.state::<AppState>().overlay_capture.clone();
     let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
@@ -8615,6 +8625,7 @@ fn start_hit_test_loop(
                     let is_headroom_banner_l = headroom_banner_open.load(Ordering::Relaxed);
                     let is_treat_l = treat_active.load(Ordering::Relaxed);
                     let is_fishing_l = fishing_active.load(Ordering::Relaxed);
+                    let is_overlay_l = overlay_capture.load(Ordering::Relaxed);
                     let picker_l = *tail_picker_bounds.lock().unwrap();
                     let ctrl_click_through_l = should_linux_ctrl_click_through(
                         hover_fade_mode_l,
@@ -8626,6 +8637,7 @@ fn start_hit_test_loop(
                             || is_banner_l
                             || is_treat_l
                             || is_fishing_l
+                            || is_overlay_l
                             || picker_l.is_some(),
                     );
                     let peek_l: &'static str = peek_edge_state
@@ -8697,8 +8709,8 @@ fn start_hit_test_loop(
                     let spec = linux_webview::LinuxInputRegionSpec {
                         win_log_w,
                         win_log_h,
-                        full_capture: is_drag_l || is_treat_l || is_fishing_l,
-                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l),
+                        full_capture: is_drag_l || is_treat_l || is_fishing_l || is_overlay_l,
+                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l || is_overlay_l),
                         layout: layout_l,
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
@@ -8738,6 +8750,7 @@ fn start_hit_test_loop(
                     || headroom_banner_open.load(Ordering::Relaxed)
                     || treat_active.load(Ordering::Relaxed)
                     || fishing_active.load(Ordering::Relaxed)
+                    || overlay_capture.load(Ordering::Relaxed)
                     || input_hook::is_alt_pressed()
                     || last_hover_fade
                     || tail_picker_bounds.lock().map(|g| g.is_some()).unwrap_or(false);
@@ -8856,6 +8869,7 @@ fn start_hit_test_loop(
             let is_headroom_banner = headroom_banner_open.load(Ordering::Relaxed);
             let is_treat = treat_active.load(Ordering::Relaxed);
             let is_fishing = fishing_active.load(Ordering::Relaxed);
+            let is_overlay = overlay_capture.load(Ordering::Relaxed);
 
             // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
             // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
@@ -9188,6 +9202,7 @@ fn start_hit_test_loop(
                 || over_headroom_banner
                 || is_treat
                 || is_fishing
+                || is_overlay
                 || picker_bounds.is_some();
             let hover_fade_active = compute_hover_fade_active(
                 hover_fade_mode,
@@ -9261,6 +9276,7 @@ fn start_hit_test_loop(
                     || over_headroom_banner
                     || is_treat
                     || is_fishing
+                    || is_overlay
                     || picker_bounds.is_some()
                 {
                     win_press_start = None;
@@ -9338,6 +9354,7 @@ fn start_hit_test_loop(
                 || over_tail_picker
                 || is_treat
                 || is_fishing
+                || is_overlay
             {
                 false
             } else if effective_locked || hover_fade_active {
@@ -9410,6 +9427,7 @@ fn start_hit_test_loop(
                     || over_headroom_banner
                     || is_treat
                     || is_fishing
+                    || is_overlay
                     || picker_bounds.is_some()
                 {
                     mac_press_start = None;
@@ -10562,6 +10580,7 @@ pub fn run() {
             headroom_banner_open: Arc::new(AtomicBool::new(false)),
             treat_active: Arc::new(AtomicBool::new(false)),
             fishing_active: Arc::new(AtomicBool::new(false)),
+            overlay_capture: Arc::new(AtomicBool::new(false)),
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,
@@ -11093,6 +11112,7 @@ pub fn run() {
             start_treat_feed_from_menu,
             set_treat_active,
             set_fishing_active,
+            set_overlay_capture,
             sync_fishing_state,
             get_fishing_state,
             sync_knitting_state,

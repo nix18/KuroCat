@@ -1312,4 +1312,293 @@ html.win7-ulw-mode .santa-hat-bubble::after {
   filter: brightness(1.08);
 }
 
+/* ── Starlight Pachinko Workshop Overlay (z-index 13..20, Skin-Plaza safe) ── */
+.pachinko-hud-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 13;
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.pachinko-hud-canvas.hidden,
+.pachinko-top-bar.hidden,
+.pachinko-modal.hidden {
+  display: none !important;
+}
+
+.pachinko-top-bar {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 17;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: rgba(14, 18, 28, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  pointer-events: auto;
+  max-width: calc(100% - 14px);
+}
+
+.pachinko-bar-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 0 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, transform 0.1s ease;
+}
+
+.pachinko-bar-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.pachinko-bar-btn:active {
+  transform: scale(0.93);
+}
+
+.pachinko-drag-handle {
+  cursor: grab;
+  padding: 0 6px;
+  color: #94a3b8;
+}
+
+.pachinko-bar-close {
+  color: #fca5a5;
+  padding: 0 7px;
+}
+
+.pachinko-bar-close:hover {
+  background: rgba(239, 68, 68, 0.28);
+  color: #ffffff;
+}
+
+.pachinko-modal {
+  position: absolute;
+  top: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  width: min(334px, calc(100% - 22px));
+  padding: 10px 11px;
+  border-radius: 14px;
+  background: rgba(15, 19, 30, 0.94);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  color: #f8fafc;
+  pointer-events: auto;
+}
+
+.pachinko-modal-title {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+  margin-bottom: 7px;
+  color: #fef08a;
+}
+
+.pachinko-new-record-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f59e0b, #fde047);
+  color: #18130a;
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.pachinko-relic-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pachinko-relic-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 7px 6px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #f8fafc;
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.pachinko-relic-card:hover {
+  transform: translateY(-2px);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.pachinko-relic-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+}
+
+.pachinko-relic-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #f8fafc;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.pachinko-relic-lv {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fef08a;
+}
+
+.pachinko-relic-name {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.pachinko-relic-desc {
+  font-size: 9.5px;
+  line-height: 1.32;
+  color: #cbd5e1;
+}
+
+.pachinko-summary-stats {
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+  color: #cbd5e1;
+  margin-bottom: 7px;
+}
+
+.pachinko-summary-relics {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.pachinko-summary-relic-pill {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e2e8f0;
+}
+
+.pachinko-unlock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  background: rgba(244, 114, 182, 0.16);
+  border: 1px solid rgba(244, 114, 182, 0.45);
+  color: #fbcfe8;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.pachinko-unlock-equip-btn {
+  appearance: none;
+  border: none;
+  border-radius: 7px;
+  padding: 3px 8px;
+  background: #f472b6;
+  color: #1f0a17;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pachinko-unlock-equip-btn:hover {
+  filter: brightness(1.08);
+}
+
+.pachinko-summary-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.pachinko-primary-btn,
+.pachinko-secondary-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9px;
+  padding: 5px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pachinko-primary-btn {
+  background: #c5ee46;
+  color: #141911;
+  border-color: transparent;
+}
+
+.pachinko-primary-btn:hover {
+  filter: brightness(1.06);
+}
+
+.pachinko-secondary-btn {
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+}
+
+.pachinko-secondary-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+
 

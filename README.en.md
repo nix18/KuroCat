@@ -67,6 +67,14 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 uni
 </table>
 
 <div align="center">
+  <img src="docs/pachinko-demo.webp" alt="Starlight Pachinko Workshop live transparent showcase on 2D HD Chibi Rosewatch and 3D Black Cat" width="660" />
+  <br />
+  <strong>🔮 New "Starlight Pachinko Workshop" Easter Egg: 4 Unique Boards · 8 Roguelite Relics · 1-Bounce Aim Preview · Typing-Charged Gold Marbles · 100% Skins Plaza 2D/3D Compatible (True 0-FPS Idle)</strong>
+</div>
+
+<br />
+
+<div align="center">
   <img src="docs/ai-chibis-demo.webp" alt="9 new AI Gijinka HD Chibi companions live showcase (Doubao, GPT, Gemini, Gugugaga, Grok, Qwen, Kimi, GLM, MiniMax)" width="760" />
   <br />
   <strong>✨ 9 New AI Gijinka HD Chibi Companions: Doubao · GPT White Dragon · Gemini Heterochromia Idol · Gugugaga · Grok Gothic · Qwen Azure Silk · Kimi Moon Maid · GLM Fox Maid · MiniMax Conch</strong>
@@ -98,6 +106,7 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 Built on top of upstream KuroCat `v5.2.2` (Sailboat Fishing & 1% Golden Crown, Skins & Accessories Plaza native Open Characters, 3D Naiwa frog, Santa Hat knitting, AI Thinking pose & usage bubble, password privacy guard, OBS transparent & Live Chroma capture, and Debian 10 / UOS 20 / Kylin V10 / LoongArch64 builds):
 
+- **🔮 Starlight Pachinko Workshop (100% Skins Plaza Compatible Mini-Game)**: Launch from *Menu → Interact → Starlight Pachinko* right inside the `420×440` transparent desktop pet window. Flank peg archways keep the character's face and keyboard completely unobstructed while a luminous floating crown halo turns your pet into a **Head-Bonk Crit Bumper** (with automatic elevation for 3D cats, tall hats, headphones, and all Skins Plaza 2D/3D characters). Features **1-bounce trajectory prediction**, **All-Gold Aurora Clear fireworks**, **4 mechanically distinct boards** (Star Arch, Twin-Star Linked Orbit, Cascade Wave, Crown Vault `×2` Gate), **8 roguelite relics** (Chain Bolt, Twin Split, Midas Pegs, Star Magnet, Hyper Halo, Combo Surge, Portal Loop, Prism Echo), **6 unlockable themes** (including live **Skin-Sync** with HSL luminous color protection), C-major pentatonic Web Audio synth, silent typing-charged Gold Marbles, locked 60 FPS gameplay, and true **0-FPS** shutdown when closed.
 - **⛵ Sailboat Fishing & Skins Wardrobe for All 13 HD Chibis**: Every illustrated chibi companion (`dafeiyu`, `rosewatch`, `nailong`, `nailong_classic`, and all 9 AI gijinka characters) natively joins 2D Sailboat Fishing with per-character sunhat/Golden Crown anchors, Live2D bobber gaze, custom sleeves gripping the cork rod & spinning reel, signature tail wagging along the boat deck, and HD Wardrobe thumbnails.
 - **🎨 13 Unified HD Chibi Companions (Precision Eye-Region Polish)**: 4× AI super-resolved BigFish (`896×1112`), Rosewatch, Mad Hatter & Classic Nailong, plus **Doubao, GPT White Dragon, Gemini Star Idol (live crimson-pink / golden-amber heterochromia eye gaze), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch** all run on the unified lightweight native 2D big-head chibi engine with asymmetric eye sockets, 2× HiDPI bangs compositing, AI Thinking chin-rest pose, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
 - **🐾 12 Signature Procedural "Third Hand" Tails**: BigFish whale tail, Rosewatch's new **royal-blue & antique-gold scalloped lace bow ribbon streamer**, Nailong bouncy dino tail, Doubao crimson knit scarf fringe streamer, GPT pearl-white scaled dragon tail, Gemini lavender-pink starry cat tail, Gugugaga chubby penguin tail, Grok obsidian-gold-crimson gothic demon arrow tail, Qwen azure silk tassel streamer, Kimi starry crescent moon prism ribbon, GLM jet-black snow-tipped fluffy fox tail, and MiniMax coral-pearl conch ribbon.

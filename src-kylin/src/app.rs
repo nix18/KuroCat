@@ -153,6 +153,7 @@ pub struct AppState {
     pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
+    pub overlay_capture: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<Value>>,
     pub knitting_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
@@ -2550,6 +2551,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let is_headroom_banner = state.headroom_banner_open.load(Ordering::Acquire);
                 let is_treat = state.treat_active.load(Ordering::Acquire);
                 let is_fishing = state.fishing_active.load(Ordering::Acquire);
+                let is_overlay = state.overlay_capture.load(Ordering::Acquire);
                 let picker_bounds = *state.tail_picker_bounds.lock().unwrap();
 
                 if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
@@ -2591,6 +2593,7 @@ fn start_hit_test_loop(app: AppHandle) {
                     && !is_banner
                     && !is_treat
                     && !is_fishing
+                    && !is_overlay
                     && picker_bounds.is_none()
                     && ctrl_pressed;
 
@@ -2655,8 +2658,8 @@ fn start_hit_test_loop(app: AppHandle) {
                 let spec = LinuxInputRegionSpec {
                     win_log_w,
                     win_log_h,
-                    full_capture: is_drag || is_treat || is_fishing,
-                    locked: (effective_locked || ctrl_click_through) && !(is_treat || is_fishing),
+                    full_capture: is_drag || is_treat || is_fishing || is_overlay,
+                    locked: (effective_locked || ctrl_click_through) && !(is_treat || is_fishing || is_overlay),
                     layout: layout_static,
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
@@ -3343,6 +3346,17 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             }
             json_ok(Value::Null)
         }
+        "set_overlay_capture" => {
+            let active = args
+                .get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            state.overlay_capture.store(active, Ordering::Release);
+            if active {
+                handover_stage::cancel(app);
+            }
+            json_ok(Value::Null)
+        }
         "sync_fishing_state" => {
             let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
             let canonical = crate::progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
@@ -3828,6 +3842,7 @@ pub fn run_kylin_app() -> Result<(), String> {
         headroom_banner_open: Arc::new(AtomicBool::new(false)),
         treat_active: Arc::new(AtomicBool::new(false)),
         fishing_active: Arc::new(AtomicBool::new(false)),
+        overlay_capture: Arc::new(AtomicBool::new(false)),
         fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
         knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),
