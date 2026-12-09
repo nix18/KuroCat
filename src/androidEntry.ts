@@ -1,4 +1,5 @@
 import { KuroCatEngine } from './catEngine';
+import { isIllustratedBreed } from './catSkins';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
 import { buildNameTagConfigForCat, type CatNameTagMap } from './catNameTag';
 import { getActiveLocale, setActiveLocale } from './i18n';
@@ -93,7 +94,7 @@ let previewTouchStartedInTreat = false;
 let currentSkin = BUILTIN_WEB_CATS[0];
 
 function shouldUseGamepadNow(): boolean {
-  if (currentSkin.id === 'dafeiyu') return false;
+  if (isIllustratedBreed(currentSkin.id)) return false;
   if (currentGamepadMode === 'on') return true;
   if (currentGamepadMode === 'off') return false;
   return liveGamepadActive;
@@ -205,20 +206,20 @@ function syncEngine3DState(prevSkinForHandover?: typeof currentSkin): void {
     prevSkinForHandover.id !== currentSkin.id &&
     currentLaoWuHandover &&
     style === '3d' &&
-    currentSkin.id !== 'dafeiyu' &&
-    prevSkinForHandover.id !== 'dafeiyu'
+    !isIllustratedBreed(currentSkin.id) &&
+    !isIllustratedBreed(prevSkinForHandover.id)
   ) {
     engine3d.transitionToSkin(currentSkin, prevSkinForHandover);
   } else {
     engine3d.setCatSkin(currentSkin);
   }
-  engine3d.setCollar(currentSkin.id === 'dafeiyu' ? 'none' : currentCollar);
+  engine3d.setCollar(isIllustratedBreed(currentSkin.id) ? 'none' : currentCollar);
   engine3d.setNameTag(buildCurrentNameTagConfig());
   engine3d.setKeyboardConfig(lastLayout ?? '65', lastOrient ?? 'cat', false);
   engine3d.showKeyBubbles = currentShowBubbles;
   engine3d.setPrivacyMode(currentPrivacyMode);
-  engine3d.setHeadphones(currentHeadphones && currentSkin.id !== 'dafeiyu');
-  engine3d.setTabletActive(currentTabletOn && currentSkin.id !== 'dafeiyu');
+  engine3d.setHeadphones(currentHeadphones && !isIllustratedBreed(currentSkin.id));
+  engine3d.setTabletActive(currentTabletOn && !isIllustratedBreed(currentSkin.id));
   engine3d.setGamepadActive(shouldUseGamepadNow());
   engine3d.setTailKeyConfig(currentTailKeyMode, DEFAULT_TAIL_KEY_IDS);
   engine3d.setFpsCap(currentFpsCap === 30 ? 30 : 0);
@@ -226,14 +227,14 @@ function syncEngine3DState(prevSkinForHandover?: typeof currentSkin): void {
 }
 
 function activateRenderEngine(prevSkinForHandover?: typeof currentSkin): void {
-  if (treatActive && (currentPrivacyMode || currentSkin.id === 'dafeiyu')) {
+  if (treatActive && (currentPrivacyMode || isIllustratedBreed(currentSkin.id))) {
     stopTreatEnginesSilently();
     treatActive = false;
     notifyHostTreatEnded(treatSessionId);
   }
 
   const want3d =
-    currentRenderMode !== '2d' && currentSkin.id !== 'dafeiyu' && !webgl3dUnavailable;
+    currentRenderMode !== '2d' && !isIllustratedBreed(currentSkin.id) && !webgl3dUnavailable;
   if (want3d) {
     if (!engine3d) {
       if (!loading3dPromise) {
@@ -463,12 +464,12 @@ function applySettings(payload: AndroidSettingsPayload): void {
   if (typeof payload.headphones === 'boolean') {
     currentHeadphones = payload.headphones;
   }
-  engine.setHeadphones(currentHeadphones && skin.id !== 'dafeiyu');
+  engine.setHeadphones(currentHeadphones && !isIllustratedBreed(skin.id));
 
   if (payload.tabletMode !== undefined) {
     currentTabletOn = payload.tabletMode === 'on';
   }
-  engine.setTabletActive(currentTabletOn && skin.id !== 'dafeiyu');
+  engine.setTabletActive(currentTabletOn && !isIllustratedBreed(skin.id));
 
   if (payload.gamepadMode !== undefined) {
     currentGamepadMode =
@@ -678,7 +679,7 @@ const bridge = {
     if (typeof sessionId === 'number' && Number.isFinite(sessionId)) {
       treatSessionId = sessionId;
     }
-    if (currentPrivacyMode || currentSkin.id === 'dafeiyu') {
+    if (currentPrivacyMode || isIllustratedBreed(currentSkin.id)) {
       stopTreatEnginesSilently();
       treatActive = false;
       notifyHostTreatEnded(treatSessionId);
@@ -838,7 +839,7 @@ const bridge = {
       active3d && engine3d
         ? engine3d.onCatTapAtClientPoint(clientX, clientY)
         : engine.onCatTapAtClientPoint(clientX, clientY);
-    if (zone === 'head' || zone === null || currentSkin.id === 'dafeiyu') {
+    if (zone === 'head' || zone === null || isIllustratedBreed(currentSkin.id)) {
       triggerPetBurst();
     } else {
       cancelPetBurst();

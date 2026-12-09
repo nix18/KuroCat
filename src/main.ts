@@ -974,7 +974,7 @@ function syncEngine3DState(): void {
   if (activeCat && !engine3d.isHandoverActive()) {
     engine3d.setCatSkin(activeCat);
   }
-  engine3d.setCollar(activeCat?.id === 'dafeiyu' ? 'none' : collar);
+  engine3d.setCollar(isIllustratedBreed(activeCat?.id) ? 'none' : collar);
   engine3d.setNameTag(
     buildNameTagConfigForCat({
       catId: activeCat?.id ?? settings.catBreed,
@@ -3297,7 +3297,7 @@ async function bootstrap(): Promise<void> {
     const flush = () => {
       nameTagDebounceTimer = null;
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isIllustratedBreed(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -3385,7 +3385,7 @@ async function bootstrap(): Promise<void> {
         nameTagInputEl.value = '';
       }
       const curId = (settings.catBreed || 'black').trim();
-      if (curId === 'dafeiyu') return;
+      if (isIllustratedBreed(curId)) return;
       const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
       const curEntry = resolveCatNameTagEntry(
         curId,
@@ -3465,7 +3465,7 @@ async function bootstrap(): Promise<void> {
     const tagMatAttr = target.dataset.tagmat;
     if (isNameTagMaterial(tagMatAttr)) {
       const curId = (settings.catBreed || 'black').trim();
-      if (curId !== 'dafeiyu') {
+      if (!isIllustratedBreed(curId)) {
         const activeCat = catList.find((c) => c.id === curId) ?? catList[0];
         const curEntry = resolveCatNameTagEntry(
           curId,

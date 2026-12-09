@@ -55,10 +55,7 @@ export function isNailongFamily(id?: string): id is typeof NAILONG_ID | typeof N
   return id === NAILONG_ID || id === NAILONG_CLASSIC_ID;
 }
 
-export function isStandingCustomBreed(id?: string): boolean {
-  return id === ROSEWATCH_ID || isNailongFamily(id);
-}
-
+/** True for all 4 HD DaFeiYu-template chibi companions (big head + animated third-hand tail). */
 export function isIllustratedBreed(id?: string): boolean {
   return id === 'dafeiyu' || id === ROSEWATCH_ID || isNailongFamily(id);
 }

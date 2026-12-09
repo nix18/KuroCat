@@ -1,0 +1,255 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+async function loadTsModule(relPath) {
+  const entry = path.join(ROOT, relPath);
+  const res = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    plugins: [
+      {
+        name: 'webp-path-stub',
+        setup(build) {
+          build.onResolve({ filter: /^\.\/audio$/ }, () => ({
+            path: 'audio-stub',
+            namespace: 'audio-stub',
+          }));
+          build.onLoad({ filter: /.*/, namespace: 'audio-stub' }, () => ({
+            contents: 'export const catAudio = { playAgentNotice() {} };',
+            loader: 'js',
+          }));
+          build.onResolve({ filter: /\.(webp|mp3)(\?.*)?$/ }, (args) => ({
+            path: path.resolve(args.resolveDir, args.path.replace(/\?.*$/, '')),
+            namespace: 'webp-stub',
+          }));
+          build.onLoad({ filter: /.*/, namespace: 'webp-stub' }, (args) => ({
+            contents: `export default ${JSON.stringify(args.path)};`,
+            loader: 'js',
+          }));
+        },
+      },
+    ],
+  });
+  const code = res.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+  return import(dataUrl);
+}
+
+function makeMockCtx() {
+  const calls = [];
+  const grad = { addColorStop() {} };
+  const ctx = {
+    globalAlpha: 1,
+    fillStyle: '#000',
+    strokeStyle: '#000',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    font: '12px sans-serif',
+    save() { calls.push('save'); },
+    restore() { calls.push('restore'); },
+    translate() {},
+    rotate() {},
+    scale() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    bezierCurveTo() {},
+    arc() {},
+    ellipse() {},
+    rect() {},
+    clip() {},
+    fill() { calls.push('fill'); },
+    stroke() { calls.push('stroke'); },
+    fillRect() {},
+    fillText() { calls.push('fillText'); },
+    drawImage() { calls.push('drawImage'); },
+    createLinearGradient() { return grad; },
+    createRadialGradient() { return grad; },
+  };
+  return { ctx, calls };
+}
+
+function makeLayout(overrides = {}) {
+  return {
+    logicalW: 420,
+    logicalH: 440,
+    kbCenterX: 234,
+    kbCenterY: 353,
+    kbWidth: 266,
+    kbHeight: 74,
+    kbTiltRad: 0.06,
+    mouseBtnX: 72,
+    mouseBtnY: 322,
+    cursor: { x: 260, y: 240 },
+    mouseNX: 0.5,
+    mouseLeft: false,
+    mouseRight: false,
+    mouseActiveAt: -10000,
+    mouseClickAt: -10000,
+    petEnergy: 0,
+    privacyMode: false,
+    privacyTypingAt: -10000,
+    is108: false,
+    keyboardLayout: '65',
+    peekAmount: 0,
+    ...overrides,
+  };
+}
+
+test('CHIBI_SKINS defines all 4 HD chibi companions with valid anchors and existing 16 WebP files', async () => {
+  const { CHIBI_SKINS, resolveChibiCompanionId } = await loadTsModule('src/dafeiyuSkins.ts');
+  const ids = ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic'];
+  assert.deepEqual(Object.keys(CHIBI_SKINS).sort(), [...ids].sort());
+
+  assert.equal(resolveChibiCompanionId('dafeiyu'), 'dafeiyu');
+  assert.equal(resolveChibiCompanionId('rosewatch'), 'rosewatch');
+  assert.equal(resolveChibiCompanionId('nailong'), 'nailong');
+  assert.equal(resolveChibiCompanionId('nailong_classic'), 'nailong_classic');
+  assert.equal(resolveChibiCompanionId('unknown'), 'dafeiyu');
+
+  assert.equal(CHIBI_SKINS.dafeiyu.tailKind, 'whale');
+  assert.equal(CHIBI_SKINS.rosewatch.tailKind, 'fluffy_plush');
+  assert.equal(CHIBI_SKINS.nailong.tailKind, 'dino_plush');
+  assert.equal(CHIBI_SKINS.nailong_classic.tailKind, 'dino_plush');
+  assert.equal(CHIBI_SKINS.nailong_classic.arm.mode, 'plush_bare');
+  assert.equal(CHIBI_SKINS.nailong.arm.mode, 'sleeved');
+  assert.ok(CHIBI_SKINS.dafeiyu.bangs !== null);
+  assert.ok(CHIBI_SKINS.rosewatch.bangs !== null);
+  assert.equal(CHIBI_SKINS.nailong.bangs, null);
+  assert.equal(CHIBI_SKINS.nailong_classic.bangs, null);
+
+  const seenAssets = new Set();
+  for (const id of ids) {
+    const skin = CHIBI_SKINS[id];
+    for (const expr of ['idle', 'blink', 'shy', 'happy']) {
+      const filePath = skin.sprites[expr];
+      assert.ok(fs.existsSync(filePath), `Missing sprite file for ${id}.${expr}: ${filePath}`);
+      const stat = fs.statSync(filePath);
+      assert.ok(stat.size > 20_000, `Expected HD WebP >20KB for ${id}.${expr}, got ${stat.size}`);
+      assert.ok(!seenAssets.has(filePath), `Duplicate sprite path: ${filePath}`);
+      seenAssets.add(filePath);
+    }
+
+    const a = skin.anchors;
+    assert.ok(a.shL[0] < a.shR[0], `${id} left shoulder must be left of right shoulder`);
+    assert.ok(a.cheekL[0] < a.cheekR[0], `${id} left cheek must be left of right cheek`);
+    assert.ok(a.privacyEyeL[0] < a.privacyEyeR[0], `${id} left eye must be left of right eye`);
+    assert.ok(skin.eyes.left.ix < skin.eyes.right.ix, `${id} left eye socket must be left of right`);
+    assert.ok(skin.eyes.left.pts.length >= 8 && skin.eyes.right.pts.length >= 8);
+  }
+  assert.equal(seenAssets.size, 16);
+});
+
+test('catSkins & agentCompanion unify all 4 illustrated chibi breeds cleanly', async () => {
+  const catSkins = await loadTsModule('src/catSkins.ts');
+  const companion = await loadTsModule('src/agentCompanion.ts');
+
+  for (const id of ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic']) {
+    assert.equal(catSkins.isIllustratedBreed(id), true, `Expected isIllustratedBreed(${id})=true`);
+  }
+  assert.equal(catSkins.isIllustratedBreed('black'), false);
+  assert.equal(catSkins.isIllustratedBreed('ragdoll'), false);
+  assert.equal(catSkins.isNailongFamily('nailong'), true);
+  assert.equal(catSkins.isNailongFamily('nailong_classic'), true);
+  assert.equal(catSkins.isNailongFamily('rosewatch'), false);
+
+  const dfAnchor = companion.computeAgentBubbleAnchor({
+    stageHeight: 440,
+    peekEdge: 'none',
+    is3D: false,
+    keyboardLayout: '65',
+    headphonesOn: false,
+    catBreed: 'dafeiyu',
+  });
+  const rwAnchor = companion.computeAgentBubbleAnchor({
+    stageHeight: 440,
+    peekEdge: 'none',
+    is3D: false,
+    keyboardLayout: '65',
+    headphonesOn: false,
+    catBreed: 'rosewatch',
+  });
+  const hatterAnchor = companion.computeAgentBubbleAnchor({
+    stageHeight: 440,
+    peekEdge: 'none',
+    is3D: false,
+    keyboardLayout: '65',
+    headphonesOn: false,
+    catBreed: 'nailong',
+  });
+  assert.equal(rwAnchor.desiredBottomPx, dfAnchor.desiredBottomPx);
+  assert.ok(
+    hatterAnchor.desiredBottomPx > dfAnchor.desiredBottomPx,
+    'Mad Hatter top hat should reserve slightly taller bubble headroom',
+  );
+});
+
+test('DaFeiYuRenderer renders body, third-hand tail slap, privacy, and edge-peek cleanly for all 4 variants', async () => {
+  class StubImage {
+    constructor() {
+      this.decoding = 'async';
+      this.complete = true;
+      this.naturalWidth = 896;
+      this.naturalHeight = 1112;
+      this._src = '';
+    }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+  }
+  globalThis.Image = StubImage;
+  const { DaFeiYuRenderer } = await loadTsModule('src/dafeiyuRenderer.ts');
+
+  const renderer = new DaFeiYuRenderer();
+  const now = performance.now();
+
+  for (const id of ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic']) {
+    renderer.setVariant(id);
+    assert.equal(renderer.getVariant(), id);
+    const layout = makeLayout();
+
+    // Regular two-handed keystroke + third-hand tail slap
+    renderer.onKeyDown(0x41, { x: 165, y: 350 }, layout, false, false);
+    renderer.onKeyDown(0x0d, { x: 345, y: 350 }, layout, false, true);
+    assert.equal(renderer.getHandBusyState(now).leftHeld, 1);
+
+    renderer.update(0.016, now + 40, layout);
+    renderer.update(0.016, now + 80, layout);
+
+    const { ctx, calls } = makeMockCtx();
+    renderer.renderBody(ctx, now + 80, layout, 0);
+    renderer.renderForeground(ctx, 0.016, now + 80, layout);
+    renderer.renderEdgePeekHands(ctx, 0, 220, true, 0.95, now + 80);
+
+    assert.ok(calls.includes('drawImage'), `${id} should draw character sprite`);
+    assert.ok(calls.includes('fill'), `${id} should draw procedural tail & hands`);
+    assert.ok(calls.includes('fillText'), `${id} should draw themed particles on tail slap`);
+
+    // Celebration & privacy cover states
+    renderer.triggerCelebration(1500);
+    renderer.update(0.016, now + 100, layout);
+    renderer.renderBody(ctx, now + 100, layout, 0);
+
+    const privLayout = makeLayout({ privacyMode: true });
+    renderer.onPrivacyModeChanged(true);
+    renderer.update(0.016, now + 120, privLayout);
+    renderer.renderBody(ctx, now + 120, privLayout, 0);
+    renderer.renderForeground(ctx, 0.016, now + 120, privLayout);
+
+    renderer.onKeyUp(0x41);
+    renderer.onKeyUp(0x0d);
+    assert.equal(renderer.getHandBusyState(now + 120).leftHeld, 0);
+  }
+});

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  isIllustratedBreed,
   resolveCatContour,
   type CatContourResolved,
   type CatEarShape,
@@ -2976,7 +2977,7 @@ export class KuroCatEngine3D {
   public setCatSkin(skin: CatSkinConfig): void {
     if (this.film) this.releaseCastHandover();
     this.currentSkin = skin;
-    if (skin.id === 'dafeiyu') {
+    if (isIllustratedBreed(skin.id)) {
       if (this.treatActive) this.stopTreatMode();
       return;
     }
@@ -4582,7 +4583,7 @@ export class KuroCatEngine3D {
   // ---- Interactive "喂猫条" (Churu Cat Treat) Public API & 3D Prop ----
 
   public startTreatMode(flavor?: TreatFlavor): void {
-    if (this.currentSkin?.id === 'dafeiyu') return;
+    if (isIllustratedBreed(this.currentSkin?.id)) return;
     if (this.isHandoverActive()) this.cancelHandover();
     if (flavor) {
       this.treatFlavor = flavor;

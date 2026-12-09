@@ -3,7 +3,7 @@
   <h1>KuroCat — 多角色扩展衍生版</h1>
   <p>
     <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.1.7</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
-    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 大肥鱼 + 可扩展 2.5D 角色框架 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP 与角色适配 Skill</sub>
+    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 4 款高清 Q 版大头带尾巴（第三只手）角色模板 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
   </p>
 
   <p>
@@ -24,7 +24,7 @@
 
 ## 🎬 实机演示
 
-完整保留上游 **6 款 3D/2D 官方猫咪 + 大肥鱼鲸鱼娘 + MCP 参数化自定义猫咪**，并新增可扩展的 **2.5D 单图 2D 双四元数（DQ）测地蒙皮角色框架**（内置「铃兰」、「奶龙·疯帽子」与无衣「奶龙·经典原版」三款实机动态示例）：
+完整保留上游 **6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，并将大肥鱼升级为 **4× AI 超分辨率高清版（896×1112）**，同时基于同一套「萌系大头 + Live2D 视线追踪 + 尾巴第三只手拍键」高清 Q 版模板重绘并重构 **铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版** 三款角色：
 
 <table>
   <tr>
@@ -34,9 +34,9 @@
       <strong>🐈‍⬛ 3D / 2D 官方猫咪（含名牌、耳机与午睡互动）</strong>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="docs/whale-demo.webp" alt="KuroCat 大肥鱼鲸鱼娘实机演示" width="320" />
+      <img src="docs/whale-demo.webp" alt="KuroCat 4× 高清大肥鱼鲸鱼娘实机演示" width="320" />
       <br />
-      <strong>🐳 大肥鱼（鲸鱼娘）与多形态键鼠联动</strong>
+      <strong>🐳 大肥鱼（4× AI 超分辨率高清重制 · 鲸鱼尾第三只手）</strong>
     </td>
   </tr>
 </table>
@@ -44,19 +44,19 @@
 <table>
   <tr>
     <td align="center" width="33%" valign="top">
-      <img src="docs/rosewatch-demo.webp" alt="2.5D 角色动态演示：铃兰 + 3D 键鼠打字 + Codex 状态气泡 + 流行舞" width="240" />
+      <img src="docs/rosewatch-demo.webp" alt="高清 Q 版动态演示：铃兰·时光花园 + 毛绒猫狐尾第三只手 + Codex 状态气泡" width="240" />
       <br />
-      <strong>🌸 铃兰·时光花园（双骨无缝 DQ 雪纺袖 + 流行卡点编舞）</strong>
+      <strong>🌸 铃兰·时光花园（高清萌系 Q 版 + 毛绒猫狐尾第三只手）</strong>
     </td>
     <td align="center" width="33%" valign="top">
-      <img src="docs/nailong-demo.webp" alt="2.5D 角色动态演示：奶龙疯帽子 + 3D 键鼠打字 + Codex 状态气泡 + 流行舞" width="240" />
+      <img src="docs/nailong-demo.webp" alt="高清 Q 版动态演示：奶龙·疯帽子 + Q 弹恐龙尾第三只手 + Codex 状态气泡" width="240" />
       <br />
-      <strong>🎩 奶龙·疯帽子（10 骨骼测地蒙皮 + 礼帽/怀表联动）</strong>
+      <strong>🎩 奶龙·疯帽子（高清萌系 Q 版 + 礼帽怀表 + 恐龙尾第三只手）</strong>
     </td>
     <td align="center" width="33%" valign="top">
-      <img src="docs/nailong-classic-demo.webp" alt="2.5D 角色动态演示：奶龙经典原版 + 3D 键鼠打字 + Claude 状态气泡 + 流行舞" width="240" />
+      <img src="docs/nailong-classic-demo.webp" alt="高清 Q 版动态演示：奶龙·经典原版 + 裸爪恐龙尾第三只手 + Claude 状态气泡" width="240" />
       <br />
-      <strong>💛 奶龙·经典原版（无衣圆润单图 DQ 蒙皮 + 灵动尾摆）</strong>
+      <strong>💛 奶龙·经典原版（高清萌系 Q 版 + 无衣软萌小爪 + 恐龙尾第三只手）</strong>
     </td>
   </tr>
 </table>
@@ -87,10 +87,10 @@
 
 在完整继承上游 KuroCat `v5.1.7`（3D/2D 猫咪、大肥鱼、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、多会话 AI 状态气泡、双语鱼形名牌、全屏避让、低内存运行时、跨平台原生优化）的基础上，本衍生版重点增强：
 
-- **🧩 可扩展 2.5D 角色框架与 2D DQ 测地蒙皮**：内置共享二阶弹簧物理（`Spring1D`）、扁平空间约束（`FLAT`）、12 骨骼 2D 双四元数（DQ）保体积测地蒙皮与无抽搐刚体连续袖管解算，融合流行卡点/偶像编舞及「开场 1 次随机动作 + 键鼠活跃停手触发」克制陪伴调度，支持快速扩展任意二次元/毛绒/IP 角色。
-- **💬 贴头居中 AI 状态气泡**：修复自定义角色（含小缩放与 OBS 场景）的 `Codex` / `Claude` / `MCP` 状态提示框定位，气泡水平精准居中于角色头部上方约 0.5 cm，并自动向屏幕上缘安全约束，避免偏远或截断。
-- **🍎 macOS 深度桌面适配**：支持 2.5D 角色无缝搭配黑/白 MacBook 键盘与 Magic Trackpad，完善站立角色轮廓点击穿透与 Universal 构建打包。
-- **⚡ 多平台流水线同步**：完整继承上游 Windows / macOS Universal / Linux (`amd64` + `arm64`) / 银河麒麟 V10 多平台 GitHub Actions 自动构建与单元测试。
+- **🎨 统一高清 Q 版多皮肤模板与 4× AI 超分大肥鱼**：大肥鱼 4 套表情升级为 `896×1112` 高清无缺口版本；铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版全面切换至同一套轻量原生 2D 萌系大头模板（移除旧 2.5D 站立渲染管线），全部原生支持 Live2D 视线追踪、多皮肤袖口/软爪、键鼠+尾巴三肢并发、输密码遮眼保护与贴边偷看。
+- **🐾 角色专属「尾巴第三只手」**：大肥鱼保留海洋蓝鲸鱼尾与水花特效；铃兰配备毛绒棕奶油猫狐尾与金粉波纹/星光粒子；两款奶龙配备 Q 弹金黄恐龙尾（奶油腹纹 + 琥珀软背脊）与金色星光粒子，打字连击或键鼠并发时自动甩尾拍键。
+- **💬 贴头居中 AI 状态气泡**：为 4 款高清 Q 版角色（含疯帽子高礼帽高度补偿与 OBS 场景）精准校准 `Codex` / `Claude` / `MCP` 状态提示框位置，安全贴合头顶且不遮挡发饰与礼帽。
+- **⚡ 轻量全平台流水线同步**：完整继承上游 Windows / macOS Universal / Linux (`amd64` + `arm64`) / 银河麒麟 V10 多平台 GitHub Actions 自动构建与单元测试。
 
 ## 🤖 AI 编程伴侣、MCP 与新角色快速适配 Skill
 

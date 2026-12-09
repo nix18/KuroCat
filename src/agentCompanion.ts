@@ -1,5 +1,5 @@
 import { catAudio } from './audio';
-import { isRosewatchAction } from './rosewatchMotion';
+import { isIllustratedBreed, NAILONG_ID } from './catSkins';
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
 export type AgentActionKind =
@@ -114,19 +114,8 @@ export interface AgentBubbleAnchorResult {
 }
 
 /**
- * Top-of-head fraction (relative to rendered 2D content height) for standing illustrated characters.
- * Register new custom 2.5D characters here so AI status bubbles hug closely above their head/hat.
- */
-const STANDING_CHARACTER_HEAD_TOP: Record<string, { normal: [number, number, number]; peek: number }> = {
-  // [65%/macbook, 98%, 108%]
-  rosewatch: { normal: [0.082, 0.080, 0.078], peek: 0.255 },
-  nailong: { normal: [0.058, 0.056, 0.054], peek: 0.255 },
-  nailong_classic: { normal: [0.215, 0.212, 0.21], peek: 0.3 },
-};
-
-/**
  * Computes the vertical bottom-anchor for the upward-stacking agent bubble container.
- * - Normal seated mode: clears ears / gaming headset / Dafeiyu / standing custom characters closely without covering the pet.
+ * - Normal seated mode: clears ears / gaming headset / HD chibi companions closely without covering the pet.
  * - Edge-peek mode (`left` / `right`): drops right onto the peeking head's upper contour (`ry ≈ 0.26–0.34`)
  *   so status pills hug the peeking pet instead of floating far away at the top center.
  * - Small-scale 2D mode: respects `contentOffsetY` + `contentHeight` so bubbles track the bottom-anchored pet instead of floating near the top bezel.
@@ -134,8 +123,8 @@ const STANDING_CHARACTER_HEAD_TOP: Record<string, { normal: [number, number, num
 export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBubbleAnchorResult {
   const stageH = Math.max(1, input.stageHeight);
   const topMargin = 6;
-  const isDafeiyu = input.catBreed === 'dafeiyu';
-  const standingSpec = STANDING_CHARACTER_HEAD_TOP[input.catBreed];
+  const isChibi = isIllustratedBreed(input.catBreed);
+  const isTallHatChibi = input.catBreed === NAILONG_ID;
   const layout = input.keyboardLayout;
 
   const contentOffsetY =
@@ -146,21 +135,14 @@ export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBu
     !input.is3D && typeof input.contentHeight === 'number' && Number.isFinite(input.contentHeight) && input.contentHeight > 1
       ? Math.max(1, Math.min(stageH - contentOffsetY, input.contentHeight))
       : stageH;
-  const gapAbovePet = standingSpec
-    ? Math.max(14, Math.min(22, Math.round(contentH * 0.046)))
-    : Math.max(4, Math.min(7, Math.round(contentH * 0.014)));
+  const gapAbovePet = Math.max(4, Math.min(7, Math.round(contentH * 0.014)));
 
   let headTopFrac: number;
   if (input.peekEdge === 'left' || input.peekEdge === 'right') {
-    headTopFrac = standingSpec ? standingSpec.peek : isDafeiyu ? 0.285 : 0.275;
-  } else if (standingSpec) {
-    headTopFrac =
-      layout === '108'
-        ? standingSpec.normal[2]
-        : layout === '98'
-          ? standingSpec.normal[1]
-          : standingSpec.normal[0];
-  } else if (isDafeiyu) {
+    headTopFrac = isChibi ? 0.285 : 0.275;
+  } else if (isTallHatChibi) {
+    headTopFrac = layout === '108' ? 0.085 : layout === '98' ? 0.092 : 0.100;
+  } else if (isChibi) {
     headTopFrac = layout === '108' ? 0.195 : layout === '98' ? 0.205 : 0.215;
   } else if (input.is3D) {
     if (layout === '108') headTopFrac = input.headphonesOn ? 0.185 : 0.208;
@@ -428,13 +410,13 @@ export class AgentCompanionController {
   ): void {
     if (!target) return;
     const normalized = action.toLowerCase();
-    if (isRosewatchAction(normalized)) {
-      target.triggerRosewatchMotion?.(normalized);
-      return;
-    }
     switch (normalized) {
       case 'happy':
       case 'pet':
+      case 'wag':
+      case 'dance':
+      case 'wave':
+      case 'celebrate':
         if (target.triggerHappyDemo) {
           target.triggerHappyDemo(is3d ? 2.8 : 2800);
         } else {

@@ -3,7 +3,7 @@
   <h1>KuroCat — Multi-Character Derivative Edition</h1>
   <p>
     <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.1.7</code>)</strong><br />
-    <sub>Rust + Tauri v2 · Official 3D/2D Cats + BigFish + Extensible 2.5D Character Framework · Windows / macOS / Linux / Kylin V10 · Built-in MCP &amp; Character Adapter Skill</sub>
+    <sub>Rust + Tauri v2 · Official 3D/2D Cats + 4 HD Chibi Big-Head Companions with Third-Hand Tails · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
   </p>
 
   <p>
@@ -24,7 +24,7 @@
 
 ## 🎬 Live Showcase
 
-Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, plus an extensible **2.5D single-image 2D Dual-Quaternion (DQ) geodesic-skinned character engine** (bundled live animated demos: Rosewatch, Mad Hatter Nailong & Classic Nailong):
+Includes all upstream **3D/2D cats & parametric MCP custom cats**, upgrades **BigFish to a 4× AI Super-Resolved HD edition (`896×1112`)**, and reimagines **Rosewatch, Mad Hatter Nailong & Classic Nailong** on the unified BigFish-style chibi big-head + animated "third hand" tail template:
 
 <table>
   <tr>
@@ -34,9 +34,9 @@ Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, p
       <strong>🐈‍⬛ Official 3D / 2D Cats (Name Tags, Headset &amp; Nap Interactions)</strong>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="docs/whale-demo-en.webp" alt="KuroCat BigFish demo" width="320" />
+      <img src="docs/whale-demo-en.webp" alt="KuroCat 4x HD BigFish demo" width="320" />
       <br />
-      <strong>🐳 BigFish &amp; Multi-Layout 3D Desk Sync</strong>
+      <strong>🐳 BigFish (4× AI HD Remaster &amp; Whale-Tail Third Hand)</strong>
     </td>
   </tr>
 </table>
@@ -44,19 +44,19 @@ Includes all upstream **3D/2D cats, BigFish, and parametric MCP custom cats**, p
 <table>
   <tr>
     <td align="center" width="33%" valign="top">
-      <img src="docs/rosewatch-demo.webp" alt="2.5D animated demo: Rosewatch typing on 3D desk with Codex status bubble and pop dance" width="240" />
+      <img src="docs/rosewatch-demo.webp" alt="HD Chibi demo: Rosewatch with fluffy plush tail third hand and Codex status bubble" width="240" />
       <br />
-      <strong>🌸 Rosewatch (Seamless 2-Bone DQ Chiffon Sleeves &amp; Pop Dance)</strong>
+      <strong>🌸 Rosewatch (HD Chibi &amp; Fluffy Cat-Fox Plush Tail Third Hand)</strong>
     </td>
     <td align="center" width="33%" valign="top">
-      <img src="docs/nailong-demo.webp" alt="2.5D animated demo: Mad Hatter Nailong typing on 3D desk with Codex status bubble and pop dance" width="240" />
+      <img src="docs/nailong-demo.webp" alt="HD Chibi demo: Mad Hatter Nailong with bouncy dino tail third hand and Codex status bubble" width="240" />
       <br />
-      <strong>🎩 Mad Hatter Nailong (10-Bone Geodesic DQ Skinning &amp; Hat Physics)</strong>
+      <strong>🎩 Mad Hatter Nailong (HD Chibi &amp; Bouncy Dino Tail Third Hand)</strong>
     </td>
     <td align="center" width="33%" valign="top">
-      <img src="docs/nailong-classic-demo.webp" alt="2.5D animated demo: Classic Nailong typing on 3D desk with Claude status bubble and pop dance" width="240" />
+      <img src="docs/nailong-classic-demo.webp" alt="HD Chibi demo: Classic Nailong with bare paws, bouncy dino tail third hand and Claude status bubble" width="240" />
       <br />
-      <strong>💛 Classic Nailong (Clothes-Free Plush Single-Image DQ Rig &amp; Tail Wag)</strong>
+      <strong>💛 Classic Nailong (HD Chibi &amp; Bare Plush Paws + Dino Tail Third Hand)</strong>
     </td>
   </tr>
 </table>
@@ -87,10 +87,10 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 Built on top of upstream KuroCat `v5.1.7` (3D/2D cats, BigFish, password privacy guard, OBS transparent & Live Chroma capture, multi-session AI status bubbles, fish name tags, fullscreen yield, and low-memory runtime):
 
-- **🧩 Extensible 2.5D Character Engine & 2D DQ Geodesic Skinning**: Shared 2nd-order damped spring physics (`Spring1D`), flat-space depth constraints (`FLAT`), 12-bone 2D Dual-Quaternion (DQ) volume-preserving geodesic skinning, zero-twitch continuous rigid sleeves, modern pop/K-Pop & idol choreography, and user-activity-driven opening + pause scheduling — built to adapt any anime, plush, or mascot character cleanly.
-- **💬 Head-Centered AI Status Bubbles**: Calibrated vertical clearance (~0.5 cm above character head/hat) and horizontal head-center tracking for standing custom characters across normal scale, small scale, and OBS mode, with safe screen-edge clamping.
-- **🍎 macOS Native Desk Integration**: Full MacBook black/white finish & Magic Trackpad 3D desk support for 2.5D characters, standing silhouette click-through hit-testing, and Universal macOS packaging.
-- **⚡ Upstream Multi-Platform CI**: Unified GitHub Actions pipeline building Windows, macOS Universal, Linux (`amd64` / `arm64`), and KylinOS V10 with automated Rust unit tests.
+- **🎨 Unified Multi-Skin HD Chibi Template & 4× AI Super-Resolved BigFish**: Remastered all 4 BigFish sprites to crisp `896×1112` RGBA (repairing the original edge notch) and unified Rosewatch, Mad Hatter Nailong, and Classic Nailong onto the same lightweight native 2D big-head chibi template (removing the legacy 2.5D standing pipeline), complete with Live2D eye gaze tracking, custom sleeves/plush paws, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
+- **🐾 Signature Character "Third Hand" Tails**: BigFish keeps her ocean-blue whale tail & water ripples; Rosewatch swings a fluffy chestnut-to-cream cat-fox plush tail with golden-pink ripples & `💛/✨` sparkles; both Nailongs swing a bouncy golden dinosaur tail (cream underbelly + amber dorsal ridges) with sunny ripples & `💛/⭐` sparkles.
+- **💬 Head-Centered AI Status Bubbles**: Calibrated vertical headroom above all 4 chibi companions (including extra top-hat clearance for Mad Hatter Nailong) across normal scale and OBS mode.
+- **⚡ Upstream Multi-Platform CI**: Unified GitHub Actions pipeline building Windows, macOS Universal, Linux (`amd64` / `arm64`), and KylinOS V10 with automated Rust & Node unit tests.
 
 ## 🤖 AI Companion, MCP & Built-in Character Adapter Skill
 
