@@ -54,22 +54,23 @@ function makeAnimeEyeSocket(
   iy: number,
   irx: number,
   iry: number,
-  sw = 12.6,
-  sh = 9.8,
+  sw = 11.8,
+  shTop = 8.0,
+  shBot = 10.2,
 ): ChibiEyeSocket {
   const pts: Array<readonly [number, number]> =
     side === -1
       ? [
-          [ix - sw, iy - sh * 0.42], [ix - sw * 0.56, iy - sh * 0.96], [ix + sw * 0.04, iy - sh * 1.0],
-          [ix + sw * 0.66, iy - sh * 0.78], [ix + sw * 0.98, iy - sh * 0.24], [ix + sw * 0.86, iy + sh * 0.62],
-          [ix + sw * 0.34, iy + sh * 1.0], [ix - sw * 0.34, iy + sh * 1.0], [ix - sw * 0.86, iy + sh * 0.64],
-          [ix - sw, iy + sh * 0.12],
+          [ix - sw * 0.98, iy - shTop * 0.28], [ix - sw * 0.56, iy - shTop * 0.90], [ix + sw * 0.04, iy - shTop * 1.0],
+          [ix + sw * 0.66, iy - shTop * 0.78], [ix + sw * 0.96, iy - shTop * 0.22], [ix + sw * 0.88, iy + shBot * 0.62],
+          [ix + sw * 0.38, iy + shBot * 1.0], [ix - sw * 0.34, iy + shBot * 1.0], [ix - sw * 0.86, iy + shBot * 0.68],
+          [ix - sw * 0.98, iy + shBot * 0.16],
         ]
       : [
-          [ix - sw * 0.98, iy - sh * 0.24], [ix - sw * 0.66, iy - sh * 0.78], [ix - sw * 0.04, iy - sh * 1.0],
-          [ix + sw * 0.56, iy - sh * 0.96], [ix + sw, iy - sh * 0.42], [ix + sw, iy + sh * 0.12],
-          [ix + sw * 0.86, iy + sh * 0.64], [ix + sw * 0.34, iy + sh * 1.0], [ix - sw * 0.34, iy + sh * 1.0],
-          [ix - sw * 0.86, iy + sh * 0.62],
+          [ix - sw * 0.96, iy - shTop * 0.22], [ix - sw * 0.66, iy - shTop * 0.78], [ix - sw * 0.04, iy - shTop * 1.0],
+          [ix + sw * 0.56, iy - shTop * 0.90], [ix + sw * 0.98, iy - shTop * 0.28], [ix + sw * 0.98, iy + shBot * 0.16],
+          [ix + sw * 0.86, iy + shBot * 0.68], [ix + sw * 0.34, iy + shBot * 1.0], [ix - sw * 0.38, iy + shBot * 1.0],
+          [ix - sw * 0.88, iy + shBot * 0.62],
         ];
   return { side, ix, iy, irx, iry, pts };
 }
@@ -114,8 +115,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.425, 0.444], privacyEyeR: [0.602, 0.444], tailRoot: [0.578, 0.752],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 95.2, 123.5, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 134.8, 123.5, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 96.0, 125.6, 8.6, 9.2, 12.2, 8.4, 9.8),
+      right: makeAnimeEyeSocket(1, 134.2, 125.6, 8.6, 9.2, 12.2, 8.4, 9.8),
       palette: {
         scleraStops: ['#d8c4bc', '#f2e4de', '#fcf4f0', '#fffaf8'],
         rim: '#2e160d',
@@ -150,8 +151,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.394, 0.464], privacyEyeR: [0.578, 0.464], tailRoot: [0.592, 0.762],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 88.2, 129.0, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 129.4, 129.0, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 88.2, 132.4, 8.5, 9.5, 11.8, 8.0, 10.4),
+      right: makeAnimeEyeSocket(1, 129.6, 132.4, 8.5, 9.5, 11.8, 8.0, 10.4),
       palette: {
         scleraStops: ['#d2cedc', '#ebe8f2', '#f7f5fc', '#ffffff'],
         rim: '#3f3860',
@@ -163,7 +164,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(255, 255, 255, 0.98)',
       },
     },
-    bangs: makeBangs(70, 105, 78, 34, 95, 122, 135, 75, 143, 138, (r, _g, b) => b >= r - 8 && r > 110),
+    bangs: makeBangs(70, 105, 78, 34, 98, 119, 134, 75, 143, 138, (r, _g, b) => b >= r - 8 && r > 110),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#dfe3f4', '#eff1fa', '#ffffff'], sleeveOutline: '#565378',
@@ -187,8 +188,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.398, 0.469], privacyEyeR: [0.582, 0.469], tailRoot: [0.594, 0.758],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 89.2, 130.5, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 130.4, 130.5, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 89.2, 132.2, 8.4, 9.2, 11.6, 8.0, 9.8),
+      right: makeAnimeEyeSocket(1, 130.6, 132.2, 8.4, 9.2, 11.6, 8.0, 9.8),
       palette: {
         scleraStops: ['#d8c4d2', '#f0e2ec', '#faf2f8', '#ffffff'],
         rim: '#4e1232',
@@ -212,7 +213,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         sparkle: true,
       },
     },
-    bangs: makeBangs(72, 108, 76, 30, 97, 122, 135, 76, 144, 138, (r, g, b) => b > g + 8 && b >= r - 12),
+    bangs: makeBangs(72, 108, 76, 30, 99, 120, 134, 76, 144, 138, (r, g, b) => b > g + 8 && b >= r - 12),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#282254', '#403482', '#6450b6'], sleeveOutline: '#2a1d4c',
@@ -230,13 +231,13 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
     id: 'gugugaga',
     sprites: { idle: gugugagaIdle, blink: gugugagaBlink, shy: gugugagaShy, happy: gugugagaHappy },
     anchors: {
-      eyeWorld: [0.494, 0.473], cheekL: [0.366, 0.527], cheekR: [0.625, 0.527],
+      eyeWorld: [0.494, 0.498], cheekL: [0.366, 0.532], cheekR: [0.625, 0.532],
       shL: [0.388, 0.640], shR: [0.603, 0.640],
-      privacyEyeL: [0.400, 0.473], privacyEyeR: [0.588, 0.473], tailRoot: [0.592, 0.784],
+      privacyEyeL: [0.400, 0.496], privacyEyeR: [0.588, 0.496], tailRoot: [0.592, 0.784],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 89.6, 131.5, 8.6, 9.2, 13.4, 10.4),
-      right: makeAnimeEyeSocket(1, 131.6, 131.5, 8.6, 9.2, 13.4, 10.4),
+      left: makeAnimeEyeSocket(-1, 89.8, 138.6, 9.0, 10.6, 12.6, 9.2, 11.8),
+      right: makeAnimeEyeSocket(1, 131.8, 138.6, 9.0, 10.6, 12.6, 9.2, 11.8),
       palette: {
         scleraStops: ['#ced2da', '#eaecf0', '#f6f8fa', '#ffffff'],
         rim: '#1c2638',
@@ -273,8 +274,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.407, 0.469], privacyEyeR: [0.573, 0.469], tailRoot: [0.592, 0.758],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 91.2, 130.5, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 128.4, 130.5, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 91.4, 133.6, 8.4, 9.5, 11.4, 8.0, 10.2),
+      right: makeAnimeEyeSocket(1, 128.4, 133.6, 8.4, 9.5, 11.4, 8.0, 10.2),
       palette: {
         scleraStops: ['#d0d0dc', '#ececf2', '#f8f8fc', '#ffffff'],
         rim: '#122452',
@@ -286,7 +287,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(250, 254, 255, 0.98)',
       },
     },
-    bangs: makeBangs(74, 108, 72, 30, 99, 120, 136, 78, 142, 138, (r, _g, b) => r > 170 && r - b > 24),
+    bangs: makeBangs(74, 108, 72, 30, 101, 118, 135, 78, 142, 138, (r, _g, b) => r > 170 && r - b > 24),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#191420', '#261e2e', '#35263a'], sleeveOutline: '#120e16',
@@ -309,8 +310,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.407, 0.447], privacyEyeR: [0.582, 0.447], tailRoot: [0.592, 0.758],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 91.2, 124.2, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 130.4, 124.2, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 91.2, 127.0, 8.5, 9.5, 11.6, 8.0, 10.4),
+      right: makeAnimeEyeSocket(1, 130.6, 127.0, 8.5, 9.5, 11.6, 8.0, 10.4),
       palette: {
         scleraStops: ['#d4cee0', '#eeeaf6', '#f8f6fc', '#ffffff'],
         rim: '#362468',
@@ -322,7 +323,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(255, 254, 255, 0.98)',
       },
     },
-    bangs: makeBangs(74, 102, 72, 28, 100, 121, 128, 78, 143, 132, (r, g, b) => b > g + 8 && b >= r - 10),
+    bangs: makeBangs(74, 102, 72, 28, 101, 119, 128, 78, 143, 132, (r, g, b) => b > g + 8 && b >= r - 10),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#303a82', '#4452a6', '#5e6ec8'], sleeveOutline: '#262e66',
@@ -345,8 +346,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.396, 0.464], privacyEyeR: [0.578, 0.464], tailRoot: [0.592, 0.758],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 88.8, 129.0, 8.4, 9.0),
-      right: makeAnimeEyeSocket(1, 129.4, 129.0, 8.4, 9.0),
+      left: makeAnimeEyeSocket(-1, 89.0, 132.6, 8.8, 9.8, 12.0, 8.2, 10.8),
+      right: makeAnimeEyeSocket(1, 129.4, 132.6, 8.8, 9.8, 12.0, 8.2, 10.8),
       palette: {
         scleraStops: ['#d2d0e0', '#eceaf6', '#f8f7fc', '#ffffff'],
         rim: '#2c3064',
@@ -358,7 +359,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(255, 255, 255, 0.98)',
       },
     },
-    bangs: makeBangs(70, 105, 78, 34, 96, 122, 135, 75, 143, 138, (r, _g, b) => b >= r - 8 && r > 110),
+    bangs: makeBangs(70, 105, 78, 34, 99, 118, 134, 75, 143, 138, (r, _g, b) => b >= r - 8 && r > 110),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#1e2652', '#2c3876', '#3e4e98'], sleeveOutline: '#181e42',
@@ -381,8 +382,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.409, 0.474], privacyEyeR: [0.580, 0.474], tailRoot: [0.592, 0.762],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 91.6, 131.8, 8.4, 9.0),
-      right: makeAnimeEyeSocket(1, 130.0, 131.8, 8.4, 9.0),
+      left: makeAnimeEyeSocket(-1, 91.6, 134.8, 8.8, 9.6, 11.8, 8.0, 10.6),
+      right: makeAnimeEyeSocket(1, 130.2, 134.8, 8.8, 9.6, 11.8, 8.0, 10.6),
       palette: {
         scleraStops: ['#cdd2de', '#e9ecf4', '#f6f8fc', '#ffffff'],
         rim: '#182442',
@@ -394,7 +395,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(250, 254, 255, 0.98)',
       },
     },
-    bangs: makeBangs(74, 108, 72, 32, 100, 122, 136, 78, 143, 140, (r, g, b) => r < 115 && g < 115 && b < 140),
+    bangs: makeBangs(74, 108, 72, 32, 102, 118, 136, 78, 143, 140, (r, g, b) => r < 115 && g < 115 && b < 140),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#161926', '#22283c', '#303852'], sleeveOutline: '#10121c',
@@ -417,8 +418,8 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
       privacyEyeL: [0.407, 0.486], privacyEyeR: [0.582, 0.486], tailRoot: [0.588, 0.762],
     },
     eyes: {
-      left: makeAnimeEyeSocket(-1, 91.2, 135.2, 8.2, 8.8),
-      right: makeAnimeEyeSocket(1, 130.4, 135.2, 8.2, 8.8),
+      left: makeAnimeEyeSocket(-1, 91.2, 138.2, 8.6, 9.5, 11.6, 8.0, 10.5),
+      right: makeAnimeEyeSocket(1, 130.6, 138.2, 8.6, 9.5, 11.6, 8.0, 10.5),
       palette: {
         scleraStops: ['#dcc8c0', '#f4e8e2', '#fcf5f2', '#ffffff'],
         rim: '#561c16',
@@ -430,7 +431,7 @@ export const AI_CHIBI_SKINS: Record<AiChibiCompanionId, ChibiSkinProfile> = {
         catchlight: 'rgba(255, 253, 248, 0.98)',
       },
     },
-    bangs: makeBangs(74, 112, 72, 30, 100, 121, 140, 78, 143, 142, (r, g, _b) => r > 175 && r - g > 22),
+    bangs: makeBangs(74, 112, 72, 30, 101, 119, 139, 78, 143, 142, (r, g, _b) => r > 175 && r - g > 22),
     arm: {
       mode: 'sleeved',
       sleeveStops: ['#eedad2', '#f8e8e2', '#fff4ef'], sleeveOutline: '#703830',
