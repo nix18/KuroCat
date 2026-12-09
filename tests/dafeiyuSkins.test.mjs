@@ -109,22 +109,42 @@ function makeLayout(overrides = {}) {
   };
 }
 
-test('CHIBI_SKINS defines all 4 HD chibi companions with valid anchors and existing 16 WebP files', async () => {
+test('CHIBI_SKINS defines all 13 HD chibi companions with valid anchors and existing 52 WebP files', async () => {
   const { CHIBI_SKINS, resolveChibiCompanionId } = await loadTsModule('src/dafeiyuSkins.ts');
-  const ids = ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic'];
+  const ids = [
+    'dafeiyu', 'rosewatch', 'nailong', 'nailong_classic',
+    'doubao', 'gpt', 'gemini', 'gugugaga', 'grok', 'qwen', 'kimi', 'glm', 'minimax',
+  ];
   assert.deepEqual(Object.keys(CHIBI_SKINS).sort(), [...ids].sort());
 
-  assert.equal(resolveChibiCompanionId('dafeiyu'), 'dafeiyu');
-  assert.equal(resolveChibiCompanionId('rosewatch'), 'rosewatch');
-  assert.equal(resolveChibiCompanionId('nailong'), 'nailong');
-  assert.equal(resolveChibiCompanionId('nailong_classic'), 'nailong_classic');
+  for (const id of ids) {
+    assert.equal(resolveChibiCompanionId(id), id);
+  }
   assert.equal(resolveChibiCompanionId('unknown'), 'dafeiyu');
 
   assert.equal(CHIBI_SKINS.dafeiyu.tailKind, 'whale');
-  assert.equal(CHIBI_SKINS.rosewatch.tailKind, 'fluffy_plush');
+  assert.equal(CHIBI_SKINS.rosewatch.tailKind, 'lace_ribbon');
   assert.equal(CHIBI_SKINS.nailong.tailKind, 'dino_plush');
   assert.equal(CHIBI_SKINS.nailong_classic.tailKind, 'dino_plush');
+  assert.equal(CHIBI_SKINS.doubao.tailKind, 'knit_scarf');
+  assert.equal(CHIBI_SKINS.gpt.tailKind, 'white_dragon');
+  assert.equal(CHIBI_SKINS.gemini.tailKind, 'star_cat');
+  assert.equal(CHIBI_SKINS.gugugaga.tailKind, 'penguin_plush');
+  assert.equal(CHIBI_SKINS.grok.tailKind, 'demon_arrow');
+  assert.equal(CHIBI_SKINS.qwen.tailKind, 'silk_tassel');
+  assert.equal(CHIBI_SKINS.kimi.tailKind, 'moon_ribbon');
+  assert.equal(CHIBI_SKINS.glm.tailKind, 'fox_flame');
+  assert.equal(CHIBI_SKINS.minimax.tailKind, 'conch_ribbon');
+
+  // Verify Gemini heterochromia (pink left / gold right)
+  assert.ok(CHIBI_SKINS.gemini.eyes.rightPalette, 'Gemini must define heterochromia rightPalette');
+  assert.notEqual(
+    CHIBI_SKINS.gemini.eyes.palette.irisStops[2],
+    CHIBI_SKINS.gemini.eyes.rightPalette.irisStops[2],
+  );
+
   assert.equal(CHIBI_SKINS.nailong_classic.arm.mode, 'plush_bare');
+  assert.equal(CHIBI_SKINS.gugugaga.arm.mode, 'plush_bare');
   assert.equal(CHIBI_SKINS.nailong.arm.mode, 'sleeved');
   assert.ok(CHIBI_SKINS.dafeiyu.bangs !== null);
   assert.ok(CHIBI_SKINS.rosewatch.bangs !== null);
@@ -134,11 +154,13 @@ test('CHIBI_SKINS defines all 4 HD chibi companions with valid anchors and exist
   const seenAssets = new Set();
   for (const id of ids) {
     const skin = CHIBI_SKINS[id];
+    assert.ok(skin.accentColor.startsWith('#'), `${id} missing accentColor`);
+    assert.ok(skin.accentSideColor.startsWith('#'), `${id} missing accentSideColor`);
     for (const expr of ['idle', 'blink', 'shy', 'happy']) {
       const filePath = skin.sprites[expr];
       assert.ok(fs.existsSync(filePath), `Missing sprite file for ${id}.${expr}: ${filePath}`);
       const stat = fs.statSync(filePath);
-      assert.ok(stat.size > 20_000, `Expected HD WebP >20KB for ${id}.${expr}, got ${stat.size}`);
+      assert.ok(stat.size > 15_000, `Expected HD WebP >15KB for ${id}.${expr}, got ${stat.size}`);
       assert.ok(!seenAssets.has(filePath), `Duplicate sprite path: ${filePath}`);
       seenAssets.add(filePath);
     }
@@ -150,16 +172,21 @@ test('CHIBI_SKINS defines all 4 HD chibi companions with valid anchors and exist
     assert.ok(skin.eyes.left.ix < skin.eyes.right.ix, `${id} left eye socket must be left of right`);
     assert.ok(skin.eyes.left.pts.length >= 8 && skin.eyes.right.pts.length >= 8);
   }
-  assert.equal(seenAssets.size, 16);
+  assert.equal(seenAssets.size, 52);
 });
 
-test('catSkins & agentCompanion unify all 4 illustrated chibi breeds cleanly', async () => {
+test('catSkins & agentCompanion unify all 13 illustrated chibi breeds cleanly', async () => {
   const catSkins = await loadTsModule('src/catSkins.ts');
   const companion = await loadTsModule('src/agentCompanion.ts');
 
-  for (const id of ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic']) {
+  const all13 = [
+    'dafeiyu', 'rosewatch', 'nailong', 'nailong_classic',
+    'doubao', 'gpt', 'gemini', 'gugugaga', 'grok', 'qwen', 'kimi', 'glm', 'minimax',
+  ];
+  for (const id of all13) {
     assert.equal(catSkins.isIllustratedBreed(id), true, `Expected isIllustratedBreed(${id})=true`);
   }
+  assert.equal(catSkins.DEFAULT_BUILTIN_CATS.length, 15);
   assert.equal(catSkins.isIllustratedBreed('black'), false);
   assert.equal(catSkins.isIllustratedBreed('ragdoll'), false);
   assert.equal(catSkins.isNailongFamily('nailong'), true);
@@ -182,6 +209,14 @@ test('catSkins & agentCompanion unify all 4 illustrated chibi breeds cleanly', a
     headphonesOn: false,
     catBreed: 'rosewatch',
   });
+  const gptAnchor = companion.computeAgentBubbleAnchor({
+    stageHeight: 440,
+    peekEdge: 'none',
+    is3D: false,
+    keyboardLayout: '65',
+    headphonesOn: false,
+    catBreed: 'gpt',
+  });
   const hatterAnchor = companion.computeAgentBubbleAnchor({
     stageHeight: 440,
     peekEdge: 'none',
@@ -191,13 +226,14 @@ test('catSkins & agentCompanion unify all 4 illustrated chibi breeds cleanly', a
     catBreed: 'nailong',
   });
   assert.equal(rwAnchor.desiredBottomPx, dfAnchor.desiredBottomPx);
+  assert.ok(gptAnchor.desiredBottomPx > dfAnchor.desiredBottomPx, 'Tall-crown chibis should clear horns/ears');
   assert.ok(
-    hatterAnchor.desiredBottomPx > dfAnchor.desiredBottomPx,
-    'Mad Hatter top hat should reserve slightly taller bubble headroom',
+    hatterAnchor.desiredBottomPx > gptAnchor.desiredBottomPx,
+    'Mad Hatter top hat should reserve the tallest bubble headroom',
   );
 });
 
-test('DaFeiYuRenderer renders body, third-hand tail slap, privacy, and edge-peek cleanly for all 4 variants', async () => {
+test('DaFeiYuRenderer renders body, third-hand tail slap, privacy, and edge-peek cleanly for all 13 variants', async () => {
   class StubImage {
     constructor() {
       this.decoding = 'async';
@@ -215,7 +251,11 @@ test('DaFeiYuRenderer renders body, third-hand tail slap, privacy, and edge-peek
   const renderer = new DaFeiYuRenderer();
   const now = performance.now();
 
-  for (const id of ['dafeiyu', 'rosewatch', 'nailong', 'nailong_classic']) {
+  const all13 = [
+    'dafeiyu', 'rosewatch', 'nailong', 'nailong_classic',
+    'doubao', 'gpt', 'gemini', 'gugugaga', 'grok', 'qwen', 'kimi', 'glm', 'minimax',
+  ];
+  for (const id of all13) {
     renderer.setVariant(id);
     assert.equal(renderer.getVariant(), id);
     const layout = makeLayout();

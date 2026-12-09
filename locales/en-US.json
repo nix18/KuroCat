@@ -197,7 +197,17 @@
     "siamese": "Siamese",
     "dafeiyu": "🐳 BigFish",
     "rosewatch": "Rosewatch",
-    "nailong": "🎩 Mad Hatter Nailong"
+    "nailong": "🎩 Mad Hatter Nailong",
+    "nailong_classic": "Classic Nailong",
+    "doubao": "Doubao",
+    "gpt": "GPT · White Dragon",
+    "gemini": "Gemini · Star Idol",
+    "gugugaga": "Gugugaga",
+    "grok": "Grok · Gothic",
+    "qwen": "Qwen · Azure Silk",
+    "kimi": "Kimi · Moon Maid",
+    "glm": "GLM · Fox Maid",
+    "minimax": "MiniMax · Conch"
   },
   "toast": {
     "checking": "🔍 Checking for updates...",

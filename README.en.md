@@ -3,7 +3,7 @@
   <h1>KuroCat — Multi-Character Derivative Edition</h1>
   <p>
     <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.1.7</code>)</strong><br />
-    <sub>Rust + Tauri v2 · Official 3D/2D Cats + 4 HD Chibi Big-Head Companions with Third-Hand Tails · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
+    <sub>Rust + Tauri v2 · Official 3D/2D Cats + 13 HD Chibi Big-Head Companions with Third-Hand Tails (incl. 9 AI Gijinka Characters) · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
   </p>
 
   <p>
@@ -24,7 +24,7 @@
 
 ## 🎬 Live Showcase
 
-Includes all upstream **3D/2D cats & parametric MCP custom cats**, upgrades **BigFish to a 4× AI Super-Resolved HD edition (`896×1112`)**, and reimagines **Rosewatch, Mad Hatter Nailong & Classic Nailong** on the unified BigFish-style chibi big-head + animated "third hand" tail template:
+Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 unified HD Chibi big-head companions (`896×1112` RGBA)** featuring Live2D eye gaze tracking and signature animated "third-hand" tails — **4× AI HD BigFish, Rosewatch (blue-gold lace bow streamer tail), Mad Hatter & Classic Nailong**, plus **9 brand-new AI Gijinka companions: Doubao, GPT White Dragon, Gemini Star Idol (pink/gold heterochromia), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch**:
 
 <table>
   <tr>
@@ -44,9 +44,9 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, upgrades **Bi
 <table>
   <tr>
     <td align="center" width="33%" valign="top">
-      <img src="docs/rosewatch-demo.webp" alt="HD Chibi demo: Rosewatch with fluffy plush tail third hand and Codex status bubble" width="240" />
+      <img src="docs/rosewatch-demo.webp" alt="HD Chibi demo: Rosewatch with blue-gold lace bow ribbon streamer tail third hand and Codex status bubble" width="240" />
       <br />
-      <strong>🌸 Rosewatch (HD Chibi &amp; Fluffy Cat-Fox Plush Tail Third Hand)</strong>
+      <strong>💠 Rosewatch (HD Chibi &amp; Blue-Gold Lace Bow Streamer Tail)</strong>
     </td>
     <td align="center" width="33%" valign="top">
       <img src="docs/nailong-demo.webp" alt="HD Chibi demo: Mad Hatter Nailong with bouncy dino tail third hand and Codex status bubble" width="240" />
@@ -56,10 +56,16 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, upgrades **Bi
     <td align="center" width="33%" valign="top">
       <img src="docs/nailong-classic-demo.webp" alt="HD Chibi demo: Classic Nailong with bare paws, bouncy dino tail third hand and Claude status bubble" width="240" />
       <br />
-      <strong>💛 Classic Nailong (HD Chibi &amp; Bare Plush Paws + Dino Tail Third Hand)</strong>
+      <strong>🐲 Classic Nailong (HD Chibi &amp; Bare Plush Paws + Dino Tail Third Hand)</strong>
     </td>
   </tr>
 </table>
+
+<div align="center">
+  <img src="docs/ai-chibis-demo.webp" alt="9 new AI Gijinka HD Chibi companions live showcase (Doubao, GPT, Gemini, Gugugaga, Grok, Qwen, Kimi, GLM, MiniMax)" width="760" />
+  <br />
+  <strong>✨ 9 New AI Gijinka HD Chibi Companions: Doubao · GPT White Dragon · Gemini Heterochromia Idol · Gugugaga · Grok Gothic · Qwen Azure Silk · Kimi Moon Maid · GLM Fox Maid · MiniMax Conch</strong>
+</div>
 
 ## 📥 Downloads
 
@@ -87,9 +93,9 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 Built on top of upstream KuroCat `v5.1.7` (3D/2D cats, BigFish, password privacy guard, OBS transparent & Live Chroma capture, multi-session AI status bubbles, fish name tags, fullscreen yield, and low-memory runtime):
 
-- **🎨 Unified Multi-Skin HD Chibi Template & 4× AI Super-Resolved BigFish**: Remastered all 4 BigFish sprites to crisp `896×1112` RGBA (repairing the original edge notch) and unified Rosewatch, Mad Hatter Nailong, and Classic Nailong onto the same lightweight native 2D big-head chibi template (removing the legacy 2.5D standing pipeline), complete with Live2D eye gaze tracking, custom sleeves/plush paws, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
-- **🐾 Signature Character "Third Hand" Tails**: BigFish keeps her ocean-blue whale tail & water ripples; Rosewatch swings a fluffy chestnut-to-cream cat-fox plush tail with golden-pink ripples & `💛/✨` sparkles; both Nailongs swing a bouncy golden dinosaur tail (cream underbelly + amber dorsal ridges) with sunny ripples & `💛/⭐` sparkles.
-- **💬 Head-Centered AI Status Bubbles**: Calibrated vertical headroom above all 4 chibi companions (including extra top-hat clearance for Mad Hatter Nailong) across normal scale and OBS mode.
+- **🎨 13 Unified HD Chibi Companions (incl. 9 AI Gijinka Characters)**: 4× AI super-resolved BigFish (`896×1112`), Rosewatch, Mad Hatter & Classic Nailong, plus **Doubao, GPT White Dragon, Gemini Star Idol (live crimson-pink / golden-amber heterochromia eye gaze), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch** all run on the unified lightweight native 2D big-head chibi engine with custom sleeves/plush paws, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
+- **🐾 12 Signature Procedural "Third Hand" Tails**: BigFish whale tail, Rosewatch's new **royal-blue & antique-gold scalloped lace bow ribbon streamer**, Nailong bouncy dino tail, Doubao crimson knit scarf fringe streamer, GPT pearl-white scaled dragon tail, Gemini lavender-pink starry cat tail, Gugugaga chubby penguin tail, Grok obsidian-gold-crimson gothic demon arrow tail, Qwen azure silk tassel streamer, Kimi starry crescent moon prism ribbon, GLM jet-black snow-tipped fluffy fox tail, and MiniMax coral-pearl conch ribbon.
+- **💬 Head-Centered AI Status Bubbles**: Calibrated vertical headroom above all 13 chibi companions (clearing horns, cat/fox ears, crowns, berets, and Mad Hatter's tall top hat) across normal scale and OBS mode.
 - **⚡ Upstream Multi-Platform CI**: Unified GitHub Actions pipeline building Windows, macOS Universal, Linux (`amd64` / `arm64`), and KylinOS V10 with automated Rust & Node unit tests.
 
 ## 🤖 AI Companion, MCP & Built-in Character Adapter Skill

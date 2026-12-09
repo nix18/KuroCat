@@ -3,7 +3,7 @@
   <h1>KuroCat — 多角色扩展衍生版</h1>
   <p>
     <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.1.7</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
-    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 4 款高清 Q 版大头带尾巴（第三只手）角色模板 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
+    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 13 款高清 Q 版大头带尾巴（第三只手）角色（含 9 款 AI 拟人同人）· Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
   </p>
 
   <p>
@@ -24,7 +24,7 @@
 
 ## 🎬 实机演示
 
-完整保留上游 **6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，并将大肥鱼升级为 **4× AI 超分辨率高清版（896×1112）**，同时基于同一套「萌系大头 + Live2D 视线追踪 + 尾巴第三只手拍键」高清 Q 版模板重绘并重构 **铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版** 三款角色：
+完整保留上游 **6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，内置 **13 款统一高清 Q 版大头 + Live2D 视线追踪 + 专属尾巴「第三只手」拍键**角色（`896×1112` RGBA 高清精灵）：除 **4× AI 超分大肥鱼、铃兰·时光花园（蓝金蕾丝蝴蝶结长飘带尾）、奶龙·疯帽子、奶龙·经典原版**外，新增 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 9 款 AI 拟人角色！
 
 <table>
   <tr>
@@ -44,22 +44,28 @@
 <table>
   <tr>
     <td align="center" width="33%" valign="top">
-      <img src="docs/rosewatch-demo.webp" alt="高清 Q 版动态演示：铃兰·时光花园 + 毛绒猫狐尾第三只手 + Codex 状态气泡" width="240" />
+      <img src="docs/rosewatch-demo.webp" alt="高清 Q 版动态演示：铃兰·时光花园 + 蓝金蕾丝蝴蝶结长飘带尾第三只手 + Codex 状态气泡" width="240" />
       <br />
-      <strong>🌸 铃兰·时光花园（高清萌系 Q 版 + 毛绒猫狐尾第三只手）</strong>
+      <strong>💠 铃兰·时光花园（高清 Q 版 + 蓝金蕾丝蝴蝶结长飘带尾）</strong>
     </td>
     <td align="center" width="33%" valign="top">
       <img src="docs/nailong-demo.webp" alt="高清 Q 版动态演示：奶龙·疯帽子 + Q 弹恐龙尾第三只手 + Codex 状态气泡" width="240" />
       <br />
-      <strong>🎩 奶龙·疯帽子（高清萌系 Q 版 + 礼帽怀表 + 恐龙尾第三只手）</strong>
+      <strong>🎩 奶龙·疯帽子（高清 Q 版 + 礼帽怀表 + 恐龙尾第三只手）</strong>
     </td>
     <td align="center" width="33%" valign="top">
       <img src="docs/nailong-classic-demo.webp" alt="高清 Q 版动态演示：奶龙·经典原版 + 裸爪恐龙尾第三只手 + Claude 状态气泡" width="240" />
       <br />
-      <strong>💛 奶龙·经典原版（高清萌系 Q 版 + 无衣软萌小爪 + 恐龙尾第三只手）</strong>
+      <strong>🐲 奶龙·经典原版（高清 Q 版 + 无衣软萌小爪 + 恐龙尾第三只手）</strong>
     </td>
   </tr>
 </table>
+
+<div align="center">
+  <img src="docs/ai-chibis-demo.webp" alt="9 款全新 AI 拟人高清 Q 版角色实机动态演示（豆包 / GPT / Gemini / 咕咕嘎嘎 / Grok / Qwen / Kimi / GLM / MiniMax）" width="760" />
+  <br />
+  <strong>✨ 9 款全新 AI 拟人高清 Q 版伴侣：豆包 · GPT 白龙娘 · Gemini 星光异瞳 · 咕咕嘎嘎 · Grok 哥特 · Qwen 青紫华裳 · Kimi 月相 · GLM 狐娘 · MiniMax 海螺娘（各带专属尾巴第三只手）</strong>
+</div>
 
 ## 📥 快速下载
 
@@ -87,9 +93,9 @@
 
 在完整继承上游 KuroCat `v5.1.7`（3D/2D 猫咪、大肥鱼、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、多会话 AI 状态气泡、双语鱼形名牌、全屏避让、低内存运行时、跨平台原生优化）的基础上，本衍生版重点增强：
 
-- **🎨 统一高清 Q 版多皮肤模板与 4× AI 超分大肥鱼**：大肥鱼 4 套表情升级为 `896×1112` 高清无缺口版本；铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版全面切换至同一套轻量原生 2D 萌系大头模板（移除旧 2.5D 站立渲染管线），全部原生支持 Live2D 视线追踪、多皮肤袖口/软爪、键鼠+尾巴三肢并发、输密码遮眼保护与贴边偷看。
-- **🐾 角色专属「尾巴第三只手」**：大肥鱼保留海洋蓝鲸鱼尾与水花特效；铃兰配备毛绒棕奶油猫狐尾与金粉波纹/星光粒子；两款奶龙配备 Q 弹金黄恐龙尾（奶油腹纹 + 琥珀软背脊）与金色星光粒子，打字连击或键鼠并发时自动甩尾拍键。
-- **💬 贴头居中 AI 状态气泡**：为 4 款高清 Q 版角色（含疯帽子高礼帽高度补偿与 OBS 场景）精准校准 `Codex` / `Claude` / `MCP` 状态提示框位置，安全贴合头顶且不遮挡发饰与礼帽。
+- **🎨 13 款统一高清 Q 版多皮肤伴侣（含 9 款 AI 拟人同人）**：大肥鱼 4 套表情升级为 `896×1112` 高清重制，并与铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版，以及全新加入的 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳实时眼球追踪）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 共享同一套轻量原生 2D 高清 Q 版渲染引擎，全部支持 Live2D 视线追踪、专属袖口/企鹅软爪、键鼠+尾巴三肢并发、输密码遮眼与贴边偷看。
+- **🐾 12 种角色专属「尾巴第三只手」**：大肥鱼鲸鱼尾、铃兰全新**蓝金蕾丝蝴蝶结长飘带尾**、奶龙 Q 弹恐龙尾、豆包红针织围巾流苏长飘带、GPT 珍珠白银鳞龙尾、Gemini 蓝紫星光蓬松猫尾、咕咕嘎嘎圆润黑灰企鹅小肥尾、Grok 黑金暗红哥特恶魔箭尾、Qwen 青紫云纹丝绸流苏飘带、Kimi 银紫新月星纱长飘带、GLM 玄黑雪尖蓬松狐尾、MiniMax 珊瑚橘海螺珠光缎带尾，打字连击或键鼠并发时自动甩尾拍键。
+- **💬 贴头居中 AI 状态气泡**：为全部 13 款高清 Q 版角色（含龙角、猫耳、狐耳、贝雷帽、皇冠与疯帽子高礼帽高度补偿及 OBS 场景）精准校准 `Codex` / `Claude` / `MCP` 状态提示框位置。
 - **⚡ 轻量全平台流水线同步**：完整继承上游 Windows / macOS Universal / Linux (`amd64` + `arm64`) / 银河麒麟 V10 多平台 GitHub Actions 自动构建与单元测试。
 
 ## 🤖 AI 编程伴侣、MCP 与新角色快速适配 Skill

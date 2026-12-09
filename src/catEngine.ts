@@ -20,8 +20,9 @@ import {
 } from './trackpad';
 import { catAudio, sampleTailYowlMouth } from './audio';
 import { drawCatEmotionMark } from './catEmotionMarks';
-import { isIllustratedBreed, isNailongFamily, NAILONG_CLASSIC_ID, NAILONG_ID, ROSEWATCH_ID, resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
+import { isIllustratedBreed, resolveCustomSkin, type CatSkinConfig, type ResolvedSkin } from './catSkins';
 import { DaFeiYuRenderer, type DaFeiYuLayout } from './dafeiyuRenderer';
+import type { ChibiCompanionId } from './dafeiyuSkins';
 import { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
 import type { PetInteractionEvent, PetTapZone } from './petInteraction';
 import { TREAT_FLAVORS, type TreatFlavor, type TreatPhase, type TreatStatusSnapshot } from './treatTypes';
@@ -36,7 +37,7 @@ import { CatNameTag2D } from './catNameTag2d';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
-export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu' | typeof ROSEWATCH_ID | typeof NAILONG_ID | typeof NAILONG_CLASSIC_ID;
+export type CatBreed = 'black' | 'ragdoll' | ChibiCompanionId;
 export {
   DEFAULT_TAIL_KEY_IDS,
   TAIL_KEY_PRESETS,
@@ -1705,8 +1706,8 @@ export class KuroCatEngine {
     breedId: string,
     skin?: CatSkinConfig | null,
   ): { breed: CatBreed; customSkin: ResolvedSkin | null; species: 'cat' | 'other' } {
-    if (breedId === 'dafeiyu' || breedId === ROSEWATCH_ID || isNailongFamily(breedId)) {
-      return { breed: breedId, customSkin: null, species: 'other' };
+    if (isIllustratedBreed(breedId)) {
+      return { breed: breedId as ChibiCompanionId, customSkin: null, species: 'other' };
     }
     if ((breedId === 'black' || breedId === 'ragdoll') && (!skin || skin.builtin)) {
       return { breed: breedId, customSkin: null, species: 'cat' };
@@ -3319,26 +3320,18 @@ export class KuroCatEngine {
   private getMouseButtonColors(): { left: string; right: string; middle: string } {
     const primary = this.customSkin
       ? this.customSkin.accentColor
-      : isNailongFamily(this.catBreed)
-        ? '#f5c542'
-        : this.catBreed === ROSEWATCH_ID
-          ? '#8abaff'
-          : this.catBreed === 'dafeiyu'
-            ? '#5cc8ff'
-            : this.catBreed === 'ragdoll'
-              ? '#7ac7ff'
-              : '#d4f044';
+      : isIllustratedBreed(this.catBreed)
+        ? this.dafeiyu.getSkin().accentColor
+        : this.catBreed === 'ragdoll'
+          ? '#7ac7ff'
+          : '#d4f044';
     const scroll = this.customSkin
       ? this.customSkin.accentSideColor
-      : isNailongFamily(this.catBreed)
-        ? '#9e4138'
-        : this.catBreed === ROSEWATCH_ID
-          ? '#4763a4'
-          : this.catBreed === 'dafeiyu'
-            ? '#2563eb'
-            : this.catBreed === 'ragdoll'
-              ? '#4690d8'
-              : '#92ba12';
+      : isIllustratedBreed(this.catBreed)
+        ? this.dafeiyu.getSkin().accentSideColor
+        : this.catBreed === 'ragdoll'
+          ? '#4690d8'
+          : '#92ba12';
 
     // Pick a high-contrast complementary color for RMB so Left vs Right click are unmistakable on every skin
     const isWarmAccent = /^#(f[a-f0-9][89a-c]|ff[789a-c]|e[89a-f][789a])/i.test(primary);
@@ -7498,26 +7491,18 @@ export class KuroCatEngine {
       if (press > 0.14) {
         topColor = this.customSkin
           ? this.customSkin.accentColor
-          : isNailongFamily(this.catBreed)
-            ? '#f5c542'
-            : this.catBreed === ROSEWATCH_ID
-              ? '#8abaff'
-              : this.catBreed === 'dafeiyu'
-                ? '#5cc8ff'
-                : this.catBreed === 'ragdoll'
-                  ? '#7ac7ff'
-                  : '#d2f244';
+          : isIllustratedBreed(this.catBreed)
+            ? this.dafeiyu.getSkin().accentColor
+            : this.catBreed === 'ragdoll'
+              ? '#7ac7ff'
+              : '#d2f244';
         sideColor = this.customSkin
           ? this.customSkin.accentSideColor
-          : isNailongFamily(this.catBreed)
-            ? '#9e4138'
-            : this.catBreed === ROSEWATCH_ID
-              ? '#4763a4'
-              : this.catBreed === 'dafeiyu'
-                ? '#2563eb'
-                : this.catBreed === 'ragdoll'
-                  ? '#4690d8'
-                  : '#8cb014';
+          : isIllustratedBreed(this.catBreed)
+            ? this.dafeiyu.getSkin().accentSideColor
+            : this.catBreed === 'ragdoll'
+              ? '#4690d8'
+              : '#8cb014';
       } else if (isTailSelected) {
         topColor = pickerAccentTop;
         sideColor = pickerAccentSide;
@@ -7606,10 +7591,16 @@ export class KuroCatEngine {
       }
     };
 
-    const pickerAccentTop =
-      isNailongFamily(this.catBreed) ? '#f5c542' : this.catBreed === ROSEWATCH_ID ? '#8abaff' : this.catBreed === 'dafeiyu' ? '#5cc8ff' : this.catBreed === 'ragdoll' ? '#7ac7ff' : '#c8f538';
-    const pickerAccentSide =
-      isNailongFamily(this.catBreed) ? '#9e4138' : this.catBreed === ROSEWATCH_ID ? '#4763a4' : this.catBreed === 'dafeiyu' ? '#2563eb' : this.catBreed === 'ragdoll' ? '#4690d8' : '#8cb014';
+    const pickerAccentTop = isIllustratedBreed(this.catBreed)
+      ? this.dafeiyu.getSkin().accentColor
+      : this.catBreed === 'ragdoll'
+        ? '#7ac7ff'
+        : '#c8f538';
+    const pickerAccentSide = isIllustratedBreed(this.catBreed)
+      ? this.dafeiyu.getSkin().accentSideColor
+      : this.catBreed === 'ragdoll'
+        ? '#4690d8'
+        : '#8cb014';
 
     if (!this.tailPickerActive) {
       // Cache the entire static keyboard (chassis + Gaussian shadowBlur + all 65/108 unpressed keycaps & legends)

@@ -13,8 +13,8 @@ const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
 const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
-/// Upstream SemVer (`5.1.7`) + fork revision suffix (`.1`, `.2`, `.3`, `.4`, ...).
-pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".4");
+/// Upstream SemVer (`5.1.7`) + fork revision suffix (`.1`, `.2`, `.3`, `.4`, `.5`, ...).
+pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".5");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 

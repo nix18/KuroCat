@@ -1741,12 +1741,14 @@ fn character_adapter_skill_payload() -> Value {
         "uri": CHARACTER_ADAPTER_SKILL_URI,
         "repoPath": "skills/kurocat-character-adapter/SKILL.md",
         "summary": "End-to-end methodology for adapting a new custom 2.5D illustrated character (anime, plush, mascot) or parametric cat breed into KuroCat.",
-        "standingExamples": ["rosewatch", "nailong", "nailong_classic"],
+        "standingExamples": ["dafeiyu", "rosewatch", "nailong", "nailong_classic", "doubao", "gpt", "gemini", "gugugaga", "grok", "qwen", "kimi", "glm", "minimax"],
         "keyFiles": [
             "skills/kurocat-character-adapter/SKILL.md",
-            "src/springPhysics.ts",
-            "src/rosewatchRenderer.ts",
-            "src/nailongRenderer.ts",
+            "src/dafeiyuRenderer.ts",
+            "src/dafeiyuSkins.ts",
+            "src/dafeiyuAiSkins.ts",
+            "src/dafeiyuTails.ts",
+            "src/dafeiyuAiTails.ts",
             "src/catSkins.ts",
             "src/catEngine.ts",
             "src/agentCompanion.ts",
@@ -2175,7 +2177,7 @@ fn execute_tool(
             let nt_opt = args.get("nameTagText").and_then(|v| v.as_str());
             let nm_opt = args.get("nameTagMaterial").and_then(|v| v.as_str());
             if (nt_opt.is_some() || nm_opt.is_some())
-                && !matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong" | "nailong_classic")
+                && !crate::cats::is_illustrated_breed(&s.cat_breed)
             {
                 let breed_id = s.cat_breed.clone();
                 let eff_locale = crate::i18n::effective_locale(&s.language);

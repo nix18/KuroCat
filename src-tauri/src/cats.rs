@@ -577,7 +577,127 @@ pub fn builtin_cats() -> Vec<CatSkinConfig> {
             accent_side_color: Some("#c98a14".to_string()),
             ..Default::default()
         },
+        CatSkinConfig {
+            id: "doubao".to_string(),
+            name: "豆包·经典原版".to_string(),
+            emoji: Some("🧣".to_string()),
+            builtin: true,
+            fur_color: "#d9282f".to_string(),
+            eye_color_top: "#522814".to_string(),
+            accent_color: Some("#ef4444".to_string()),
+            accent_side_color: Some("#991b1b".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "gpt".to_string(),
+            name: "GPT·白龙娘".to_string(),
+            emoji: Some("🐉".to_string()),
+            builtin: true,
+            fur_color: "#eef0fa".to_string(),
+            eye_color_top: "#8e88cc".to_string(),
+            accent_color: Some("#b8c4ff".to_string()),
+            accent_side_color: Some("#6474b8".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "gemini".to_string(),
+            name: "Gemini·星光偶像".to_string(),
+            emoji: Some("✨".to_string()),
+            builtin: true,
+            fur_color: "#8c6ef2".to_string(),
+            eye_color_top: "#e84086".to_string(),
+            right_eye_color_top: Some("#ebb022".to_string()),
+            accent_color: Some("#c084fc".to_string()),
+            accent_side_color: Some("#6d28d9".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "gugugaga".to_string(),
+            name: "咕咕嘎嘎".to_string(),
+            emoji: Some("🐧".to_string()),
+            builtin: true,
+            fur_color: "#434a5e".to_string(),
+            eye_color_top: "#589cc4".to_string(),
+            accent_color: Some("#fbbf24".to_string()),
+            accent_side_color: Some("#475569".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "grok".to_string(),
+            name: "Grok·哥特双马尾".to_string(),
+            emoji: Some("🦇".to_string()),
+            builtin: true,
+            fur_color: "#261e2e".to_string(),
+            eye_color_top: "#3c8cf0".to_string(),
+            accent_color: Some("#f43f5e".to_string()),
+            accent_side_color: Some("#9f1239".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "qwen".to_string(),
+            name: "Qwen·青紫华裳".to_string(),
+            emoji: Some("🎐".to_string()),
+            builtin: true,
+            fur_color: "#6878dc".to_string(),
+            eye_color_top: "#9c7ef0".to_string(),
+            accent_color: Some("#818cf8".to_string()),
+            accent_side_color: Some("#4338ca".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "kimi".to_string(),
+            name: "Kimi·月相少女".to_string(),
+            emoji: Some("🌙".to_string()),
+            builtin: true,
+            fur_color: "#3e4e98".to_string(),
+            eye_color_top: "#8898e6".to_string(),
+            accent_color: Some("#a5b4fc".to_string()),
+            accent_side_color: Some("#3730a3".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "glm".to_string(),
+            name: "GLM·智谱狐娘".to_string(),
+            emoji: Some("🦊".to_string()),
+            builtin: true,
+            fur_color: "#1e2438".to_string(),
+            eye_color_top: "#587eb8".to_string(),
+            accent_color: Some("#60a5fa".to_string()),
+            accent_side_color: Some("#1e3a8a".to_string()),
+            ..Default::default()
+        },
+        CatSkinConfig {
+            id: "minimax".to_string(),
+            name: "MiniMax·海螺娘".to_string(),
+            emoji: Some("🐚".to_string()),
+            builtin: true,
+            fur_color: "#f5886c".to_string(),
+            eye_color_top: "#ec6c44".to_string(),
+            accent_color: Some("#fb923c".to_string()),
+            accent_side_color: Some("#e11d48".to_string()),
+            ..Default::default()
+        },
     ]
+}
+
+/// Returns true for all 13 built-in HD DaFeiYu-template illustrated chibi companions.
+pub fn is_illustrated_breed(id: &str) -> bool {
+    matches!(
+        id,
+        "dafeiyu"
+            | "rosewatch"
+            | "nailong"
+            | "nailong_classic"
+            | "doubao"
+            | "gpt"
+            | "gemini"
+            | "gugugaga"
+            | "grok"
+            | "qwen"
+            | "kimi"
+            | "glm"
+            | "minimax"
+    )
 }
 
 pub fn load_custom_cats() -> Vec<CatSkinConfig> {

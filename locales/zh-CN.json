@@ -197,7 +197,17 @@
     "siamese": "暹罗猫",
     "dafeiyu": "🐳 大肥鱼",
     "rosewatch": "铃兰·时光花园",
-    "nailong": "🎩 奶龙·疯帽子"
+    "nailong": "🎩 奶龙·疯帽子",
+    "nailong_classic": "奶龙·经典原版",
+    "doubao": "豆包·经典原版",
+    "gpt": "GPT·白龙娘",
+    "gemini": "Gemini·星光偶像",
+    "gugugaga": "咕咕嘎嘎",
+    "grok": "Grok·哥特双马尾",
+    "qwen": "Qwen·青紫华裳",
+    "kimi": "Kimi·月相少女",
+    "glm": "GLM·智谱狐娘",
+    "minimax": "MiniMax·海螺娘"
   },
   "toast": {
     "checking": "🔍 正在检查新版本...",

@@ -708,13 +708,13 @@ export class DaFeiYuRenderer {
     if (alpha <= 0.02) return;
 
     const skin = this.getSkin();
-    const { palette } = skin.eyes;
     const eyes = [skin.eyes.left, skin.eyes.right];
 
     ctx.save();
     ctx.globalAlpha = alpha;
 
     for (const e of eyes) {
+      const palette = e.side === 1 && skin.eyes.rightPalette ? skin.eyes.rightPalette : skin.eyes.palette;
       ctx.save();
       this.traceClosedSpline(ctx, e.pts);
       ctx.clip();

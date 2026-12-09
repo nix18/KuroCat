@@ -49,15 +49,40 @@ export interface CatContourResolved {
 export const ROSEWATCH_ID = 'rosewatch';
 export const NAILONG_ID = 'nailong';
 export const NAILONG_CLASSIC_ID = 'nailong_classic';
+export const DOUBAO_ID = 'doubao';
+export const GPT_ID = 'gpt';
+export const GEMINI_ID = 'gemini';
+export const GUGUGAGA_ID = 'gugugaga';
+export const GROK_ID = 'grok';
+export const QWEN_ID = 'qwen';
+export const KIMI_ID = 'kimi';
+export const GLM_ID = 'glm';
+export const MINIMAX_ID = 'minimax';
+
+export const ILLUSTRATED_BREED_IDS: ReadonlySet<string> = new Set([
+  'dafeiyu',
+  ROSEWATCH_ID,
+  NAILONG_ID,
+  NAILONG_CLASSIC_ID,
+  DOUBAO_ID,
+  GPT_ID,
+  GEMINI_ID,
+  GUGUGAGA_ID,
+  GROK_ID,
+  QWEN_ID,
+  KIMI_ID,
+  GLM_ID,
+  MINIMAX_ID,
+]);
 
 /** True for both Nailong outfits (Mad Hatter and the clothes-free classic). */
 export function isNailongFamily(id?: string): id is typeof NAILONG_ID | typeof NAILONG_CLASSIC_ID {
   return id === NAILONG_ID || id === NAILONG_CLASSIC_ID;
 }
 
-/** True for all 4 HD DaFeiYu-template chibi companions (big head + animated third-hand tail). */
+/** True for all 13 HD DaFeiYu-template chibi companions (big head + animated third-hand tail). */
 export function isIllustratedBreed(id?: string): boolean {
-  return id === 'dafeiyu' || id === ROSEWATCH_ID || isNailongFamily(id);
+  return Boolean(id && ILLUSTRATED_BREED_IDS.has(id));
 }
 
 export interface CatSkinConfig {
@@ -432,5 +457,96 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     eyeColorTop: '#33b85b',
     accentColor: '#f5c542',
     accentSideColor: '#c98a14',
+  },
+  {
+    id: DOUBAO_ID,
+    name: '豆包·经典原版',
+    emoji: '🧣',
+    builtin: true,
+    furColor: '#d9282f',
+    eyeColorTop: '#522814',
+    accentColor: '#ef4444',
+    accentSideColor: '#991b1b',
+  },
+  {
+    id: GPT_ID,
+    name: 'GPT·白龙娘',
+    emoji: '🐉',
+    builtin: true,
+    furColor: '#eef0fa',
+    eyeColorTop: '#8e88cc',
+    accentColor: '#b8c4ff',
+    accentSideColor: '#6474b8',
+  },
+  {
+    id: GEMINI_ID,
+    name: 'Gemini·星光偶像',
+    emoji: '✨',
+    builtin: true,
+    furColor: '#8c6ef2',
+    eyeColorTop: '#e84086',
+    rightEyeColorTop: '#ebb022',
+    accentColor: '#c084fc',
+    accentSideColor: '#6d28d9',
+  },
+  {
+    id: GUGUGAGA_ID,
+    name: '咕咕嘎嘎',
+    emoji: '🐧',
+    builtin: true,
+    furColor: '#434a5e',
+    eyeColorTop: '#589cc4',
+    accentColor: '#fbbf24',
+    accentSideColor: '#475569',
+  },
+  {
+    id: GROK_ID,
+    name: 'Grok·哥特双马尾',
+    emoji: '🦇',
+    builtin: true,
+    furColor: '#261e2e',
+    eyeColorTop: '#3c8cf0',
+    accentColor: '#f43f5e',
+    accentSideColor: '#9f1239',
+  },
+  {
+    id: QWEN_ID,
+    name: 'Qwen·青紫华裳',
+    emoji: '🎐',
+    builtin: true,
+    furColor: '#6878dc',
+    eyeColorTop: '#9c7ef0',
+    accentColor: '#818cf8',
+    accentSideColor: '#4338ca',
+  },
+  {
+    id: KIMI_ID,
+    name: 'Kimi·月相少女',
+    emoji: '🌙',
+    builtin: true,
+    furColor: '#3e4e98',
+    eyeColorTop: '#8898e6',
+    accentColor: '#a5b4fc',
+    accentSideColor: '#3730a3',
+  },
+  {
+    id: GLM_ID,
+    name: 'GLM·智谱狐娘',
+    emoji: '🦊',
+    builtin: true,
+    furColor: '#1e2438',
+    eyeColorTop: '#587eb8',
+    accentColor: '#60a5fa',
+    accentSideColor: '#1e3a8a',
+  },
+  {
+    id: MINIMAX_ID,
+    name: 'MiniMax·海螺娘',
+    emoji: '🐚',
+    builtin: true,
+    furColor: '#f5886c',
+    eyeColorTop: '#ec6c44',
+    accentColor: '#fb923c',
+    accentSideColor: '#e11d48',
   },
 ];

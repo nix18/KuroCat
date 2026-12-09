@@ -20,8 +20,9 @@ import classicHappyUrl from './assets/nailong/classic_happy.webp';
 
 export { drawChibiTail, type ChibiTailKind } from './dafeiyuTails';
 import type { ChibiTailKind } from './dafeiyuTails';
+import { AI_CHIBI_SKINS, type AiChibiCompanionId } from './dafeiyuAiSkins';
 
-export type ChibiCompanionId = 'dafeiyu' | 'rosewatch' | 'nailong' | 'nailong_classic';
+export type ChibiCompanionId = 'dafeiyu' | 'rosewatch' | 'nailong' | 'nailong_classic' | AiChibiCompanionId;
 
 export interface ChibiEyeSocket {
   side: -1 | 1;
@@ -82,18 +83,22 @@ export interface ChibiSkinProfile {
     left: ChibiEyeSocket;
     right: ChibiEyeSocket;
     palette: ChibiEyePalette;
+    /** Optional right-eye palette override for heterochromia characters (e.g. Gemini pink/gold eyes). */
+    rightPalette?: ChibiEyePalette;
   };
   bangs: ChibiBangsSpec | null;
   arm: ChibiArmPalette;
   tailKind: ChibiTailKind;
   fx: { rippleColor: string; heartEmoji: string; dropEmoji: string };
+  accentColor: string;
+  accentSideColor: string;
   privacyLabel: string;
 }
 
 export function resolveChibiCompanionId(breedId?: string): ChibiCompanionId {
-  if (breedId === 'rosewatch') return 'rosewatch';
-  if (breedId === 'nailong') return 'nailong';
-  if (breedId === 'nailong_classic') return 'nailong_classic';
+  if (breedId && Object.prototype.hasOwnProperty.call(CHIBI_SKINS, breedId)) {
+    return breedId as ChibiCompanionId;
+  }
   return 'dafeiyu';
 }
 
@@ -187,6 +192,8 @@ export const CHIBI_SKINS: Record<ChibiCompanionId, ChibiSkinProfile> = {
     },
     tailKind: 'whale',
     fx: { rippleColor: '#67d8ff', heartEmoji: '💙', dropEmoji: '💧' },
+    accentColor: '#5cc8ff',
+    accentSideColor: '#2563eb',
     privacyLabel: '🔒 非礼勿视 · 已隐藏按键',
   },
 
@@ -206,7 +213,7 @@ export const CHIBI_SKINS: Record<ChibiCompanionId, ChibiSkinProfile> = {
       shR: [0.582, 0.634],
       privacyEyeL: [0.394, 0.456],
       privacyEyeR: [0.606, 0.456],
-      tailRoot: [0.568, 0.752],
+      tailRoot: [0.592, 0.764],
     },
     eyes: {
       left: {
@@ -266,8 +273,10 @@ export const CHIBI_SKINS: Record<ChibiCompanionId, ChibiSkinProfile> = {
       handOutline: '#4e3026',
       handShade: 'rgba(235, 168, 152, 0.24)',
     },
-    tailKind: 'fluffy_plush',
+    tailKind: 'lace_ribbon',
     fx: { rippleColor: '#f5be78', heartEmoji: '💛', dropEmoji: '✨' },
+    accentColor: '#8abaff',
+    accentSideColor: '#4763a4',
     privacyLabel: '🔒 非礼勿视 · 已隐藏按键',
   },
 
@@ -329,6 +338,8 @@ export const CHIBI_SKINS: Record<ChibiCompanionId, ChibiSkinProfile> = {
     },
     tailKind: 'dino_plush',
     fx: { rippleColor: '#ffd24a', heartEmoji: '💛', dropEmoji: '⭐' },
+    accentColor: '#f5c542',
+    accentSideColor: '#9e4138',
     privacyLabel: '🔒 非礼勿视 · 已隐藏按键',
   },
 
@@ -386,6 +397,10 @@ export const CHIBI_SKINS: Record<ChibiCompanionId, ChibiSkinProfile> = {
     },
     tailKind: 'dino_plush',
     fx: { rippleColor: '#ffd24a', heartEmoji: '💛', dropEmoji: '⭐' },
+    accentColor: '#f5c542',
+    accentSideColor: '#c98a14',
     privacyLabel: '🔒 非礼勿视 · 已隐藏按键',
   },
+
+  ...AI_CHIBI_SKINS,
 };

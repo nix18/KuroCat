@@ -1,6 +1,8 @@
-export type ChibiTailKind = 'whale' | 'fluffy_plush' | 'dino_plush';
+import { drawAiChibiTail, type AiChibiTailKind } from './dafeiyuAiTails';
 
-interface TailSpinePoint {
+export type ChibiTailKind = 'whale' | 'lace_ribbon' | 'dino_plush' | AiChibiTailKind;
+
+export interface TailSpinePoint {
   x: number;
   y: number;
   nx: number;
@@ -9,7 +11,7 @@ interface TailSpinePoint {
   r: number;
 }
 
-function sampleTailSpine(
+export function sampleTailSpine(
   rootX: number,
   rootY: number,
   tipX: number,
@@ -47,7 +49,7 @@ function sampleTailSpine(
   return { pts, ctrlX, ctrlY };
 }
 
-function strokeTailEdges(
+export function strokeTailEdges(
   ctx: CanvasRenderingContext2D,
   pts: TailSpinePoint[],
   startIdx: number,
@@ -69,7 +71,7 @@ function strokeTailEdges(
   }
 }
 
-function fillTailRibbon(
+export function fillTailRibbon(
   ctx: CanvasRenderingContext2D,
   pts: TailSpinePoint[],
   startIdx: number,
@@ -89,6 +91,60 @@ function fillTailRibbon(
   ctx.closePath();
   ctx.fillStyle = fill;
   ctx.fill();
+}
+
+function drawBlueGoldBow(ctx: CanvasRenderingContext2D, scale: number): void {
+  ctx.save();
+  ctx.scale(scale, scale);
+  // Subtle creamy-white lace backing behind bow loops
+  ctx.fillStyle = '#fdf7ea';
+  ctx.strokeStyle = '#9c8262';
+  ctx.lineWidth = 1.2;
+  for (const side of [-1, 1] as const) {
+    ctx.beginPath();
+    ctx.ellipse(side * 9.2, 0.4, 8.6, 5.4, side * 0.24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  // Royal-blue velvet loops trimmed in antique gold
+  const loopGrad = ctx.createLinearGradient(-14, -6, 14, 6);
+  loopGrad.addColorStop(0, '#1d3c7c');
+  loopGrad.addColorStop(0.5, '#2e5eb5');
+  loopGrad.addColorStop(1, '#1d3c7c');
+  ctx.fillStyle = loopGrad;
+  ctx.strokeStyle = '#23182a';
+  ctx.lineWidth = 1.8;
+  for (const side of [-1, 1] as const) {
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(side * 5, -9.2, side * 16.5, -7.8, side * 15.2, 0.2);
+    ctx.bezierCurveTo(side * 16.2, 7.6, side * 5, 8.8, 0, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Gold filigree highlight fold inside loop
+    ctx.strokeStyle = '#f2d280';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(side * 3.5, -1.6);
+    ctx.quadraticCurveTo(side * 9.5, -4.4, side * 12.6, -0.5);
+    ctx.stroke();
+    ctx.strokeStyle = '#23182a';
+    ctx.lineWidth = 1.8;
+  }
+  // Antique-gold jeweled center clasp
+  ctx.fillStyle = '#f3d17a';
+  ctx.strokeStyle = '#4a3118';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 4.0, 3.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fff9df';
+  ctx.beginPath();
+  ctx.arc(-1.1, -1.1, 1.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }
 
 export function drawChibiTail(
@@ -111,6 +167,12 @@ export function drawChibiTail(
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  if (kind !== 'whale' && kind !== 'lace_ribbon' && kind !== 'dino_plush') {
+    drawAiChibiTail(ctx, kind, rootX, rootY, tipX, tipY, slapPhase, wagAngle, squash, logicalW, layer);
+    ctx.restore();
+    return;
+  }
 
   if (kind === 'whale') {
     const { pts, ctrlX, ctrlY } = sampleTailSpine(
@@ -187,114 +249,130 @@ export function drawChibiTail(
     return;
   }
 
-  if (kind === 'fluffy_plush') {
+  if (kind === 'lace_ribbon') {
     const { pts, ctrlX, ctrlY } = sampleTailSpine(
       rootX, rootY, tipX, tipY, slapPhase, logicalW, steps,
-      (t) => 7.5 + Math.sin(Math.min(1, t / 0.98) * Math.PI * 0.86) * 8.6,
-      0.98,
+      (t) => 7.8 + Math.sin(t * Math.PI * 0.92) * 2.6,
+      0.97,
     );
     if (layer === 'front' && slapPhase > 0.25) {
-      ctx.fillStyle = 'rgba(84, 52, 34, 0.20)';
+      ctx.fillStyle = 'rgba(28, 52, 112, 0.22)';
       ctx.beginPath();
-      ctx.ellipse(tipX, tipY + 6, 20, 12, 0, 0, Math.PI * 2);
+      ctx.ellipse(tipX, tipY + 6, 20, 11, 0, 0, Math.PI * 2);
       ctx.fill();
+    }
+    const laceStart = Math.max(1, startIdx);
+    ctx.fillStyle = '#fdf7ea';
+    ctx.strokeStyle = '#9c8364';
+    ctx.lineWidth = 1.4;
+    for (const sgn of [-1, 1] as const) {
+      for (let i = laceStart; i < pts.length; i++) {
+        const p = pts[i];
+        ctx.beginPath();
+        ctx.arc(p.x + p.nx * (p.r + 1.8) * sgn, p.y + p.ny * (p.r + 1.8) * sgn, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
     }
     const grad = ctx.createLinearGradient(rootX, rootY, tipX, tipY);
-    grad.addColorStop(0, '#6c422c');
-    grad.addColorStop(0.36, '#9e6844');
-    grad.addColorStop(0.72, '#d4a171');
-    grad.addColorStop(1, '#faf0dc');
+    grad.addColorStop(0, '#162c63');
+    grad.addColorStop(0.38, '#234a96');
+    grad.addColorStop(0.76, '#396dc6');
+    grad.addColorStop(1, '#558ce0');
     fillTailRibbon(ctx, pts, startIdx, grad);
-    strokeTailEdges(ctx, pts, startIdx, '#4a2c20', 2.4);
-
-    // Warm fur highlight ribbon along upper curve (-normal = upper side when sweeping right)
-    const hlStart = Math.max(2, startIdx);
-    ctx.strokeStyle = 'rgba(255, 240, 212, 0.52)';
-    ctx.lineWidth = 3.2;
+    strokeTailEdges(ctx, pts, startIdx, '#241b2c', 2.0);
+    const hlStart = Math.max(1, startIdx);
+    ctx.strokeStyle = '#f2d382';
+    ctx.lineWidth = 1.65;
+    for (const frac of [-0.64, 0.64]) {
+      ctx.beginPath();
+      for (let i = hlStart; i < pts.length; i++) {
+        const gx = pts[i].x + pts[i].nx * (pts[i].r * frac);
+        const gy = pts[i].y + pts[i].ny * (pts[i].r * frac);
+        if (i === hlStart) ctx.moveTo(gx, gy);
+        else ctx.lineTo(gx, gy);
+      }
+      ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(182, 218, 255, 0.42)';
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
     for (let i = hlStart; i < pts.length; i++) {
-      const hx = pts[i].x - pts[i].nx * (pts[i].r * 0.36);
-      const hy = pts[i].y - pts[i].ny * (pts[i].r * 0.36);
-      if (i === hlStart) ctx.moveTo(hx, hy);
-      else ctx.lineTo(hx, hy);
+      const sx = pts[i].x - pts[i].nx * (pts[i].r * 0.22);
+      const sy = pts[i].y - pts[i].ny * (pts[i].r * 0.22);
+      if (i === hlStart) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
     }
     ctx.stroke();
-
-    if (layer === 'back' && pts.length > 3) {
-      const bPt = pts[2];
+    if (layer === 'back' && pts.length > 4) {
+      const bp = pts[3];
+      const next = pts[4];
       ctx.save();
-      ctx.translate(bPt.x, bPt.y);
-      ctx.fillStyle = '#254a8d';
-      ctx.strokeStyle = '#3b241d';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.ellipse(-6, -5, 6.2, 3.6, -0.5, 0, Math.PI * 2);
-      ctx.ellipse(6, -4, 6.2, 3.6, 0.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#f0ca78';
-      ctx.beginPath();
-      ctx.arc(0, -4.5, 2.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      ctx.translate(bp.x, bp.y - 3);
+      ctx.rotate(Math.atan2(next.y - bp.y, next.x - bp.x) * 0.35);
+      drawBlueGoldBow(ctx, 1.08);
       ctx.restore();
     }
-
     if (drawTip) {
       const tipAng = Math.atan2(tipY - ctrlY, tipX - ctrlX) + wagAngle;
       ctx.save();
       ctx.translate(tipX, tipY);
       ctx.rotate(tipAng);
       const sm = 1.05 + slapPhase * 0.10;
-      ctx.scale(sm * (1 + squash * 0.16), sm * (1 - squash * 0.10));
-
-      const tipGrad = ctx.createLinearGradient(-16, 0, 22, 0);
-      tipGrad.addColorStop(0, '#d4a171');
-      tipGrad.addColorStop(0.28, '#f5e1c0');
-      tipGrad.addColorStop(0.68, '#fff7e6');
-      tipGrad.addColorStop(1, '#fffdf5');
-      ctx.fillStyle = tipGrad;
+      ctx.scale(sm * (1 + squash * 0.15), sm * (1 - squash * 0.10));
+      ctx.fillStyle = '#fdf7ea';
+      ctx.strokeStyle = '#9c8364';
+      ctx.lineWidth = 1.3;
+      for (const sy of [-10.8, 10.8]) {
+        for (const sx of [-4, 2, 8, 14]) {
+          ctx.beginPath();
+          ctx.arc(sx, sy * (0.94 + (sx + 4) * 0.014), 3.3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      const tg = ctx.createLinearGradient(-13, 0, 22, 0);
+      tg.addColorStop(0, '#2c58ad');
+      tg.addColorStop(0.55, '#467dd4');
+      tg.addColorStop(1, '#689ee8');
+      ctx.fillStyle = tg;
       ctx.beginPath();
-      ctx.moveTo(-16, -10.5);
-      ctx.bezierCurveTo(-4, -15.5, 12, -13, 22, -2);
-      ctx.quadraticCurveTo(18, 2, 23, 5);
-      ctx.bezierCurveTo(12, 15, -4, 15.5, -16, 10.5);
+      ctx.moveTo(-13, -8.8);
+      ctx.lineTo(19, -12.8);
+      ctx.lineTo(9.5, 0);
+      ctx.lineTo(19, 12.8);
+      ctx.lineTo(-13, 8.8);
       ctx.closePath();
       ctx.fill();
-
-      // Soft cream fur tuft zig-zag blending seamlessly over the caramel tail body (NO hard dark back seam!)
-      ctx.fillStyle = '#fff5e0';
+      ctx.strokeStyle = '#f2d382';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(-11, -10);
-      ctx.lineTo(-4, -5);
-      ctx.lineTo(-10, -1);
-      ctx.lineTo(-3, 3);
-      ctx.lineTo(-11, 9.5);
-      ctx.lineTo(2, 10);
-      ctx.lineTo(2, -10);
-      ctx.closePath();
-      ctx.fill();
-
-      // Stroke ONLY the outer perimeter of the fluffy tip (open on the -X root side so it merges invisibly!)
-      ctx.strokeStyle = '#4a2c20';
-      ctx.lineWidth = 2.3;
-      ctx.beginPath();
-      ctx.moveTo(-13, -11);
-      ctx.bezierCurveTo(-3, -15.5, 12, -13, 22, -2);
-      ctx.quadraticCurveTo(18, 2, 23, 5);
-      ctx.bezierCurveTo(12, 15, -3, 15.5, -13, 11);
+      ctx.moveTo(-10, -6.2);
+      ctx.lineTo(14.5, -9.2);
+      ctx.moveTo(-10, 6.2);
+      ctx.lineTo(14.5, 9.2);
       ctx.stroke();
-
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.strokeStyle = '#241b2c';
+      ctx.lineWidth = 2.0;
       ctx.beginPath();
-      ctx.ellipse(4, -5, 5.4, 2.3, -0.18, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(-9, -9.0);
+      ctx.lineTo(19, -12.8);
+      ctx.lineTo(9.5, 0);
+      ctx.lineTo(19, 12.8);
+      ctx.lineTo(-9, 9.0);
+      ctx.stroke();
+      ctx.save();
+      ctx.translate(-1, 0);
+      ctx.rotate(Math.PI * 0.5);
+      drawBlueGoldBow(ctx, 0.80);
+      ctx.restore();
       ctx.restore();
     }
     ctx.restore();
     return;
   }
 
+  // 'dino_plush' (Nailong Mad Hatter & Classic)
   const { pts, ctrlX, ctrlY } = sampleTailSpine(
     rootX, rootY, tipX, tipY, slapPhase, logicalW, steps,
     (t) => 14.0 * (1 - t * 0.52) + Math.sin(t * Math.PI) * 1.8,
@@ -307,18 +385,14 @@ export function drawChibiTail(
     ctx.fill();
   }
 
-  // Note: for a curve sweeping right-and-up, (nx, ny) = (-ty, tx) points DOWNWARD (belly side),
-  // so -normal points UPWARD along the visible top dorsal spine!
   for (const idx of [3, 6, 9, 12]) {
     if (idx < startIdx || idx >= pts.length - 1) continue;
     const p = pts[idx];
     const next = pts[idx + 1];
     const ang = Math.atan2(next.y - p.y, next.x - p.x);
     const bumpR = Math.max(3.8, p.r * 0.44);
-    const bx = p.x - p.nx * (p.r * 0.88);
-    const by = p.y - p.ny * (p.r * 0.88);
     ctx.save();
-    ctx.translate(bx, by);
+    ctx.translate(p.x - p.nx * (p.r * 0.88), p.y - p.ny * (p.r * 0.88));
     ctx.rotate(ang);
     ctx.fillStyle = '#e89226';
     ctx.strokeStyle = '#5a361a';
@@ -336,7 +410,6 @@ export function drawChibiTail(
   dinoGrad.addColorStop(1, '#fae06c');
   fillTailRibbon(ctx, pts, startIdx, dinoGrad);
 
-  // Cream-ivory plush underbelly stripe hugging the LOWER (+normal) curve
   const bellyStart = Math.max(1, startIdx);
   ctx.strokeStyle = '#fff3cf';
   ctx.lineWidth = 4.6;
@@ -351,7 +424,6 @@ export function drawChibiTail(
 
   strokeTailEdges(ctx, pts, startIdx, '#5a361a', 2.4);
 
-  // Soft sunny top highlight along UPPER (-normal) curve
   const hlStart = Math.max(2, startIdx);
   ctx.strokeStyle = 'rgba(255, 250, 210, 0.58)';
   ctx.lineWidth = 2.6;
@@ -384,7 +456,6 @@ export function drawChibiTail(
     ctx.closePath();
     ctx.fill();
 
-    // Open-back outer stroke so the dino tip blends seamlessly with ZERO cross-line!
     ctx.strokeStyle = '#5a361a';
     ctx.lineWidth = 2.4;
     ctx.beginPath();

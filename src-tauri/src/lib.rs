@@ -2306,7 +2306,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     let state = app.state::<AppState>();
     let resolved_flavor = {
         let mut s = state.settings.lock().unwrap();
-        if matches!(s.cat_breed.as_str(), "dafeiyu" | "rosewatch" | "nailong" | "nailong_classic") {
+        if cats::is_illustrated_breed(&s.cat_breed) {
             state.treat_active.store(false, Ordering::Relaxed);
             return;
         }
@@ -5790,22 +5790,6 @@ fn is_over_interactive_silhouette(rx: f64, ry: f64, layout: &str, peek_edge: &st
     (over_cat || over_tail || over_desk, over_cat)
 }
 
-fn rosewatch_silhouette(rx: f64, ry: f64, layout: &str) -> (bool, bool) {
-    let (width, height) = base_dimensions(layout);
-    let x = (rx - 0.5) * width;
-    let y = ry * height;
-    let oval = |cx: f64, cy: f64, w: f64, h: f64| {
-        ((x - cx) / w).powi(2) + ((y - cy) / h).powi(2) <= 1.0
-    };
-    // A broad desktop envelope lets the renderer resolve the moving arms, head and feet precisely.
-    let over_pet = oval(0.0, 78.0, 77.0, 80.0)
-        || oval(0.0, 178.0, 128.0, 109.0)
-        || oval(0.0, 280.0, 141.0, 96.0)
-        || oval(0.0, 359.0, 94.0, 73.0);
-    let over_gear = oval(-15.0, 224.0, 107.0, 35.0);
-    (over_pet || over_gear, over_pet)
-}
-
 #[cfg(any(not(target_os = "linux"), test))]
 fn tail_picker_captures_cursor(
     bounds: Option<TailPickerBounds>,
@@ -6367,22 +6351,20 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_rosewatch, is_2d_stage) = {
+            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
                     "98" => "98",
                     _ => "65",
                 };
-                let is_standing = matches!(s.cat_breed.as_str(), "rosewatch" | "nailong" | "nailong_classic");
-                let use_2d = is_win7_ulw || s.render_mode == "2d" || s.cat_breed == "dafeiyu" || is_standing;
+                let use_2d = is_win7_ulw || s.render_mode == "2d" || cats::is_illustrated_breed(&s.cat_breed);
                 (
                     s.click_through_locked,
                     s.always_on_top,
                     s.yield_on_fullscreen,
                     layout,
                     s.scale.clamp(0.20, 1.50),
-                    is_standing,
                     use_2d,
                 )
             };
@@ -6675,8 +6657,6 @@ fn start_hit_test_loop(
                 } else {
                     (false, false)
                 }
-            } else if inside_pet && is_rosewatch {
-                rosewatch_silhouette(pet_rx, pet_ry, layout_str)
             } else if inside_pet {
                 is_over_interactive_silhouette(pet_rx, pet_ry, layout_str, &cur_peek)
             } else {

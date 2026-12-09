@@ -1,5 +1,16 @@
 import { catAudio } from './audio';
-import { isIllustratedBreed, NAILONG_ID } from './catSkins';
+import {
+  DOUBAO_ID,
+  GEMINI_ID,
+  GLM_ID,
+  GPT_ID,
+  GROK_ID,
+  isIllustratedBreed,
+  KIMI_ID,
+  MINIMAX_ID,
+  NAILONG_ID,
+  QWEN_ID,
+} from './catSkins';
 
 export type AgentStatusKind = 'working' | 'thinking' | 'waiting' | 'done' | 'error' | 'idle';
 export type AgentActionKind =
@@ -125,6 +136,15 @@ export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBu
   const topMargin = 6;
   const isChibi = isIllustratedBreed(input.catBreed);
   const isTallHatChibi = input.catBreed === NAILONG_ID;
+  const isTallCrownChibi =
+    input.catBreed === DOUBAO_ID ||
+    input.catBreed === GPT_ID ||
+    input.catBreed === GEMINI_ID ||
+    input.catBreed === GROK_ID ||
+    input.catBreed === QWEN_ID ||
+    input.catBreed === KIMI_ID ||
+    input.catBreed === GLM_ID ||
+    input.catBreed === MINIMAX_ID;
   const layout = input.keyboardLayout;
 
   const contentOffsetY =
@@ -142,6 +162,8 @@ export function computeAgentBubbleAnchor(input: AgentBubbleAnchorInput): AgentBu
     headTopFrac = isChibi ? 0.285 : 0.275;
   } else if (isTallHatChibi) {
     headTopFrac = layout === '108' ? 0.085 : layout === '98' ? 0.092 : 0.100;
+  } else if (isTallCrownChibi) {
+    headTopFrac = layout === '108' ? 0.145 : layout === '98' ? 0.155 : 0.165;
   } else if (isChibi) {
     headTopFrac = layout === '108' ? 0.195 : layout === '98' ? 0.205 : 0.215;
   } else if (input.is3D) {
