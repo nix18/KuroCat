@@ -15,4 +15,10 @@ export function prepareCastGuest(
   loadData: (name: string) => Promise<unknown>,
   nativeBody: CanvasImageSource,
   restBody?: CanvasImageSource,
-): Promise<(ctx: CanvasRenderingContext2D, seconds: number, behind?: (head: AccessoryHead) => void) => GuestState>;
+  isCancelled?: () => boolean,
+  onSourcesDone?: () => void,
+): Promise<(((ctx: CanvasRenderingContext2D, seconds: number, behind?: (head: AccessoryHead) => void) => GuestState) & {
+  dispose?: () => void;
+  pump?: (budgetMs: number) => void;
+  isComplete?: () => boolean;
+}) | null>;

@@ -1,12 +1,4 @@
-import zhCN from '../locales/zh-CN.json';
-import zhTW from '../locales/zh-TW.json';
 import enUS from '../locales/en-US.json';
-import jaJP from '../locales/ja-JP.json';
-import koKR from '../locales/ko-KR.json';
-import esES from '../locales/es-ES.json';
-import ptBR from '../locales/pt-BR.json';
-import ruRU from '../locales/ru-RU.json';
-import deDE from '../locales/de-DE.json';
 
 export type ShippedLocale =
   | 'zh-CN'
@@ -32,29 +24,36 @@ export const SHIPPED_LOCALES: readonly ShippedLocale[] = [
   'de-DE',
 ];
 
-const RAW_CATALOGS: Record<ShippedLocale, Record<string, unknown>> = {
-  'zh-CN': zhCN,
-  'zh-TW': zhTW,
-  'en-US': enUS,
-  'ja-JP': jaJP,
-  'ko-KR': koKR,
-  'es-ES': esES,
-  'pt-BR': ptBR,
-  'ru-RU': ruRU,
-  'de-DE': deDE,
+const LOCALE_LOADERS: Partial<
+  Record<ShippedLocale, () => Promise<{ default: Record<string, unknown> }>>
+> = {
+  'zh-CN': () => import('../locales/zh-CN.json'),
+  'zh-TW': () => import('../locales/zh-TW.json'),
+  'ja-JP': () => import('../locales/ja-JP.json'),
+  'ko-KR': () => import('../locales/ko-KR.json'),
+  'es-ES': () => import('../locales/es-ES.json'),
+  'pt-BR': () => import('../locales/pt-BR.json'),
+  'ru-RU': () => import('../locales/ru-RU.json'),
+  'de-DE': () => import('../locales/de-DE.json'),
 };
 
-const FLAT_CATALOGS: Record<ShippedLocale, Record<string, string>> = {
-  'zh-CN': {},
-  'zh-TW': {},
+const FLAT_CATALOGS: Partial<Record<ShippedLocale, Record<string, string>>> = {
   'en-US': {},
-  'ja-JP': {},
-  'ko-KR': {},
-  'es-ES': {},
-  'pt-BR': {},
-  'ru-RU': {},
-  'de-DE': {},
 };
+
+const inflightLoads = new Map<ShippedLocale, Promise<void>>();
+const localeLoadedListeners = new Set<(locale: ShippedLocale) => void>();
+const localeChangeListeners = new Set<(locale: ShippedLocale) => void>();
+
+function notifyLocaleChange(locale: ShippedLocale): void {
+  for (const cb of localeChangeListeners) {
+    try {
+      cb(locale);
+    } catch {
+      /* ignore listener error */
+    }
+  }
+}
 
 function flatten(prefix: string, obj: Record<string, unknown>, out: Record<string, string>): void {
   for (const [k, v] of Object.entries(obj)) {
@@ -68,8 +67,64 @@ function flatten(prefix: string, obj: Record<string, unknown>, out: Record<strin
   }
 }
 
-for (const loc of SHIPPED_LOCALES) {
-  flatten('', RAW_CATALOGS[loc], FLAT_CATALOGS[loc]);
+flatten('', enUS as Record<string, unknown>, FLAT_CATALOGS['en-US']!);
+
+function pruneInactiveCatalogs(keep: ShippedLocale): void {
+  for (const key of Object.keys(FLAT_CATALOGS) as ShippedLocale[]) {
+    if (key !== 'en-US' && key !== keep) {
+      delete FLAT_CATALOGS[key];
+    }
+  }
+}
+
+export function onLocaleLoaded(cb: (locale: ShippedLocale) => void): () => void {
+  localeLoadedListeners.add(cb);
+  return () => {
+    localeLoadedListeners.delete(cb);
+  };
+}
+
+export function onLocaleChange(cb: (locale: ShippedLocale) => void): () => void {
+  localeChangeListeners.add(cb);
+  return () => {
+    localeChangeListeners.delete(cb);
+  };
+}
+
+export function ensureLocaleLoaded(locale: ShippedLocale): Promise<void> {
+  if (FLAT_CATALOGS[locale]) {
+    pruneInactiveCatalogs(locale);
+    return Promise.resolve();
+  }
+  const existing = inflightLoads.get(locale);
+  if (existing) return existing;
+  const loader = LOCALE_LOADERS[locale];
+  if (!loader) return Promise.resolve();
+  const promise = loader()
+    .then((mod) => {
+      const flat: Record<string, string> = {};
+      flatten('', (mod.default ?? mod) as Record<string, unknown>, flat);
+      FLAT_CATALOGS[locale] = flat;
+      pruneInactiveCatalogs(activeLocale);
+      if (activeLocale === locale) {
+        for (const cb of localeLoadedListeners) {
+          try {
+            cb(locale);
+          } catch {
+            /* ignore listener error */
+          }
+        }
+        notifyLocaleChange(locale);
+      }
+    })
+    .catch(() => {
+      /* keep en-US fallback */
+    })
+    .finally(() => {
+      inflightLoads.delete(locale);
+    });
+  inflightLoads.set(locale, promise);
+  return promise;
 }
 
 function isSimplifiedChinese(normalized: string): boolean {
@@ -109,6 +164,7 @@ export function normalizeLanguageSetting(raw?: string | null): LanguageSetting {
 }
 
 let activeLocale: ShippedLocale = detectBrowserLocale();
+void ensureLocaleLoaded(activeLocale);
 
 export function isMacPlatform(): boolean {
   return typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -119,6 +175,7 @@ export function isWindowsPlatform(): boolean {
 }
 
 export function setActiveLocale(setting?: string | null, backendResolved?: string | null): ShippedLocale {
+  const prevLocale = activeLocale;
   const norm = normalizeLanguageSetting(setting);
   if (norm === 'auto') {
     activeLocale = backendResolved ? resolveLocaleTag(backendResolved) : detectBrowserLocale();
@@ -128,7 +185,20 @@ export function setActiveLocale(setting?: string | null, backendResolved?: strin
   if (typeof document !== 'undefined') {
     document.documentElement.lang = activeLocale;
   }
+  void ensureLocaleLoaded(activeLocale);
+  if (activeLocale !== prevLocale) {
+    notifyLocaleChange(activeLocale);
+  }
   return activeLocale;
+}
+
+export async function setActiveLocaleAsync(
+  setting?: string | null,
+  backendResolved?: string | null,
+): Promise<ShippedLocale> {
+  const loc = setActiveLocale(setting, backendResolved);
+  await ensureLocaleLoaded(loc);
+  return loc;
 }
 
 export function getActiveLocale(): ShippedLocale {
@@ -159,12 +229,21 @@ export function localizeBreedName(id: string, fallbackName: string, builtin?: bo
 
 export function applyDomTranslations(root: Document | HTMLElement = document): void {
   const isMac = isMacPlatform();
-  const resolveKey = (rawKey: string) =>
-    rawKey === 'menu.toggle_lock'
-      ? isMac
-        ? 'menu.toggle_lock_macos'
-        : 'menu.toggle_lock_windows'
-      : rawKey;
+  const resolveKey = (rawKey: string) => {
+    if (rawKey === 'menu.toggle_lock') {
+      return isMac ? 'menu.toggle_lock_macos' : 'menu.toggle_lock_windows';
+    }
+    if (rawKey === 'menu.hover_fade_ctrl') {
+      return isMac ? 'menu.hover_fade_ctrl_macos' : 'menu.hover_fade_ctrl_windows';
+    }
+    if (rawKey === 'menu.hover_fade_ctrl_title') {
+      return isMac ? 'menu.hover_fade_ctrl_title_macos' : 'menu.hover_fade_ctrl_title_windows';
+    }
+    if (rawKey === 'menu.hover_fade_locked_title') {
+      return isMac ? 'menu.hover_fade_locked_title_macos' : 'menu.hover_fade_locked_title_windows';
+    }
+    return rawKey;
+  };
 
   root.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
     const rawKey = el.dataset.i18n;

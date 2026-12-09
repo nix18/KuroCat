@@ -8,9 +8,7 @@ export type PetEmotionId =
   | 'curious'
   | 'wake';
 
-const PET_TAP_ZONES = ['nose', 'tail', 'head', 'chin', 'body', 'skirt', 'leftArm', 'rightArm',
-  'leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as const;
-export type PetTapZone = typeof PET_TAP_ZONES[number];
+export type PetTapZone = 'nose' | 'tail' | 'head' | 'chin' | 'body';
 
 export type PetInteractionEvent =
   | {
@@ -103,7 +101,15 @@ export function applyPetInteraction(
       target.applyRemotePet(ev.zone === 'chin' ? 'chin' : 'head', ev.petX ?? 0);
       break;
     case 'tap':
-      if (PET_TAP_ZONES.includes(ev.zone)) target.applyRemoteTap(ev.zone);
+      if (
+        ev.zone === 'nose' ||
+        ev.zone === 'tail' ||
+        ev.zone === 'head' ||
+        ev.zone === 'chin' ||
+        ev.zone === 'body'
+      ) {
+        target.applyRemoteTap(ev.zone);
+      }
       break;
     case 'drag':
       if (typeof ev.vx === 'number' || typeof ev.vy === 'number') {

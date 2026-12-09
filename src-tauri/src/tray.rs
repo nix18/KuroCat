@@ -1,6 +1,6 @@
 use crate::cats::{all_cats, CatSkinConfig};
 use crate::config::AppSettings;
-use crate::i18n::{platform_click_through_key, t, tf};
+use crate::i18n::{platform_click_through_key, platform_hover_fade_ctrl_key, t, tf};
 use crate::{
     apply_breed_and_save, apply_keyboard_layout_and_save, apply_keyboard_orientation_and_save,
     apply_scale_and_save, apply_tail_key_mode_and_save, is_pet_visible, reset_window_position,
@@ -17,6 +17,9 @@ struct TrayCheckHandles {
     feed_treat: MenuItem<Wry>,
     pause_guard: CheckMenuItem<Wry>,
     click_through: CheckMenuItem<Wry>,
+    hover_fade_off: CheckMenuItem<Wry>,
+    hover_fade_ctrl: CheckMenuItem<Wry>,
+    hover_fade_locked: CheckMenuItem<Wry>,
     key_bubbles: CheckMenuItem<Wry>,
     privacy_guard: CheckMenuItem<Wry>,
     sound_toggle: CheckMenuItem<Wry>,
@@ -36,6 +39,13 @@ struct TrayCheckHandles {
     obs_hide_pet: CheckMenuItem<Wry>,
     live_capture_toggle: CheckMenuItem<Wry>,
     live_hide_pet: CheckMenuItem<Wry>,
+    obs_anchor_center: CheckMenuItem<Wry>,
+    obs_anchor_bl: CheckMenuItem<Wry>,
+    obs_anchor_br: CheckMenuItem<Wry>,
+    obs_anchor_tl: CheckMenuItem<Wry>,
+    obs_anchor_tr: CheckMenuItem<Wry>,
+    obs_anchor_left: CheckMenuItem<Wry>,
+    obs_anchor_right: CheckMenuItem<Wry>,
     mcp_toggle: CheckMenuItem<Wry>,
     breed_items: Vec<(String, CheckMenuItem<Wry>)>,
     scale_25: CheckMenuItem<Wry>,
@@ -60,6 +70,7 @@ struct TrayCheckHandles {
     tail_custom: CheckMenuItem<Wry>,
     tail_edge: CheckMenuItem<Wry>,
     tail_off: CheckMenuItem<Wry>,
+    fps_auto: CheckMenuItem<Wry>,
     fps_60: CheckMenuItem<Wry>,
     fps_30: CheckMenuItem<Wry>,
     lang_auto: CheckMenuItem<Wry>,
@@ -119,17 +130,32 @@ fn build_breed_submenu(
     app: &AppHandle,
     lang: &str,
     active_breed: &str,
+    hide_naiwa: bool,
 ) -> tauri::Result<(Submenu<Wry>, Vec<(String, CheckMenuItem<Wry>)>)> {
     let cats = all_cats();
+    let pinned_first_ids: std::collections::HashSet<String> = crate::wardrobe::load_wardrobe_state()
+        .imported_skins
+        .into_iter()
+        .filter(|s| s.pinned_first)
+        .map(|s| s.id)
+        .collect();
+    let mut pinned: Vec<CatSkinConfig> = Vec::new();
     let mut builtins: Vec<CatSkinConfig> = Vec::new();
     let mut customs: Vec<CatSkinConfig> = Vec::new();
     for cat in cats {
-        if cat.builtin {
+        if hide_naiwa && cat.id == "naiwa" {
+            continue;
+        }
+        if pinned_first_ids.contains(&cat.id) {
+            pinned.push(cat);
+        } else if cat.builtin {
             builtins.push(cat);
         } else {
             customs.push(cat);
         }
     }
+    pinned.extend(builtins);
+    let builtins = pinned;
 
     let mut handles: Vec<(String, CheckMenuItem<Wry>)> = Vec::new();
     let mut builtin_items: Vec<CheckMenuItem<Wry>> = Vec::with_capacity(builtins.len());
@@ -227,78 +253,91 @@ pub fn sync_checkmarks(s: &AppSettings) {
         .ok()
         .and_then(|guard| guard.clone());
     if let Some(h) = handles {
-        let _ = h.feed_treat.set_enabled(!crate::cats::is_illustrated_breed(&s.cat_breed));
-            let _ = h.click_through.set_checked(s.click_through_locked);
-            let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
-            let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
-            let _ = h.sound_toggle.set_checked(s.sound_enabled);
-            let _ = h.idle_purr_toggle.set_checked(s.idle_purr_enabled);
-            let _ = h.typing_sound_toggle.set_checked(s.typing_sound_enabled);
-            let effectively_muted = s.sound_muted || s.sound_volume <= 0.001;
-            let _ = h.sound_muted.set_checked(effectively_muted);
-            let _ = h
-                .vol_100
-                .set_checked(!effectively_muted && (s.sound_volume - 1.00).abs() < 0.02);
-            let _ = h
-                .vol_75
-                .set_checked(!effectively_muted && (s.sound_volume - 0.75).abs() < 0.02);
-            let _ = h
-                .vol_50
-                .set_checked(!effectively_muted && (s.sound_volume - 0.50).abs() < 0.02);
-            let _ = h
-                .vol_25
-                .set_checked(!effectively_muted && (s.sound_volume - 0.25).abs() < 0.02);
-            let _ = h.always_on_top.set_checked(s.always_on_top);
-            let _ = h.yield_on_fullscreen.set_checked(s.yield_on_fullscreen);
-            let _ = h.autostart.set_checked(s.autostart);
-            #[cfg(windows)]
-            let _ = h.autostart_admin.set_checked(s.autostart && s.autostart_admin);
-            let _ = h.obs_toggle.set_checked(s.obs_enabled);
-            let _ = h.obs_hide_pet.set_checked(s.obs_enabled && s.obs_hide_pet);
-            let _ = h.live_capture_toggle.set_checked(s.live_capture_enabled);
-            let _ = h
-                .live_hide_pet
-                .set_checked(s.live_capture_enabled && s.live_hide_pet);
-            let _ = h.mcp_toggle.set_checked(s.mcp_enabled);
-            for (id, item) in &h.breed_items {
-                let _ = item.set_checked(id == &s.cat_breed);
-            }
-            let _ = h.scale_25.set_checked((s.scale - 0.25).abs() < 0.015);
-            let _ = h.scale_50.set_checked((s.scale - 0.50).abs() < 0.015);
-            let _ = h.scale_75.set_checked((s.scale - 0.75).abs() < 0.015);
-            let _ = h.scale_100.set_checked((s.scale - 1.00).abs() < 0.015);
-            let _ = h.scale_125.set_checked((s.scale - 1.25).abs() < 0.015);
-            let _ = h.scale_150.set_checked((s.scale - 1.50).abs() < 0.015);
-            let _ = h.kb_65.set_checked(s.keyboard_layout == "65");
-            let _ = h.kb_98.set_checked(s.keyboard_layout == "98");
-            let _ = h.kb_108.set_checked(s.keyboard_layout == "108");
-            let _ = h.kb_macbook.set_checked(s.keyboard_layout == "macbook");
-            let _ = h.finish_black.set_checked(!s.white_keyboard);
-            let _ = h.finish_white.set_checked(s.white_keyboard);
-            #[cfg(target_os = "macos")]
-            {
-                let _ = h.device_mouse.set_checked(!s.trackpad_enabled);
-                let _ = h.device_pad.set_checked(s.trackpad_enabled);
-            }
-            let _ = h.kb_cat.set_checked(s.keyboard_orientation != "viewer");
-            let _ = h.kb_viewer.set_checked(s.keyboard_orientation == "viewer");
-            let _ = h.tail_smart.set_checked(s.tail_key_mode == "smart");
-            let _ = h.tail_custom.set_checked(s.tail_key_mode == "custom");
-            let _ = h.tail_edge.set_checked(s.tail_key_mode == "edge");
-            let _ = h.tail_off.set_checked(s.tail_key_mode == "off");
-            let _ = h.fps_30.set_checked(s.fps_cap == 30);
-            let _ = h.fps_60.set_checked(s.fps_cap != 30);
-            let _ = h.lang_auto.set_checked(s.language == "auto");
-            let _ = h.lang_zh_cn.set_checked(s.language == "zh-CN");
-            let _ = h.lang_zh_tw.set_checked(s.language == "zh-TW");
-            let _ = h.lang_en_us.set_checked(s.language == "en-US");
-            let _ = h.lang_ja_jp.set_checked(s.language == "ja-JP");
-            let _ = h.lang_ko_kr.set_checked(s.language == "ko-KR");
-            let _ = h.lang_es_es.set_checked(s.language == "es-ES");
-            let _ = h.lang_pt_br.set_checked(s.language == "pt-BR");
-            let _ = h.lang_ru_ru.set_checked(s.language == "ru-RU");
-            let _ = h.lang_de_de.set_checked(s.language == "de-DE");
+        let _ = h
+            .feed_treat
+            .set_enabled(!crate::cats::is_non_cat_breed(&s.cat_breed));
+        let _ = h.click_through.set_checked(s.click_through_locked);
+        let _ = h.hover_fade_off.set_checked(s.hover_fade_mode == "off");
+        let _ = h.hover_fade_ctrl.set_checked(s.hover_fade_mode == "ctrl");
+        let _ = h.hover_fade_locked.set_checked(s.hover_fade_mode == "locked");
+        let _ = h.key_bubbles.set_checked(s.show_key_bubbles);
+        let _ = h.privacy_guard.set_checked(s.privacy_password_guard);
+        let _ = h.sound_toggle.set_checked(s.sound_enabled);
+        let _ = h.idle_purr_toggle.set_checked(s.idle_purr_enabled);
+        let _ = h.typing_sound_toggle.set_checked(s.typing_sound_enabled);
+        let effectively_muted = s.sound_muted || s.sound_volume <= 0.001;
+        let _ = h.sound_muted.set_checked(effectively_muted);
+        let _ = h
+            .vol_100
+            .set_checked(!effectively_muted && (s.sound_volume - 1.00).abs() < 0.02);
+        let _ = h
+            .vol_75
+            .set_checked(!effectively_muted && (s.sound_volume - 0.75).abs() < 0.02);
+        let _ = h
+            .vol_50
+            .set_checked(!effectively_muted && (s.sound_volume - 0.50).abs() < 0.02);
+        let _ = h
+            .vol_25
+            .set_checked(!effectively_muted && (s.sound_volume - 0.25).abs() < 0.02);
+        let _ = h.always_on_top.set_checked(s.always_on_top);
+        let _ = h.yield_on_fullscreen.set_checked(s.yield_on_fullscreen);
+        let _ = h.autostart.set_checked(s.autostart);
+        #[cfg(windows)]
+        let _ = h.autostart_admin.set_checked(s.autostart && s.autostart_admin);
+        let _ = h.obs_toggle.set_checked(s.obs_enabled);
+        let _ = h.obs_hide_pet.set_checked(s.obs_enabled && s.obs_hide_pet);
+        let _ = h.live_capture_toggle.set_checked(s.live_capture_enabled);
+        let _ = h
+            .live_hide_pet
+            .set_checked(s.live_capture_enabled && s.live_hide_pet);
+        let _ = h.obs_anchor_center.set_checked(s.obs_eye_anchor == "center");
+        let _ = h.obs_anchor_bl.set_checked(s.obs_eye_anchor == "bottom-left");
+        let _ = h.obs_anchor_br.set_checked(s.obs_eye_anchor == "bottom-right");
+        let _ = h.obs_anchor_tl.set_checked(s.obs_eye_anchor == "top-left");
+        let _ = h.obs_anchor_tr.set_checked(s.obs_eye_anchor == "top-right");
+        let _ = h.obs_anchor_left.set_checked(s.obs_eye_anchor == "left");
+        let _ = h.obs_anchor_right.set_checked(s.obs_eye_anchor == "right");
+        let _ = h.mcp_toggle.set_checked(s.mcp_enabled);
+        for (id, item) in &h.breed_items {
+            let _ = item.set_checked(id == &s.cat_breed);
         }
+        let _ = h.scale_25.set_checked((s.scale - 0.25).abs() < 0.015);
+        let _ = h.scale_50.set_checked((s.scale - 0.50).abs() < 0.015);
+        let _ = h.scale_75.set_checked((s.scale - 0.75).abs() < 0.015);
+        let _ = h.scale_100.set_checked((s.scale - 1.00).abs() < 0.015);
+        let _ = h.scale_125.set_checked((s.scale - 1.25).abs() < 0.015);
+        let _ = h.scale_150.set_checked((s.scale - 1.50).abs() < 0.015);
+        let _ = h.kb_65.set_checked(s.keyboard_layout == "65");
+        let _ = h.kb_98.set_checked(s.keyboard_layout == "98");
+        let _ = h.kb_108.set_checked(s.keyboard_layout == "108");
+        let _ = h.kb_macbook.set_checked(s.keyboard_layout == "macbook");
+        let _ = h.finish_black.set_checked(!s.white_keyboard);
+        let _ = h.finish_white.set_checked(s.white_keyboard);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = h.device_mouse.set_checked(!s.trackpad_enabled);
+            let _ = h.device_pad.set_checked(s.trackpad_enabled);
+        }
+        let _ = h.kb_cat.set_checked(s.keyboard_orientation != "viewer");
+        let _ = h.kb_viewer.set_checked(s.keyboard_orientation == "viewer");
+        let _ = h.tail_smart.set_checked(s.tail_key_mode == "smart");
+        let _ = h.tail_custom.set_checked(s.tail_key_mode == "custom");
+        let _ = h.tail_edge.set_checked(s.tail_key_mode == "edge");
+        let _ = h.tail_off.set_checked(s.tail_key_mode == "off");
+        let _ = h.fps_auto.set_checked(s.fps_cap == 0);
+        let _ = h.fps_60.set_checked(s.fps_cap == 60);
+        let _ = h.fps_30.set_checked(s.fps_cap == 30);
+        let _ = h.lang_auto.set_checked(s.language == "auto");
+        let _ = h.lang_zh_cn.set_checked(s.language == "zh-CN");
+        let _ = h.lang_zh_tw.set_checked(s.language == "zh-TW");
+        let _ = h.lang_en_us.set_checked(s.language == "en-US");
+        let _ = h.lang_ja_jp.set_checked(s.language == "ja-JP");
+        let _ = h.lang_ko_kr.set_checked(s.language == "ko-KR");
+        let _ = h.lang_es_es.set_checked(s.language == "es-ES");
+        let _ = h.lang_pt_br.set_checked(s.language == "pt-BR");
+        let _ = h.lang_ru_ru.set_checked(s.language == "ru-RU");
+        let _ = h.lang_de_de.set_checked(s.language == "de-DE");
+    }
 }
 
 fn build_tray_menu(
@@ -318,7 +357,7 @@ fn build_tray_menu(
         app,
         "feed_treat",
         t(lang, "tray.feed_treat"),
-        !crate::cats::is_illustrated_breed(&initial.cat_breed),
+        !crate::cats::is_non_cat_breed(&initial.cat_breed),
         None::<&str>,
     )?;
     let toggle_show = MenuItem::with_id(app, "toggle_show", t(lang, "tray.toggle_show"), true, None::<&str>)?;
@@ -353,6 +392,36 @@ fn build_tray_menu(
         true,
         initial.click_through_locked,
         None::<&str>,
+    )?;
+    let hover_fade_off = CheckMenuItem::with_id(
+        app,
+        "hover_fade_off",
+        t(lang, "tray.hover_fade_off"),
+        true,
+        initial.hover_fade_mode == "off",
+        None::<&str>,
+    )?;
+    let hover_fade_ctrl = CheckMenuItem::with_id(
+        app,
+        "hover_fade_ctrl",
+        t(lang, platform_hover_fade_ctrl_key()),
+        true,
+        initial.hover_fade_mode == "ctrl",
+        None::<&str>,
+    )?;
+    let hover_fade_locked = CheckMenuItem::with_id(
+        app,
+        "hover_fade_locked",
+        t(lang, "tray.hover_fade_locked"),
+        true,
+        initial.hover_fade_mode == "locked",
+        None::<&str>,
+    )?;
+    let hover_fade_menu = Submenu::with_items(
+        app,
+        t(lang, "tray.hover_fade_menu"),
+        true,
+        &[&hover_fade_off, &hover_fade_ctrl, &hover_fade_locked],
     )?;
     let key_bubbles = CheckMenuItem::with_id(
         app,
@@ -532,21 +601,100 @@ fn build_tray_menu(
         initial.live_capture_enabled && initial.live_hide_pet,
         None::<&str>,
     )?;
+    let obs_anchor_sep = PredefinedMenuItem::separator(app)?;
+    let obs_anchor_center = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_center",
+        t(lang, "menu.obs_eye_anchor_center"),
+        true,
+        initial.obs_eye_anchor == "center",
+        None::<&str>,
+    )?;
+    let obs_anchor_bl = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_bottom-left",
+        t(lang, "menu.obs_eye_anchor_bottom_left"),
+        true,
+        initial.obs_eye_anchor == "bottom-left",
+        None::<&str>,
+    )?;
+    let obs_anchor_br = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_bottom-right",
+        t(lang, "menu.obs_eye_anchor_bottom_right"),
+        true,
+        initial.obs_eye_anchor == "bottom-right",
+        None::<&str>,
+    )?;
+    let obs_anchor_tl = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_top-left",
+        t(lang, "menu.obs_eye_anchor_top_left"),
+        true,
+        initial.obs_eye_anchor == "top-left",
+        None::<&str>,
+    )?;
+    let obs_anchor_tr = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_top-right",
+        t(lang, "menu.obs_eye_anchor_top_right"),
+        true,
+        initial.obs_eye_anchor == "top-right",
+        None::<&str>,
+    )?;
+    let obs_anchor_left = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_left",
+        t(lang, "menu.obs_eye_anchor_left"),
+        true,
+        initial.obs_eye_anchor == "left",
+        None::<&str>,
+    )?;
+    let obs_anchor_right = CheckMenuItem::with_id(
+        app,
+        "obs_anchor_right",
+        t(lang, "menu.obs_eye_anchor_right"),
+        true,
+        initial.obs_eye_anchor == "right",
+        None::<&str>,
+    )?;
+    let obs_anchor_menu = Submenu::with_items(
+        app,
+        t(lang, "tray.obs_eye_anchor_menu"),
+        true,
+        &[
+            &obs_anchor_center,
+            &obs_anchor_bl,
+            &obs_anchor_br,
+            &obs_anchor_tl,
+            &obs_anchor_tr,
+            &obs_anchor_left,
+            &obs_anchor_right,
+        ],
+    )?;
     let obs_menu = Submenu::with_items(
         app,
         t(lang, "tray.obs_menu"),
         true,
         &[
-            &obs_toggle,
+            &obs_toggle as &dyn IsMenuItem<Wry>,
             &obs_hide_pet,
             &obs_open_browser,
             &obs_sep,
             &live_capture_toggle,
             &live_hide_pet,
+            &obs_anchor_sep,
+            &obs_anchor_menu,
         ],
     )?;
 
-    let (breed_menu, breed_items) = build_breed_submenu(app, lang, &initial.cat_breed)?;
+    #[cfg(windows)]
+    let win7_2d_only = crate::win_needs_win7_ulw();
+    #[cfg(not(windows))]
+    let win7_2d_only = false;
+    let hide_naiwa = initial.render_mode == "2d" || win7_2d_only;
+    let (breed_menu, breed_items) =
+        build_breed_submenu(app, lang, &initial.cat_breed, hide_naiwa)?;
 
     let motion_labels = match lang {
         "zh-CN" => ["角色动作", "站立", "下蹲", "跳跃", "扭腰", "走步", "舞步", "手指舞", "挥手", "轻踢腿", "害羞", "开心", "生气"],
@@ -628,9 +776,10 @@ fn build_tray_menu(
         ],
     )?;
 
-    let fps_60 = CheckMenuItem::with_id(app, "fps_60", t(lang, "tray.fps_60"), true, initial.fps_cap != 30, None::<&str>)?;
+    let fps_auto = CheckMenuItem::with_id(app, "fps_auto", t(lang, "tray.fps_auto"), true, initial.fps_cap == 0, None::<&str>)?;
+    let fps_60 = CheckMenuItem::with_id(app, "fps_60", t(lang, "tray.fps_60"), true, initial.fps_cap == 60, None::<&str>)?;
     let fps_30 = CheckMenuItem::with_id(app, "fps_30", t(lang, "tray.fps_30"), true, initial.fps_cap == 30, None::<&str>)?;
-    let fps_menu = Submenu::with_items(app, t(lang, "tray.fps_menu"), true, &[&fps_60, &fps_30])?;
+    let fps_menu = Submenu::with_items(app, t(lang, "tray.fps_menu"), true, &[&fps_auto, &fps_60, &fps_30])?;
 
     let lang_auto = CheckMenuItem::with_id(app, "lang_auto", t(lang, "tray.lang_auto"), true, initial.language == "auto", None::<&str>)?;
     let lang_sep = PredefinedMenuItem::separator(app)?;
@@ -814,6 +963,7 @@ fn build_tray_menu(
             &feed_treat,
             &toggle_show,
             &click_through,
+            &hover_fade_menu,
             &pause_guard,
             &restart_as_admin,
             &sep1,
@@ -836,6 +986,7 @@ fn build_tray_menu(
             &feed_treat,
             &toggle_show,
             &click_through,
+            &hover_fade_menu,
             &pause_guard,
             &sep1,
             &breed_menu,
@@ -853,6 +1004,9 @@ fn build_tray_menu(
         feed_treat,
         pause_guard,
         click_through,
+        hover_fade_off,
+        hover_fade_ctrl,
+        hover_fade_locked,
         key_bubbles,
         privacy_guard,
         sound_toggle,
@@ -872,6 +1026,13 @@ fn build_tray_menu(
         obs_hide_pet,
         live_capture_toggle,
         live_hide_pet,
+        obs_anchor_center,
+        obs_anchor_bl,
+        obs_anchor_br,
+        obs_anchor_tl,
+        obs_anchor_tr,
+        obs_anchor_left,
+        obs_anchor_right,
         mcp_toggle,
         breed_items,
         scale_25,
@@ -896,6 +1057,7 @@ fn build_tray_menu(
         tail_custom,
         tail_edge,
         tail_off,
+        fps_auto,
         fps_60,
         fps_30,
         lang_auto,
@@ -1064,6 +1226,30 @@ fn apply_fps_cap_and_save(app: &AppHandle, cap: u16) {
     let updated = {
         let mut s = state.settings.lock().unwrap();
         s.fps_cap = crate::config::normalize_fps_cap(cap);
+        crate::config::save_settings(&s);
+        s.clone()
+    };
+    sync_checkmarks(&updated);
+    let _ = app.emit("kuro-settings", updated);
+}
+
+fn apply_hover_fade_mode_and_save(app: &AppHandle, mode: &str) {
+    let state = app.state::<AppState>();
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.hover_fade_mode = crate::config::normalize_hover_fade_mode(mode);
+        crate::config::save_settings(&s);
+        s.clone()
+    };
+    sync_checkmarks(&updated);
+    let _ = app.emit("kuro-settings", updated);
+}
+
+fn apply_obs_eye_anchor_and_save(app: &AppHandle, anchor: &str) {
+    let state = app.state::<AppState>();
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.obs_eye_anchor = crate::config::normalize_obs_eye_anchor(anchor);
         crate::config::save_settings(&s);
         s.clone()
     };
@@ -1248,6 +1434,12 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                     };
                     sync_checkmarks(&updated);
                     let _ = app.emit("kuro-settings", updated);
+                }
+                "hover_fade_off" => apply_hover_fade_mode_and_save(app, "off"),
+                "hover_fade_ctrl" => apply_hover_fade_mode_and_save(app, "ctrl"),
+                "hover_fade_locked" => apply_hover_fade_mode_and_save(app, "locked"),
+                id if id.starts_with("obs_anchor_") => {
+                    apply_obs_eye_anchor_and_save(app, &id["obs_anchor_".len()..]);
                 }
                 "key_bubbles" => {
                     let updated = {
@@ -1548,7 +1740,8 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                     set_pet_visible(app, true);
                     let _ = app.emit("kuro-open-tail-picker", ());
                 }
-                "fps_60" => apply_fps_cap_and_save(app, 0),
+                "fps_auto" => apply_fps_cap_and_save(app, 0),
+                "fps_60" => apply_fps_cap_and_save(app, 60),
                 "fps_30" => apply_fps_cap_and_save(app, 30),
                 "lang_auto" => apply_language_and_save(app, "auto"),
                 "lang_zh-CN" => apply_language_and_save(app, "zh-CN"),

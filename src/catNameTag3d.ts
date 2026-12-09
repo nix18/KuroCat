@@ -263,6 +263,8 @@ export class CatNameTag3D {
     this.collarTagRoot.visible = this.config.enabled;
     if (!this.config.enabled) {
       this.hitMeshes.length = 0;
+      this.lastBuildKey = '';
+      this.setHovered(false);
       return;
     }
 
@@ -549,7 +551,6 @@ export class CatNameTag3D {
     bendZ: number;
     squash: number;
     bellySwell: number;
-    bodyChubbiness: number;
     sleepAmt: number;
     scruffAmt: number;
     scruffSwing: number;
@@ -575,7 +576,7 @@ export class CatNameTag3D {
     this.collarTagRoot.visible = showCollar;
     if (!showCollar) return;
 
-    const s = (params.collarRadiusAtY / Math.max(0.05, this.collarR)) * params.bodyChubbiness;
+    const s = params.collarRadiusAtY / Math.max(0.05, this.collarR);
     this.strapGroup.scale.set(s, 1, s);
 
     this.collarTagRoot.position.set(

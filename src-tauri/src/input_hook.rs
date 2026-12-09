@@ -71,11 +71,16 @@ enum RawHookMsg {
         x: i32,
         y: i32,
     },
+    #[cfg(windows)]
+    PauseHotkeyStatus(&'static str),
+    #[cfg(windows)]
+    TogglePauseHotkey,
 }
 
 static HOOK_TX: OnceLock<mpsc::SyncSender<RawHookMsg>> = OnceLock::new();
 static KEY_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
+static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 static HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
 static PASSWORD_PRIVACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXPRESSION_HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -83,33 +88,385 @@ static PAUSE_HOTKEY_SPEC: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
 /// 0 = disabled, 1 = active/registered, 2 = conflict/unavailable
 static PAUSE_HOTKEY_STATE: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
+const PAUSE_HOTKEY_UNSET: u32 = u32::MAX;
+/// Lock-free packed Windows pause hotkey (`0` = disabled, `PAUSE_HOTKEY_UNSET` = fall back to
+/// default spec; otherwise bit 30 = enabled, bits 16/17/18 = ctrl/alt/shift, bits 0..16 = vk)
+/// so the `WH_KEYBOARD_LL` thread NEVER blocks on a mutex when applying hotkeys.
+#[cfg(windows)]
+static WIN_PAUSE_HOTKEY_PACKED: AtomicU32 = AtomicU32::new(PAUSE_HOTKEY_UNSET);
+#[cfg(windows)]
 static PASSIVE_RAW_INPUT_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static RAW_MOUSE_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WIN_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
+static WIN_DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
 
-/// Switches Windows global capture between normal low-level hooks (`WH_MOUSE_LL`/`WH_KEYBOARD_LL`)
-/// and zero-blocking passive Raw Input (`RIDEV_INPUTSINK`) when heavy CAD/GPU/game apps are
-/// foreground so Windows `RawInputThread` is never blocked synchronously on mouse/key events.
+/// Tracks independent Windows display/session sleep signals (lock screen, monitor power off,
+/// and system suspend) so KuroCat freezes 2D/3D WebGL rendering to 0 FPS and trims WebView2
+/// working set whenever the screen is off or locked, and wakes cleanly on unlock/resume.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct WindowsDisplaySleepTracker {
+    session_locked: bool,
+    system_suspended: bool,
+    monitor_off: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsDisplaySleepTracker {
+    const fn new() -> Self {
+        Self {
+            session_locked: false,
+            system_suspended: false,
+            monitor_off: false,
+        }
+    }
+
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.session_locked || self.system_suspended || self.monitor_off
+    }
+
+    fn apply_transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    fn on_session_lock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.session_locked = true)
+    }
+
+    fn on_session_unlock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.session_locked = false;
+            s.monitor_off = false;
+        })
+    }
+
+    fn on_system_suspend(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.system_suspended = true)
+    }
+
+    fn on_system_resume(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.system_suspended = false;
+            s.monitor_off = false;
+        })
+    }
+
+    fn on_monitor_power(&mut self, off: bool) -> Option<bool> {
+        self.apply_transition(|s| s.monitor_off = off)
+    }
+}
+
+#[cfg(windows)]
+static WIN_DISPLAY_SLEEP_TRACKER: std::sync::Mutex<WindowsDisplaySleepTracker> =
+    std::sync::Mutex::new(WindowsDisplaySleepTracker::new());
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_windows_display_sleeping() -> bool {
+    WIN_DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn notify_windows_display_sleep_transition(next: Option<bool>) {
+    let Some(sleeping) = next else {
+        return;
+    };
+    WIN_DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    if let Some(app) = WIN_APP_HANDLE.get() {
+        let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+        if sleeping {
+            let app_c = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("kuro-win-sleep-trim".to_string())
+                .spawn(move || {
+                    crate::trim_os_idle_memory(&app_c, true);
+                });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Tracks independent Linux display/session sleep signals (`org.freedesktop.ScreenSaver`,
+/// `org.gnome.ScreenSaver`, `systemd-logind` `Lock`/`Unlock`/`LockedHint`, and `PrepareForSleep`)
+/// so KuroCat freezes 2D/3D WebGL rendering to 0 FPS, pauses hit-test polling, and trims
+/// WebKitGTK/glibc caches while locked or suspended, then wakes cleanly on unlock/resume.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+struct LinuxDisplaySleepTracker {
+    screensaver_active: bool,
+    logind_locked: bool,
+    system_suspended: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDisplaySleepTracker {
+    const fn new() -> Self {
+        Self {
+            screensaver_active: false,
+            logind_locked: false,
+            system_suspended: false,
+        }
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.screensaver_active || self.logind_locked
+    }
+
+    #[inline]
+    fn is_sleeping(&self) -> bool {
+        self.is_locked() || self.system_suspended
+    }
+
+    fn apply_transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    fn on_initial_locked(&mut self, locked: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.screensaver_active = locked;
+            s.logind_locked = locked;
+        })
+    }
+
+    fn on_screensaver_active(&mut self, active: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            if active {
+                s.screensaver_active = true;
+            } else {
+                s.screensaver_active = false;
+                s.logind_locked = false;
+            }
+        })
+    }
+
+    fn on_logind_lock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| s.logind_locked = true)
+    }
+
+    fn on_logind_unlock(&mut self) -> Option<bool> {
+        self.apply_transition(|s| {
+            s.logind_locked = false;
+            s.screensaver_active = false;
+        })
+    }
+
+    fn on_logind_locked_hint(&mut self, locked: bool) -> Option<bool> {
+        self.apply_transition(|s| {
+            if locked {
+                s.logind_locked = true;
+            } else {
+                s.logind_locked = false;
+                s.screensaver_active = false;
+            }
+        })
+    }
+
+    fn on_prepare_for_sleep(&mut self, going_to_sleep: bool) -> Option<bool> {
+        self.apply_transition(|s| s.system_suspended = going_to_sleep)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_DISPLAY_SLEEP_TRACKER: std::sync::Mutex<LinuxDisplaySleepTracker> =
+    std::sync::Mutex::new(LinuxDisplaySleepTracker::new());
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn is_linux_display_sleeping() -> bool {
+    LINUX_DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_display_sleep_update(
+    update: impl FnOnce(&mut LinuxDisplaySleepTracker) -> Option<bool>,
+) {
+    let outcome = LINUX_DISPLAY_SLEEP_TRACKER.lock().ok().map(|mut guard| {
+        let next = update(&mut guard);
+        (guard.is_locked(), next)
+    });
+    let Some((locked_now, next)) = outcome else {
+        return;
+    };
+    linux_hook::set_session_locked_flag(locked_now);
+    let Some(sleeping) = next else {
+        return;
+    };
+    LINUX_DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    if let Some(app) = LINUX_APP_HANDLE.get() {
+        let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+        if sleeping {
+            let app_c = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("kuro-linux-sleep-trim".to_string())
+                .spawn(move || {
+                    crate::trim_os_idle_memory(&app_c, true);
+                });
+        }
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+fn post_windows_thread_msg(tid_slot: &AtomicU32, msg: u32, wparam: usize, lparam: isize) {
+    let tid = tid_slot.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                tid, msg, wparam, lparam,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+fn win_tick_count_u32() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    unsafe { GetTickCount() }
+}
+
+/// Returns a non-zero 32-bit `GetTickCount()` stamp (mapping the 1-in-49.7-day `0` tick to `1`)
+/// so `0` unambiguously means "no hook event received yet" in `LAST_KB_HOOK_TICK` / `LAST_MS_HOOK_TICK`.
+#[cfg(windows)]
+#[inline]
+fn win_nonzero_tick32() -> u32 {
+    let t = win_tick_count_u32();
+    if t == 0 { 1 } else { t }
+}
+
+#[cfg(windows)]
+fn pack_win_pause_hotkey(spec: &str) -> u32 {
+    if spec.is_empty() {
+        return 0;
+    }
+    let Some((ctrl, alt, shift, vk)) = crate::config::parse_pause_hotkey_vk(spec) else {
+        return 0;
+    };
+    let mut packed = (vk & 0xFFFF) | (1 << 30);
+    if ctrl {
+        packed |= 1 << 16;
+    }
+    if alt {
+        packed |= 1 << 17;
+    }
+    if shift {
+        packed |= 1 << 18;
+    }
+    packed
+}
+
+#[cfg(windows)]
+fn unpack_win_pause_hotkey(packed: u32) -> Option<(bool, bool, bool, u32)> {
+    let effective = if packed == PAUSE_HOTKEY_UNSET {
+        let def = crate::config::default_pause_hotkey();
+        pack_win_pause_hotkey(&def)
+    } else {
+        packed
+    };
+    if (effective & (1 << 30)) == 0 {
+        return None;
+    }
+    let vk = effective & 0xFFFF;
+    if vk == 0 {
+        return None;
+    }
+    let ctrl = (effective & (1 << 16)) != 0;
+    let alt = (effective & (1 << 17)) != 0;
+    let shift = (effective & (1 << 18)) != 0;
+    Some((ctrl, alt, shift, vk))
+}
+
+/// Switches Windows global mouse capture between normal `WH_MOUSE_LL` and zero-blocking passive
+/// Raw Input (`RIDEV_INPUTSINK`, Usage `0x02` Mouse ONLY) when heavy CAD/GPU/game apps are
+/// foreground so Windows `RawInputThread` is never blocked synchronously on 1000-8000Hz mouse moves.
+/// `WH_KEYBOARD_LL` stays active at all times (when unpaused) because keyboard rates are tiny and
+/// background Raw Input (`0x06`) drops `keybd_event`/`SendInput`/IME/macro/AutoCAD-plugin input
+/// and is commonly blocked by Windows 11/security keyboard guards (#185).
 pub fn set_passive_raw_input_mode(enabled: bool) {
     #[cfg(windows)]
     {
         let prev = PASSIVE_RAW_INPUT_REQUESTED.swap(enabled, Ordering::SeqCst);
         if prev != enabled {
-            let tid = WIN_HOOK_TID.load(Ordering::SeqCst);
-            if tid != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                        tid,
-                        WM_KURO_SET_PASSIVE_RAW_INPUT,
-                        enabled as usize,
-                        0,
-                    );
-                }
-            }
+            post_windows_thread_msg(
+                &WIN_RAW_TID,
+                WM_KURO_SET_PASSIVE_RAW_INPUT,
+                enabled as usize,
+                0,
+            );
+            post_windows_thread_msg(
+                &WIN_HOOK_TID,
+                WM_KURO_SET_PASSIVE_RAW_INPUT,
+                enabled as usize,
+                0,
+            );
         }
     }
     #[cfg(not(windows))]
     {
         let _ = enabled;
     }
+}
+
+/// Returns the latest 32-bit `GetTickCount()` timestamp recorded by `WH_KEYBOARD_LL` on Windows
+/// (`0` if no keyboard hook event has been observed yet). Zero-cost atomic read (#185).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn last_windows_kb_hook_tick() -> u32 {
+    LAST_KB_HOOK_TICK.load(Ordering::Relaxed)
+}
+
+/// Returns the latest 32-bit `GetTickCount()` timestamp recorded by `WH_KEYBOARD_LL` for a plain
+/// CAD-confirming typing/command keystroke (`0` if none observed yet). Excludes modifiers,
+/// `Alt+*` / `Ctrl+*` shortcuts, `Esc`, `F1..F12`, and key-ups so shortcut leakage cannot
+/// prematurely confirm a CAD viewport's keyboard hook.
+#[cfg(windows)]
+pub fn last_windows_typing_kb_hook_tick() -> u32 {
+    LAST_TYPING_KB_HOOK_TICK.load(Ordering::Relaxed)
+}
+
+/// Returns `true` once the dedicated Windows low-level hook thread (`WIN_HOOK_TID`) is alive and
+/// its initial `WH_KEYBOARD_LL` handle has been installed, preventing T≈0ms startup watchers from
+/// wasting proactive CAD re-hook attempts before the hook exists.
+#[cfg(windows)]
+pub fn is_windows_kb_hook_ready() -> bool {
+    WIN_HOOK_TID.load(Ordering::SeqCst) != 0 && KB_HOOK_INSTALLED_MS.load(Ordering::Relaxed) != 0
+}
+
+/// Requests an atomic `WH_KEYBOARD_LL` re-registration on Windows so KuroCat moves back to the
+/// head of the LIFO low-level keyboard hook chain when a heavy CAD app (e.g. AutoCAD 2020 + ARX
+/// plugins started *after* KuroCat) installs a swallowing hook ahead of ours (#185).
+#[cfg(windows)]
+pub fn request_windows_kb_rehook() {
+    if HOOKS_PAUSED.load(Ordering::SeqCst) {
+        return;
+    }
+    post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 0, 0);
 }
 
 #[cfg(target_os = "macos")]
@@ -144,16 +501,10 @@ pub fn set_pause_hotkey(spec: &str) {
     }
     #[cfg(windows)]
     {
+        WIN_PAUSE_HOTKEY_PACKED.store(pack_win_pause_hotkey(&normalized), Ordering::SeqCst);
         let tid = WIN_HOOK_TID.load(Ordering::SeqCst);
         if tid != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    tid,
-                    WM_KURO_SET_PAUSE_HOTKEY,
-                    0,
-                    0,
-                );
-            }
+            post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_SET_PAUSE_HOTKEY, 0, 0);
         } else if normalized.is_empty() {
             PAUSE_HOTKEY_STATE.store(0, Ordering::SeqCst);
         }
@@ -171,22 +522,57 @@ pub fn set_pause_hotkey(spec: &str) {
 #[cfg(windows)]
 static WIN_HOOK_TID: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
+static WIN_RAW_TID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static LAST_KB_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static LAST_TYPING_KB_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WIN_HOOK_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static KB_REHOOK_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static LAST_MS_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static KB_HOOK_INSTALLED_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static LAST_HOOK_MOUSE_MS: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static LAST_HOOK_MOUSE_X: AtomicI32 = AtomicI32::new(i32::MIN);
 #[cfg(windows)]
 static LAST_HOOK_MOUSE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 #[cfg(windows)]
+static LAST_LEFT_CLICK_X: AtomicI32 = AtomicI32::new(i32::MIN);
+#[cfg(windows)]
+static LAST_LEFT_CLICK_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+#[cfg(windows)]
+static LAST_LEFT_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static WIN_HOOK_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static LAST_NATIVE_WHEEL_MS: AtomicU64 = AtomicU64::new(0);
 static PEN_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PEN_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static FOCUS_TRIGGER_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_MOUSE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn monotonic_ms() -> u64 {
     let base = PEN_EPOCH.get_or_init(Instant::now);
     (base.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[cfg(windows)]
+#[inline]
+fn record_windows_native_wheel() {
+    LAST_NATIVE_WHEEL_MS.store(monotonic_ms(), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+#[inline]
+fn last_windows_native_wheel_ms() -> u64 {
+    LAST_NATIVE_WHEEL_MS.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -203,6 +589,58 @@ pub fn has_recent_key_or_click(window_ms: u64) -> bool {
         return false;
     }
     monotonic_ms().saturating_sub(ts) <= window_ms
+}
+
+/// Returns `true` when the global input hook has emitted a `MouseMove` event within `window_ms`.
+/// Used by `start_hit_test_loop` to avoid redundant off-pet `kuro-cursor` WebView IPC while
+/// `kuro-input` (`MouseMove`) is already driving screen-mode eye gaze (#161).
+pub fn has_recent_global_mouse_emit(window_ms: u64) -> bool {
+    let ts = GLOBAL_MOUSE_EMIT_MS.load(Ordering::Relaxed);
+    if ts == 0 {
+        return false;
+    }
+    monotonic_ms().saturating_sub(ts) <= window_ms
+}
+
+#[cfg(windows)]
+pub(crate) fn record_windows_left_click_pos() {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        LAST_LEFT_CLICK_X.store(pt.x, Ordering::Relaxed);
+        LAST_LEFT_CLICK_Y.store(pt.y, Ordering::Relaxed);
+        LAST_LEFT_CLICK_MS.store(monotonic_ms(), Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub fn clear_windows_left_click_pos() {
+    LAST_LEFT_CLICK_MS.store(0, Ordering::Release);
+}
+
+/// Returns the screen coordinates `(x, y)` and age in ms of the last un-invalidated Windows
+/// left-click (cleared automatically on Tab / Enter / Escape / Win / scroll wheel / non-left
+/// click / foreground switch) so the privacy watcher can rescue Chromium cross-origin iframe
+/// (OOPIF) early clicks when `GetFocusedElement()` lags on the outer Document (#163).
+#[cfg(windows)]
+pub fn last_windows_left_click_pos(max_idle_ms: u64, max_active_typing_ms: u64) -> Option<(i32, i32, u64)> {
+    let ts = LAST_LEFT_CLICK_MS.load(Ordering::Acquire);
+    if ts == 0 {
+        return None;
+    }
+    let age_ms = monotonic_ms().saturating_sub(ts);
+    let allowed = age_ms <= max_idle_ms
+        || (age_ms <= max_active_typing_ms && has_recent_key_or_click(3500));
+    if !allowed {
+        return None;
+    }
+    let x = LAST_LEFT_CLICK_X.load(Ordering::Relaxed);
+    let y = LAST_LEFT_CLICK_Y.load(Ordering::Relaxed);
+    if x == i32::MIN || y == i32::MIN {
+        return None;
+    }
+    Some((x, y, age_ms))
 }
 
 /// Official Microsoft Windows Ink / Pen signature carried in `MSLLHOOKSTRUCT.dwExtraInfo`:
@@ -251,6 +689,8 @@ const WM_KURO_SET_PAUSE_HOTKEY: u32 = 0x8008; // WM_APP + 8
 #[cfg(windows)]
 const WM_KURO_SET_PASSIVE_RAW_INPUT: u32 = 0x8009; // WM_APP + 9
 #[cfg(windows)]
+const WM_KURO_REHOOK_KB: u32 = 0x800A; // WM_APP + 10 (wParam=1 also refreshes WH_MOUSE_LL on power/session resume)
+#[cfg(windows)]
 const HOTKEY_ID_PAUSE_GUARD: i32 = 0x4B50; // 'KP'
 
 /// Queries Windows logical primary mouse button state via `GetAsyncKeyState`, properly
@@ -280,6 +720,42 @@ pub fn win_hook_left_button_down() -> bool {
 
 fn is_alt_vk(vk: u32) -> bool {
     matches!(vk, 0x12 | 0xA4 | 0xA5)
+}
+
+fn is_ctrl_vk(vk: u32) -> bool {
+    matches!(vk, 0x11 | 0xA2 | 0xA3)
+}
+
+/// Pure, unit-testable classifier returning `true` ONLY for plain typing/command `WM_KEYDOWN`
+/// keystrokes (no Alt, no Ctrl, no bare modifiers, no `Esc`/`F1..F12`, no key-ups) so only
+/// genuine typing inside a CAD viewport confirms `WH_KEYBOARD_LL` is alive ahead of CAD plugins.
+#[cfg(any(windows, test))]
+pub(crate) fn is_cad_confirming_typing_key(
+    msg: u32,
+    mapped_vk: u32,
+    flags: u32,
+    ctrl_down: bool,
+) -> bool {
+    const WM_KEYDOWN_CODE: u32 = 0x0100;
+    const LLKHF_ALTDOWN: u32 = 0x20;
+
+    if msg != WM_KEYDOWN_CODE || (flags & LLKHF_ALTDOWN) != 0 || ctrl_down {
+        return false;
+    }
+
+    matches!(
+        mapped_vk,
+        0x41..=0x5A       // A..Z
+            | 0x30..=0x39 // 0..9
+            | 0x60..=0x6F // Numpad digits & operators
+            | 0x20        // Space
+            | 0x0D        // Enter
+            | 0x10D       // Numpad Enter
+            | 0x08        // Backspace
+            | 0xBA..=0xC0 // OEM punctuation
+            | 0xDB..=0xDF // OEM punctuation
+            | 0xE2        // OEM_102
+    )
 }
 
 fn resolve_expression_hotkey(vk: u32) -> Option<&'static str> {
@@ -405,26 +881,45 @@ pub fn is_alt_pressed() -> bool {
     ALT_HELD.load(Ordering::Relaxed)
 }
 
+pub fn is_ctrl_pressed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+        let async_down = unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 };
+        if async_down {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if macos_hook::is_ctrl_pressed() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if linux_hook::is_ctrl_pressed() {
+            return true;
+        }
+    }
+    CTRL_HELD.load(Ordering::Relaxed)
+}
+
 pub fn set_hooks_paused(paused: bool) {
     HOOKS_PAUSED.store(paused, Ordering::SeqCst);
     if paused {
         ALT_HELD.store(false, Ordering::Relaxed);
+        CTRL_HELD.store(false, Ordering::Relaxed);
         #[cfg(windows)]
-        WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
+        {
+            WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
+            WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
+        }
     }
     #[cfg(windows)]
     {
-        let tid = WIN_HOOK_TID.load(Ordering::SeqCst);
-        if tid != 0 {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    tid,
-                    WM_KURO_PAUSE_TOGGLE,
-                    paused as usize,
-                    0,
-                );
-            }
-        }
+        post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_PAUSE_TOGGLE, paused as usize, 0);
+        post_windows_thread_msg(&WIN_RAW_TID, WM_KURO_PAUSE_TOGGLE, paused as usize, 0);
     }
 }
 
@@ -652,25 +1147,43 @@ pub fn start_global_hooks(app: AppHandle) {
     let (tx, rx) = mpsc::sync_channel::<RawHookMsg>(512);
     let _ = HOOK_TX.set(tx);
     #[cfg(windows)]
-    let app_for_win = app.clone();
+    let _ = WIN_APP_HANDLE.set(app.clone());
+    #[cfg(target_os = "linux")]
+    let _ = LINUX_APP_HANDLE.set(app.clone());
     #[cfg(target_os = "macos")]
     let app_for_mac = app.clone();
 
     // Dispatcher thread: deduplicates held key repeats & multi-channel macOS events,
-    // throttles mouse moves to ~60Hz, and reconciles lost KeyUp/MouseUp events (Fixes #3 & #4).
+    // throttles mouse moves to ~60Hz, reconciles lost KeyUp/MouseUp events (Fixes #3 & #4),
+    // handles offloaded Windows hotkey status/toggle events, and runs the zero-false-positive
+    // Windows WH_KEYBOARD_LL health watchdog.
     std::thread::spawn(move || {
         let mut dedup = KeyDeduplicator::new();
         let mut suppressed_hotkey_vks = [false; 256];
         let mut last_emotion_hotkey_at = Instant::now() - Duration::from_secs(1);
         #[cfg(not(windows))]
         let mut pause_matcher = PauseHotkeyMatcher::new();
-        #[cfg(not(windows))]
         let mut last_pause_hotkey_at = Instant::now() - Duration::from_secs(1);
         let mut was_paused = false;
         let mut last_mouse_emit = Instant::now() - Duration::from_secs(1);
         let mut last_mouse_xy: Option<(i32, i32)> = None;
+        let mut pending_mouse_xy: Option<(i32, i32)> = None;
         let mut mouse_down = [false; 3]; // 0: left, 1: right, 2: middle
         let mut last_reconcile = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut mac_was_secure = false;
+        #[cfg(target_os = "macos")]
+        let mut mac_last_wake_gen = 0u64;
+        #[cfg(target_os = "linux")]
+        let mut linux_was_locked = false;
+        #[cfg(target_os = "linux")]
+        let mut linux_last_wake_gen = 0u64;
+        #[cfg(windows)]
+        let mut last_kb_watchdog = Instant::now();
+        #[cfg(windows)]
+        let mut kb_watchdog = WinKbHookWatchdog::new();
+        #[cfg(windows)]
+        let mut fg_elev_cache = WinFgElevationCache::default();
 
         let btn_index = |btn: &str| -> Option<usize> {
             match btn {
@@ -682,8 +1195,35 @@ pub fn start_global_hooks(app: AppHandle) {
         };
 
         let emit_input = |app: &AppHandle, ev: InputEvent| {
+            if matches!(ev, InputEvent::MouseMove { .. }) {
+                GLOBAL_MOUSE_EMIT_MS.store(monotonic_ms(), Ordering::Relaxed);
+            }
             crate::obs::broadcast_input(&ev);
-            let _ = app.emit("kuro-input", ev);
+            #[cfg(target_os = "macos")]
+            {
+                // Dispatch directly via cached `WebviewWindow::eval(&self)` on macOS to bypass
+                // `app.emit_to()`'s `tao::EventLoopProxy::clone()` (`CFRunLoopSource` leak in tao 0.37.3, #161).
+                let dispatched = serde_json::to_string(&ev).ok().is_some_and(|json| {
+                    crate::macos_window::eval_main_json_dispatch("__kuroDispatchInput", &json)
+                });
+                if !dispatched {
+                    let _ = app.emit_to("main", "kuro-input", ev.clone());
+                }
+                if crate::is_live_window_open() {
+                    let _ = app.emit_to("live", "kuro-input", ev);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Target `"main"` (and `"live"` only when Live Capture is open) instead of broadcasting
+                // to hidden auxiliary WebViews like `"menu"`, cutting IPC churn (#161).
+                if crate::is_live_window_open() {
+                    let _ = app.emit_to("main", "kuro-input", ev.clone());
+                    let _ = app.emit_to("live", "kuro-input", ev);
+                } else {
+                    let _ = app.emit_to("main", "kuro-input", ev);
+                }
+            }
         };
 
         let release_all_held =
@@ -711,6 +1251,10 @@ pub fn start_global_hooks(app: AppHandle) {
                         );
                     }
                 }
+                ALT_HELD.store(false, Ordering::Relaxed);
+                CTRL_HELD.store(false, Ordering::Relaxed);
+                #[cfg(windows)]
+                WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
             };
 
         #[cfg(windows)]
@@ -768,8 +1312,20 @@ pub fn start_global_hooks(app: AppHandle) {
                         unsafe { (GetAsyncKeyState(os_vk) as u16 & 0x8000) != 0 };
                     if !physically_down {
                         dedup.logical_pressed[vk] = false;
-                        if is_alt_vk(vk as u32) {
+                        if is_alt_vk(vk as u32)
+                            && !(dedup.logical_pressed[0x12]
+                                || dedup.logical_pressed[0xA4]
+                                || dedup.logical_pressed[0xA5])
+                        {
                             ALT_HELD.store(false, Ordering::Relaxed);
+                        }
+                        if is_ctrl_vk(vk as u32)
+                            && !(dedup.logical_pressed[0x11]
+                                || dedup.logical_pressed[0xA2]
+                                || dedup.logical_pressed[0xA3])
+                        {
+                            CTRL_HELD.store(false, Ordering::Relaxed);
+                            WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
                         }
                         emit_input(
                             app,
@@ -783,7 +1339,27 @@ pub fn start_global_hooks(app: AppHandle) {
             };
 
         loop {
-            let msg = match rx.recv_timeout(Duration::from_millis(450)) {
+            let mouse_min_gap = if crate::game_detect::is_heavy_gpu_app_active() {
+                if cfg!(target_os = "macos") {
+                    Duration::from_millis(66)
+                } else {
+                    Duration::from_millis(50)
+                }
+            } else if cfg!(target_os = "macos") {
+                // Spring-smoothed eye gaze & desk mouse motion look identical at 20 Hz while
+                // cutting macOS WKWebView evaluateJavaScript IPC churn by ~35% (#161).
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(33)
+            };
+            let wait_timeout = if pending_mouse_xy.is_some() {
+                mouse_min_gap
+                    .saturating_sub(last_mouse_emit.elapsed())
+                    .max(Duration::from_millis(4))
+            } else {
+                Duration::from_millis(450)
+            };
+            let msg = match rx.recv_timeout(wait_timeout) {
                 Ok(m) => Some(m),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -820,11 +1396,34 @@ pub fn start_global_hooks(app: AppHandle) {
                 }
             }
 
+            #[cfg(windows)]
+            let msg = match msg {
+                Some(RawHookMsg::PauseHotkeyStatus(status)) => {
+                    let _ = app.emit("kuro-pause-hotkey-status", status);
+                    None
+                }
+                Some(RawHookMsg::TogglePauseHotkey) => {
+                    let now = Instant::now();
+                    if now.duration_since(last_pause_hotkey_at) >= Duration::from_millis(240) {
+                        last_pause_hotkey_at = now;
+                        let app_toggle = app.clone();
+                        std::thread::spawn(move || {
+                            let _ = crate::tray::toggle_pause_guard(&app_toggle);
+                        });
+                    }
+                    None
+                }
+                other => other,
+            };
+
             if HOOKS_PAUSED.load(Ordering::Relaxed) {
                 if !was_paused {
                     suppressed_hotkey_vks.fill(false);
                     was_paused = true;
                 }
+                pending_mouse_xy = None;
+                #[cfg(windows)]
+                kb_watchdog.on_paused();
                 release_all_held(&app, &mut dedup, &mut mouse_down);
                 continue;
             }
@@ -834,8 +1433,15 @@ pub fn start_global_hooks(app: AppHandle) {
                 match msg {
                     RawHookMsg::KeyDown { vk, scan, source } => {
                         record_focus_trigger_input();
+                        #[cfg(windows)]
+                        if matches!(vk, 0x09 | 0x0D | 0x1B | 0x5B | 0x5C) {
+                            clear_windows_left_click_pos();
+                        }
                         if is_alt_vk(vk) {
                             ALT_HELD.store(true, Ordering::Relaxed);
+                        }
+                        if is_ctrl_vk(vk) {
+                            CTRL_HELD.store(true, Ordering::Relaxed);
                         }
                         if PASSWORD_PRIVACY_ACTIVE.load(Ordering::Relaxed) {
                             // Zero password keystrokes leave Rust — only emit a content-less privacy pulse!
@@ -894,6 +1500,13 @@ pub fn start_global_hooks(app: AppHandle) {
                             {
                                 ALT_HELD.store(false, Ordering::Relaxed);
                             }
+                            if is_ctrl_vk(vk)
+                                && !(dedup.logical_pressed[0x11]
+                                    || dedup.logical_pressed[0xA2]
+                                    || dedup.logical_pressed[0xA3])
+                            {
+                                CTRL_HELD.store(false, Ordering::Relaxed);
+                            }
                             continue;
                         }
                         if idx < suppressed_hotkey_vks.len() && suppressed_hotkey_vks[idx] {
@@ -909,12 +1522,25 @@ pub fn start_global_hooks(app: AppHandle) {
                         {
                             ALT_HELD.store(false, Ordering::Relaxed);
                         }
+                        if is_ctrl_vk(vk)
+                            && !(dedup.logical_pressed[0x11]
+                                || dedup.logical_pressed[0xA2]
+                                || dedup.logical_pressed[0xA3])
+                        {
+                            CTRL_HELD.store(false, Ordering::Relaxed);
+                        }
                         if emitted {
                             emit_input(&app, InputEvent::KeyUp { vk, scan });
                         }
                     }
                     RawHookMsg::MouseDown(btn) => {
                         record_focus_trigger_input();
+                        #[cfg(windows)]
+                        if btn == "left" {
+                            record_windows_left_click_pos();
+                        } else {
+                            clear_windows_left_click_pos();
+                        }
                         if let Some(i) = btn_index(btn) {
                             mouse_down[i] = true;
                         }
@@ -939,29 +1565,49 @@ pub fn start_global_hooks(app: AppHandle) {
                         );
                     }
                     RawHookMsg::MouseWheel(delta) => {
+                        #[cfg(windows)]
+                        clear_windows_left_click_pos();
                         emit_input(&app, InputEvent::MouseWheel { delta });
                     }
                     RawHookMsg::MouseMove { x, y } => {
                         // Drop synthetic 0px repeats and 1px optical sensor desk vibration so sleeping cats are never falsely woken!
                         if let Some((lx, ly)) = last_mouse_xy {
                             if (x - lx).abs() <= 1 && (y - ly).abs() <= 1 {
+                                pending_mouse_xy = None;
                                 continue;
                             }
                         }
                         let now = Instant::now();
                         // Cat eye-tracking & mouse springs smoothly interpolate 30Hz (20Hz in PC games
                         // and heavy DirectX CAD/3D viewport apps), cutting 1000Hz-8000Hz IPC storms.
-                        let min_gap = if crate::game_detect::is_heavy_gpu_app_active() {
-                            Duration::from_millis(50)
-                        } else {
-                            Duration::from_millis(33)
-                        };
-                        if now.duration_since(last_mouse_emit) >= min_gap {
+                        if now.duration_since(last_mouse_emit) >= mouse_min_gap {
                             last_mouse_emit = now;
                             last_mouse_xy = Some((x, y));
+                            pending_mouse_xy = None;
                             let (nx, ny) = normalize_screen_point(x, y);
                             emit_input(&app, InputEvent::MouseMove { x, y, nx, ny });
+                        } else {
+                            // Keep the latest resting point for trailing-edge flush once `mouse_min_gap` elapses.
+                            pending_mouse_xy = Some((x, y));
                         }
+                    }
+                    #[cfg(windows)]
+                    RawHookMsg::PauseHotkeyStatus(_) | RawHookMsg::TogglePauseHotkey => {}
+                }
+            }
+
+            if let Some((px, py)) = pending_mouse_xy {
+                let now = Instant::now();
+                if now.duration_since(last_mouse_emit) >= mouse_min_gap {
+                    pending_mouse_xy = None;
+                    let moved = last_mouse_xy
+                        .map(|(lx, ly)| (px - lx).abs() > 1 || (py - ly).abs() > 1)
+                        .unwrap_or(true);
+                    if moved {
+                        last_mouse_emit = now;
+                        last_mouse_xy = Some((px, py));
+                        let (nx, ny) = normalize_screen_point(px, py);
+                        emit_input(&app, InputEvent::MouseMove { x: px, y: py, nx, ny });
                     }
                 }
             }
@@ -973,15 +1619,69 @@ pub fn start_global_hooks(app: AppHandle) {
                     last_reconcile = now;
                     reconcile_windows_held_state(&app, &mut dedup, &mut mouse_down);
                 }
+                if now.duration_since(last_kb_watchdog) >= Duration::from_millis(900) {
+                    last_kb_watchdog = now;
+                    if check_windows_kb_hook_watchdog(
+                        &mut kb_watchdog,
+                        &mut fg_elev_cache,
+                        &dedup.logical_pressed,
+                    ) {
+                        post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 0, 0);
+                    }
+                }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                let secure_now = macos_hook::is_secure_event_input_enabled()
+                    || crate::macos_window::is_display_sleeping();
+                let wake_now = macos_hook::wake_gen();
+                if (secure_now && !mac_was_secure) || wake_now != mac_last_wake_gen {
+                    release_all_held(&app, &mut dedup, &mut mouse_down);
+                }
+                mac_was_secure = secure_now;
+                mac_last_wake_gen = wake_now;
+
+                let now = Instant::now();
+                if now.duration_since(last_reconcile) >= Duration::from_millis(450) {
+                    last_reconcile = now;
+                    for (idx, name) in [(0usize, "left"), (1, "right"), (2, "middle")] {
+                        if mouse_down[idx] && !macos_hook::is_mouse_button_down(idx) {
+                            mouse_down[idx] = false;
+                            emit_input(
+                                &app,
+                                InputEvent::MouseUp {
+                                    button: name.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = &mut last_reconcile;
+                let sleeping_now =
+                    linux_hook::is_session_locked() || is_linux_display_sleeping();
+                let wake_now = linux_hook::wake_gen();
+                if (sleeping_now && !linux_was_locked) || wake_now != linux_last_wake_gen {
+                    release_all_held(&app, &mut dedup, &mut mouse_down);
+                }
+                linux_was_locked = sleeping_now;
+                linux_last_wake_gen = wake_now;
+            }
+            #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
             let _ = &mut last_reconcile;
         }
     });
 
     #[cfg(windows)]
-    std::thread::spawn(move || {
-        run_windows_hook_loop(app_for_win);
+    std::thread::spawn(|| {
+        run_windows_hook_loop();
+    });
+
+    #[cfg(windows)]
+    std::thread::spawn(|| {
+        run_windows_raw_mouse_and_lifecycle_loop();
     });
 
     #[cfg(target_os = "macos")]
@@ -1031,7 +1731,23 @@ fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
 
 #[cfg(target_os = "macos")]
 fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
-    let (w, h) = macos_hook::main_display_size();
+    use std::cell::Cell;
+
+    thread_local! {
+        static CACHE: Cell<(Instant, f64, f64)> =
+            Cell::new((Instant::now() - Duration::from_secs(10), 1440.0, 900.0));
+    }
+
+    let (w, h) = CACHE.with(|c| {
+        let (ts, cw, ch) = c.get();
+        if ts.elapsed() >= Duration::from_secs(2) {
+            let (nw, nh) = macos_hook::main_display_size();
+            c.set((Instant::now(), nw, nh));
+            (nw, nh)
+        } else {
+            (cw, ch)
+        }
+    });
     let nx = (x as f64 / w.max(1.0)).clamp(0.0, 1.0);
     let ny = (y as f64 / h.max(1.0)).clamp(0.0, 1.0);
     (nx, ny)
@@ -1039,10 +1755,7 @@ fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
 
 #[cfg(target_os = "linux")]
 fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
-    let (w, h) = linux_hook::primary_screen_size();
-    let nx = (x as f64 / (w.max(1) as f64)).clamp(0.0, 1.0);
-    let ny = (y as f64 / (h.max(1) as f64)).clamp(0.0, 1.0);
-    (nx, ny)
+    linux_hook::normalize_screen_point(x, y)
 }
 
 #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
@@ -1051,15 +1764,424 @@ fn normalize_screen_point(_x: i32, _y: i32) -> (f64, f64) {
 }
 
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 const RAW_RI_KEY_BREAK: u16 = 0x0001;
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 const RAW_RI_KEY_E0: u16 = 0x0002;
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 const RAW_RI_KEY_E1: u16 = 0x0004;
+
+/// Pure Windows capture-mode planner (#152, #185):
+/// - When `paused`, all hooks and passive Raw Input are torn down.
+/// - When unpaused, `WH_KEYBOARD_LL` (`use_kb_hook`) ALWAYS stays active — even in heavy CAD/GPU
+///   apps like AutoCAD — so physical keys, `keybd_event`/`SendInput`, IME synthesis, and CAD
+///   command-line plugins are captured identically to Notepad without touching Raw Input `0x06`.
+/// - High-polling-rate mouse capture (`WH_MOUSE_LL`) switches to passive Raw Input (`RIDEV_INPUTSINK`
+///   Usage `0x02` Mouse ONLY) when `want_passive_mouse && raw_mouse_ready`.
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsCapturePlan {
+    pub(crate) use_kb_hook: bool,
+    pub(crate) use_ms_hook: bool,
+    pub(crate) use_raw_mouse: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn plan_windows_capture_mode(
+    paused: bool,
+    want_passive_mouse: bool,
+    raw_mouse_ready: bool,
+) -> WindowsCapturePlan {
+    if paused {
+        return WindowsCapturePlan {
+            use_kb_hook: false,
+            use_ms_hook: false,
+            use_raw_mouse: false,
+        };
+    }
+    let use_raw_mouse = want_passive_mouse && raw_mouse_ready;
+    WindowsCapturePlan {
+        use_kb_hook: true,
+        use_ms_hook: !use_raw_mouse,
+        use_raw_mouse,
+    }
+}
+
+/// Returns `true` if `vk` is a standard keyboard VK suitable for Signal 1 (`GetAsyncKeyState`)
+/// detection of a silently dropped `WH_KEYBOARD_LL` hook.
+/// Excludes mouse buttons (`0x01..=0x06`), generic unsided modifier aliases (`0x10..=0x12`,
+/// since `WH_KEYBOARD_LL` emits sided `0xA0..=0xA5`), lock/toggle keys (`0x14`/`0x90`/`0x91`),
+/// and IME synthetic VKs (`0xE5`/`0xE7`).
+#[cfg(any(windows, test))]
+pub(crate) fn is_watchdog_checkable_vk(vk: usize) -> bool {
+    if !(0x08..=0xFE).contains(&vk) {
+        return false;
+    }
+    !matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x90 | 0x91 | 0xE5 | 0xE7)
+}
+
+/// Returns `true` if `vk` is already tracked as logically pressed in `KeyDeduplicator`,
+/// accounting for Numpad Enter (`0x10D`) sharing `VK_RETURN` (`0x0D`) in `GetAsyncKeyState`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_vk_tracked_pressed(logical_pressed: &[bool; 512], vk: usize) -> bool {
+    if vk >= logical_pressed.len() {
+        return false;
+    }
+    if logical_pressed[vk] {
+        return true;
+    }
+    vk == 0x0D && logical_pressed[0x10D]
+}
+
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct WinKbHookWatchdogInput {
+    pub(crate) paused: bool,
+    pub(crate) hook_installed_age_ms: u64,
+    pub(crate) has_foreground_window: bool,
+    pub(crate) fg_is_elevated_or_protected: bool,
+    pub(crate) now_mono_ms: u64,
+    pub(crate) now_tick32: u32,
+    pub(crate) last_kb_tick32: u32,
+    pub(crate) last_ms_tick32: u32,
+    pub(crate) last_pen_mono_ms: u64,
+    pub(crate) lii_tick32: u32,
+    pub(crate) cursor_pos: (i32, i32),
+    pub(crate) live_unseen_key_down: bool,
+}
+
+/// Pure, zero-false-positive runtime state machine detecting when Windows silently unhooks or
+/// stalls `WH_KEYBOARD_LL` (e.g. after `LowLevelHooksTimeout`, sleep/wake, or desktop switch).
+///
+/// Two strictly-guarded signals:
+/// - Signal 1 (`live_unseen_key_down`): a real keyboard VK is held down in OS state while unseen
+///   by our hook and `WH_KEYBOARD_LL` has been silent for >= 1s -> immediate recovery.
+/// - Signal 2 (`GetLastInputInfo` quiet-mouse proof): OS input timestamp advances twice spaced
+///   >= 500ms apart within a 10s window while the cursor did not move and mouse/pen/kb hooks
+///   are all silent (> 250ms older than `lii_tick32`, pen > 1.5s old).
+///
+/// Never fires while paused, within 3s of hook install, on Lock/UAC (null foreground), or when
+/// the foreground window is elevated / UIPI-protected / anti-cheat / PPL. Exponential backoff
+/// (`15s -> 30s -> 60s -> 120s` cap) prevents churn and resets immediately on any real keystroke.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct WinKbHookWatchdog {
+    rehook_attempts: u32,
+    last_rehook_mono_ms: Option<u64>,
+    last_seen_kb_tick32: u32,
+    has_baseline: bool,
+    prev_lii_tick32: u32,
+    prev_cursor_pos: (i32, i32),
+    quiet_strikes: u8,
+    first_strike_mono_ms: Option<u64>,
+    last_strike_mono_ms: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl WinKbHookWatchdog {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset_strikes(&mut self) {
+        self.quiet_strikes = 0;
+        self.first_strike_mono_ms = None;
+        self.last_strike_mono_ms = None;
+    }
+
+    pub(crate) fn on_paused(&mut self) {
+        self.reset_strikes();
+        self.has_baseline = false;
+    }
+
+    pub(crate) fn current_cooldown_ms(&self) -> u64 {
+        match self.rehook_attempts {
+            0 | 1 => 15_000,
+            2 => 30_000,
+            3 => 60_000,
+            _ => 120_000,
+        }
+    }
+
+    fn can_fire(&self, now_mono_ms: u64) -> bool {
+        match self.last_rehook_mono_ms {
+            None => true,
+            Some(last) => now_mono_ms.saturating_sub(last) >= self.current_cooldown_ms(),
+        }
+    }
+
+    /// Wrap-safe check whether `sample` (`0` = never received) is strictly older than
+    /// `reference - min_lag_ms` in 32-bit `GetTickCount()` milliseconds.
+    #[inline]
+    fn tick32_strictly_older_by(reference: u32, sample: u32, min_lag_ms: u32) -> bool {
+        if sample == 0 {
+            return true;
+        }
+        let diff = reference.wrapping_sub(sample);
+        diff > min_lag_ms && diff < 0x8000_0000
+    }
+
+    pub(crate) fn evaluate(&mut self, input: WinKbHookWatchdogInput) -> bool {
+        // Any real keystroke arriving via WH_KEYBOARD_LL proves the hook is alive:
+        // immediately reset backoff and quiet-mouse strike streaks.
+        if input.last_kb_tick32 != 0 && input.last_kb_tick32 != self.last_seen_kb_tick32 {
+            self.last_seen_kb_tick32 = input.last_kb_tick32;
+            self.rehook_attempts = 0;
+            self.reset_strikes();
+        }
+
+        let prev_has_baseline = self.has_baseline;
+        let prev_lii = self.prev_lii_tick32;
+        let prev_cursor = self.prev_cursor_pos;
+        self.has_baseline = true;
+        self.prev_lii_tick32 = input.lii_tick32;
+        self.prev_cursor_pos = input.cursor_pos;
+
+        // Pre-conditions: never trigger while paused, during initial 3s settle window,
+        // on Secure Desktop / Lock / UAC (null foreground), or on elevated/UIPI-protected windows.
+        if input.paused
+            || input.hook_installed_age_ms < 3_000
+            || !input.has_foreground_window
+            || input.fg_is_elevated_or_protected
+        {
+            self.reset_strikes();
+            return false;
+        }
+
+        // Signal 1: Live unseen keyboard VK down while WH_KEYBOARD_LL has been silent >= 1000ms.
+        if input.live_unseen_key_down
+            && Self::tick32_strictly_older_by(input.now_tick32, input.last_kb_tick32, 999)
+        {
+            if self.can_fire(input.now_mono_ms) {
+                self.rehook_attempts = self.rehook_attempts.saturating_add(1);
+                self.last_rehook_mono_ms = Some(input.now_mono_ms);
+                self.reset_strikes();
+                return true;
+            }
+            return false;
+        }
+
+        // Signal 2: GetLastInputInfo quiet-mouse proof.
+        // Expire any stale strike streak outside the 10s correlation window.
+        if let Some(first) = self.first_strike_mono_ms {
+            if input.now_mono_ms.saturating_sub(first) > 10_000 {
+                self.reset_strikes();
+            }
+        }
+
+        if prev_has_baseline && input.lii_tick32 != prev_lii {
+            let lii_recent = input.now_tick32.wrapping_sub(input.lii_tick32) <= 1_500;
+            let cursor_still = input.cursor_pos == prev_cursor;
+            let mouse_quiet =
+                Self::tick32_strictly_older_by(input.lii_tick32, input.last_ms_tick32, 250);
+            let kb_quiet =
+                Self::tick32_strictly_older_by(input.lii_tick32, input.last_kb_tick32, 250);
+            let pen_quiet = input.last_pen_mono_ms == 0
+                || input.now_mono_ms.saturating_sub(input.last_pen_mono_ms) > 1_500;
+
+            if lii_recent && cursor_still && mouse_quiet && kb_quiet && pen_quiet {
+                if self.quiet_strikes == 0 {
+                    self.quiet_strikes = 1;
+                    self.first_strike_mono_ms = Some(input.now_mono_ms);
+                    self.last_strike_mono_ms = Some(input.now_mono_ms);
+                } else if let Some(last) = self.last_strike_mono_ms {
+                    if input.now_mono_ms.saturating_sub(last) >= 500 {
+                        self.quiet_strikes = self.quiet_strikes.saturating_add(1);
+                        self.last_strike_mono_ms = Some(input.now_mono_ms);
+                    }
+                }
+            }
+        }
+
+        if self.quiet_strikes >= 2 && self.can_fire(input.now_mono_ms) {
+            self.rehook_attempts = self.rehook_attempts.saturating_add(1);
+            self.last_rehook_mono_ms = Some(input.now_mono_ms);
+            self.reset_strikes();
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Cached UIPI / elevation probe for the active Windows foreground window so the ~900ms
+/// `WH_KEYBOARD_LL` watchdog never opens process handles unless the foreground `(HWND, PID)`
+/// actually changes. Any access denial (PPL / SYSTEM / anti-cheat / High-IL from Medium-IL)
+/// conservatively returns `true` so UIPI-blocked windows never cause false-positive re-hooks.
+#[cfg(windows)]
+#[derive(Default)]
+struct WinFgElevationCache {
+    last_hwnd: usize,
+    last_pid: u32,
+    last_protected: bool,
+}
+
+#[cfg(windows)]
+impl WinFgElevationCache {
+    fn query(&mut self) -> (bool, bool) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                self.last_hwnd = 0;
+                self.last_pid = 0;
+                self.last_protected = false;
+                return (false, false);
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 {
+                return (false, true);
+            }
+            let hwnd_key = fg as usize;
+            if hwnd_key == self.last_hwnd && pid == self.last_pid {
+                return (true, self.last_protected);
+            }
+
+            let protected = {
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if hproc.is_null() {
+                    // Access denied (PPL / SYSTEM / kernel anti-cheat) -> protected.
+                    true
+                } else {
+                    let mut token: HANDLE = std::ptr::null_mut();
+                    let res = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token) == 0
+                        || token.is_null()
+                    {
+                        // Access denied (typically High-IL Admin from Medium-IL) -> protected.
+                        true
+                    } else {
+                        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                        let mut ret_len: u32 = 0;
+                        let ok = GetTokenInformation(
+                            token,
+                            TokenElevation,
+                            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                            &mut ret_len,
+                        );
+                        let _ = CloseHandle(token);
+                        if ok == 0 {
+                            true
+                        } else {
+                            elev.TokenIsElevated != 0
+                        }
+                    };
+                    let _ = CloseHandle(hproc);
+                    res
+                }
+            };
+
+            self.last_hwnd = hwnd_key;
+            self.last_pid = pid;
+            self.last_protected = protected;
+            (true, protected)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn has_windows_live_unseen_key_down(
+    logical_pressed: &[bool; 512],
+    now_tick32: u32,
+    last_kb_tick32: u32,
+) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if !WinKbHookWatchdog::tick32_strictly_older_by(now_tick32, last_kb_tick32, 999) {
+        return false;
+    }
+    for vk in 0x08usize..=0xFEusize {
+        if !is_watchdog_checkable_vk(vk) || is_vk_tracked_pressed(logical_pressed, vk) {
+            continue;
+        }
+        let down = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+        if down {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn check_windows_kb_hook_watchdog(
+    watchdog: &mut WinKbHookWatchdog,
+    fg_cache: &mut WinFgElevationCache,
+    logical_pressed: &[bool; 512],
+) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let paused = HOOKS_PAUSED.load(Ordering::SeqCst);
+    let now_mono_ms = monotonic_ms();
+    let installed_ms = KB_HOOK_INSTALLED_MS.load(Ordering::Relaxed);
+    let hook_installed_age_ms = if installed_ms == 0 {
+        0
+    } else {
+        now_mono_ms.saturating_sub(installed_ms)
+    };
+    let (has_foreground_window, fg_is_elevated_or_protected) = fg_cache.query();
+
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+        return false;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return false;
+    }
+
+    // Read GetTickCount() AFTER GetLastInputInfo() so now_tick32 >= lii.dwTime in wrapping time.
+    let now_tick32 = win_tick_count_u32();
+    let last_kb_tick32 = LAST_KB_HOOK_TICK.load(Ordering::Relaxed);
+    let last_ms_tick32 = LAST_MS_HOOK_TICK.load(Ordering::Relaxed);
+    let last_pen_mono_ms = PEN_LAST_SEEN_MS.load(Ordering::Relaxed);
+
+    let live_unseen_key_down = if !paused
+        && hook_installed_age_ms >= 3_000
+        && has_foreground_window
+        && !fg_is_elevated_or_protected
+    {
+        has_windows_live_unseen_key_down(logical_pressed, now_tick32, last_kb_tick32)
+    } else {
+        false
+    };
+
+    watchdog.evaluate(WinKbHookWatchdogInput {
+        paused,
+        hook_installed_age_ms,
+        has_foreground_window,
+        fg_is_elevated_or_protected,
+        now_mono_ms,
+        now_tick32,
+        last_kb_tick32,
+        last_ms_tick32,
+        last_pen_mono_ms,
+        lii_tick32: lii.dwTime,
+        cursor_pos: (pt.x, pt.y),
+        live_unseen_key_down,
+    })
+}
 
 /// Translates a Win32 `RAWKEYBOARD` event into `(mapped_vk, scan, is_down)` matching
 /// `WH_KEYBOARD_LL`'s extended-key and left/right modifier conventions.
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 pub(crate) fn map_raw_keyboard_event(
     vkey: u16,
     make_code: u16,
@@ -1112,41 +2234,432 @@ pub(crate) fn map_raw_keyboard_event(
     Some((mapped_vk, make_code as u32, is_down))
 }
 
+/// `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`, Win8/10/11)
+/// in little-endian Win32 GUID layout: `Data[0] == 0` when display is off, `1` on, `2` dim.
+#[cfg(any(windows, test))]
+const GUID_CONSOLE_DISPLAY_STATE: [u8; 16] = [
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47, 0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47,
+];
+
+/// `GUID_MONITOR_POWER_ON` (`{02731015-4510-4526-99E6-E5A17EBD1AEA}`, Vista / Win7 SP1 / Win8)
+/// in little-endian Win32 GUID layout: `Data[0] == 0` when monitor is off, `1` when on.
+#[cfg(any(windows, test))]
+const GUID_MONITOR_POWER_ON: [u8; 16] = [
+    0x15, 0x10, 0x73, 0x02, 0x10, 0x45, 0x26, 0x45, 0x99, 0xE6, 0xE5, 0xA1, 0x7E, 0xBD, 0x1A, 0xEA,
+];
+
+#[cfg(any(windows, test))]
+#[inline]
+fn is_display_power_setting_guid(guid: &[u8; 16]) -> bool {
+    *guid == GUID_CONSOLE_DISPLAY_STATE || *guid == GUID_MONITOR_POWER_ON
+}
+
+/// Checks whether a Win32 HID capability entry (`HIDP_VALUE_CAPS` / `HIDP_BUTTON_CAPS`) matches
+/// `target_usage`, supporting both `NotRange` (`is_range == 0`, usage in `usage_min`) and
+/// `Range` (`is_range != 0`, `usage_min..=usage_max`).
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn hid_cap_matches_usage(
+    is_range: u8,
+    usage_min: u16,
+    usage_max: u16,
+    target_usage: u16,
+) -> bool {
+    if is_range != 0 {
+        target_usage >= usage_min && target_usage <= usage_max
+    } else {
+        usage_min == target_usage
+    }
+}
+
+/// Converts a raw unsigned integer returned by `HidP_GetUsageValue` into a signed logical value
+/// according to the descriptor's `(logical_min, bit_size)`, then normalizes to `[0.0, 1.0]`.
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn normalize_hid_axis(
+    raw: u32,
+    logical_min: i32,
+    logical_max: i32,
+    bit_size: u16,
+) -> f32 {
+    let val: i32 = if logical_min < 0 && bit_size > 0 && bit_size < 32 {
+        let sign_bit = 1u32 << (bit_size - 1);
+        let mask = (1u32 << bit_size).wrapping_sub(1);
+        let masked = raw & mask;
+        if (masked & sign_bit) != 0 {
+            (masked | !mask) as i32
+        } else {
+            masked as i32
+        }
+    } else {
+        raw as i32
+    };
+    let span = (i64::from(logical_max) - i64::from(logical_min)).max(1) as f32;
+    ((i64::from(val) - i64::from(logical_min)) as f32 / span).clamp(0.0, 1.0)
+}
+
+/// Single normalized finger contact extracted from a Windows Precision Touchpad HID report
+/// (`UsagePage 0x0D / Usage 0x05`, #226).
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct PtpContact {
+    pub id: u32,
+    pub nx: f32,
+    pub ny: f32,
+    pub tip_switch: bool,
+    pub confident: bool,
+}
+
+/// Reassembles both Parallel (all contacts in one HID report) and Hybrid (multi-packet scan frames
+/// where packet 1 carries `Contact Count = N > 0` and continuation packets carry `Contact Count = 0`)
+/// Windows Precision Touchpad reports into complete per-scan contact frames (#226).
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PtpFrameAssembler {
+    expected_contacts: usize,
+    frame_scan_time: Option<u32>,
+    frame_started_ms: u64,
+    collected: Vec<PtpContact>,
+}
+
+#[cfg(any(windows, test))]
+impl PtpFrameAssembler {
+    const HYBRID_CONTINUATION_TIMEOUT_MS: u64 = 40;
+    const MAX_CONTACTS_PER_FRAME: usize = 16;
+
+    pub(crate) fn reset(&mut self) {
+        self.expected_contacts = 0;
+        self.frame_scan_time = None;
+        self.frame_started_ms = 0;
+        self.collected.clear();
+    }
+
+    /// Feeds one parsed HID input report. Returns `Some(&[PtpContact])` as soon as a full scan
+    /// frame is complete (immediately in Parallel mode, or upon the final continuation packet in
+    /// Hybrid mode).
+    pub(crate) fn push_report(
+        &mut self,
+        contact_count: Option<u32>,
+        scan_time: Option<u32>,
+        report_slots: &[PtpContact],
+        now_ms: u64,
+    ) -> Option<&[PtpContact]> {
+        let Some(cc) = contact_count else {
+            // Non-standard touchpad without `Contact Count (0x54)`: treat every report as complete.
+            self.expected_contacts = 0;
+            self.collected.clear();
+            let take = report_slots.len().min(Self::MAX_CONTACTS_PER_FRAME);
+            self.collected.extend_from_slice(&report_slots[..take]);
+            return Some(&self.collected);
+        };
+
+        if cc > 0 {
+            self.collected.clear();
+            let expected = (cc as usize).min(Self::MAX_CONTACTS_PER_FRAME);
+            let take = expected.min(report_slots.len());
+            self.collected.extend_from_slice(&report_slots[..take]);
+            if self.collected.len() >= expected || take == 0 {
+                self.expected_contacts = 0;
+                self.frame_scan_time = None;
+                return Some(&self.collected);
+            }
+            self.expected_contacts = expected;
+            self.frame_scan_time = scan_time;
+            self.frame_started_ms = now_ms;
+            return None;
+        }
+
+        // `cc == 0`: either Hybrid continuation packet OR an empty/lifted frame.
+        if self.expected_contacts > 0 {
+            let timed_out =
+                now_ms.saturating_sub(self.frame_started_ms) > Self::HYBRID_CONTINUATION_TIMEOUT_MS;
+            let scan_mismatch = self.frame_scan_time.is_some()
+                && scan_time.is_some()
+                && self.frame_scan_time != scan_time;
+            if timed_out || scan_mismatch {
+                self.reset();
+                return Some(&self.collected);
+            }
+            let remaining = self.expected_contacts.saturating_sub(self.collected.len());
+            let take = remaining.min(report_slots.len());
+            self.collected.extend_from_slice(&report_slots[..take]);
+            if self.collected.len() >= self.expected_contacts || take == 0 {
+                self.expected_contacts = 0;
+                self.frame_scan_time = None;
+                return Some(&self.collected);
+            }
+            return None;
+        }
+
+        self.collected.clear();
+        Some(&self.collected)
+    }
+}
+
+/// Detects genuine two-finger scrolling (vertical and horizontal) from raw Windows Precision
+/// Touchpad contact frames so DirectManipulation apps (Chrome, Edge, Electron, Explorer, UWP)
+/// that bypass `WH_MOUSE_LL` (`WM_MOUSEWHEEL`) still drive KuroCat's scroll wheel (#226).
+///
+/// Rejects palm touches (`!confident`), 1-finger cursor motion, 2-finger tap right-clicks,
+/// pinch-to-zoom / rotate gestures, 3/4-finger workspace swipes (+ lift transition cooldown),
+/// and suppresses duplicate output whenever native `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` is active.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PtpScrollRecognizer {
+    prev_pair: Option<[(u32, f32, f32); 2]>,
+    scrolling_active: bool,
+    accum_x: f32,
+    accum_y: f32,
+    last_emit_ms: u64,
+    last_frame_ms: u64,
+    suppress_until_ms: u64,
+}
+
+#[cfg(any(windows, test))]
+impl PtpScrollRecognizer {
+    const START_DEADZONE: f32 = 0.016;
+    const CONTINUE_STEP: f32 = 0.010;
+    const MIN_EMIT_INTERVAL_MS: u64 = 28;
+    const NATIVE_WHEEL_DEDUP_MS: u64 = 100;
+    const MULTI_FINGER_COOLDOWN_MS: u64 = 140;
+    const FRAME_GAP_RESET_MS: u64 = 250;
+    const MAX_SINGLE_FRAME_JUMP: f32 = 0.35;
+
+    pub(crate) fn reset(&mut self) {
+        self.prev_pair = None;
+        self.scrolling_active = false;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.last_frame_ms = 0;
+    }
+
+    pub(crate) fn on_frame(
+        &mut self,
+        contacts: &[PtpContact],
+        now_ms: u64,
+        last_native_wheel_ms: u64,
+    ) -> Option<i16> {
+        let mut active: [PtpContact; 3] = [PtpContact {
+            id: 0,
+            nx: 0.0,
+            ny: 0.0,
+            tip_switch: false,
+            confident: false,
+        }; 3];
+        let mut active_len: usize = 0;
+
+        for c in contacts {
+            if c.tip_switch && c.confident {
+                if active_len < 3 {
+                    active[active_len] = *c;
+                }
+                active_len += 1;
+                if active_len >= 3 {
+                    break;
+                }
+            }
+        }
+
+        if active_len >= 3 {
+            self.reset();
+            self.suppress_until_ms = now_ms.saturating_add(Self::MULTI_FINGER_COOLDOWN_MS);
+            return None;
+        }
+
+        if active_len != 2 {
+            self.reset();
+            return None;
+        }
+
+        if now_ms < self.suppress_until_ms {
+            self.reset();
+            return None;
+        }
+
+        if self.last_frame_ms != 0
+            && now_ms.saturating_sub(self.last_frame_ms) > Self::FRAME_GAP_RESET_MS
+        {
+            self.reset();
+        }
+
+        let (c0, c1) = if active[0].id <= active[1].id {
+            (active[0], active[1])
+        } else {
+            (active[1], active[0])
+        };
+        let curr_pair = [(c0.id, c0.nx, c0.ny), (c1.id, c1.nx, c1.ny)];
+
+        let Some(prev_pair) = self.prev_pair else {
+            self.prev_pair = Some(curr_pair);
+            self.last_frame_ms = now_ms;
+            return None;
+        };
+
+        self.prev_pair = Some(curr_pair);
+        self.last_frame_ms = now_ms;
+
+        if prev_pair[0].0 != curr_pair[0].0 || prev_pair[1].0 != curr_pair[1].0 {
+            self.scrolling_active = false;
+            self.accum_x = 0.0;
+            self.accum_y = 0.0;
+            return None;
+        }
+
+        let dxa = curr_pair[0].1 - prev_pair[0].1;
+        let dya = curr_pair[0].2 - prev_pair[0].2;
+        let dxb = curr_pair[1].1 - prev_pair[1].1;
+        let dyb = curr_pair[1].2 - prev_pair[1].2;
+
+        if dxa.abs() > Self::MAX_SINGLE_FRAME_JUMP
+            || dya.abs() > Self::MAX_SINGLE_FRAME_JUMP
+            || dxb.abs() > Self::MAX_SINGLE_FRAME_JUMP
+            || dyb.abs() > Self::MAX_SINGLE_FRAME_JUMP
+        {
+            self.scrolling_active = false;
+            self.accum_x = 0.0;
+            self.accum_y = 0.0;
+            return None;
+        }
+
+        let cdx = (dxa + dxb) * 0.5;
+        let cdy = (dya + dyb) * 0.5;
+        let centroid_mag = (cdx * cdx + cdy * cdy).sqrt();
+
+        // Reject pinch-to-zoom (including single-anchored-thumb pinch) where separation change
+        // dominates over shared centroid translation.
+        let prev_dist = ((prev_pair[0].1 - prev_pair[1].1).powi(2)
+            + (prev_pair[0].2 - prev_pair[1].2).powi(2))
+        .sqrt();
+        let curr_dist = ((curr_pair[0].1 - curr_pair[1].1).powi(2)
+            + (curr_pair[0].2 - curr_pair[1].2).powi(2))
+        .sqrt();
+        let d_dist = (curr_dist - prev_dist).abs();
+        if d_dist > 0.002 && d_dist > centroid_mag * 1.35 {
+            return None;
+        }
+
+        // Reject anti-parallel pinch/rotation frames where both fingers move in opposite directions.
+        let dot = dxa * dxb + dya * dyb;
+        let mag_a = (dxa * dxa + dya * dya).sqrt();
+        let mag_b = (dxb * dxb + dyb * dyb).sqrt();
+        if mag_a > 0.003 && mag_b > 0.003 && dot < -0.35 * mag_a * mag_b {
+            return None;
+        }
+
+        self.accum_x += cdx;
+        self.accum_y += cdy;
+
+        let dominant = self.accum_y.abs().max(self.accum_x.abs());
+        let threshold = if self.scrolling_active {
+            Self::CONTINUE_STEP
+        } else {
+            Self::START_DEADZONE
+        };
+        if dominant < threshold {
+            return None;
+        }
+
+        self.scrolling_active = true;
+
+        // Deduplicate against native `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` (e.g. Microsoft Word):
+        // consume accumulated travel silently so native wheel remains sole source there.
+        if last_native_wheel_ms != 0
+            && now_ms.saturating_sub(last_native_wheel_ms) <= Self::NATIVE_WHEEL_DEDUP_MS
+        {
+            self.accum_x = 0.0;
+            self.accum_y = 0.0;
+            return None;
+        }
+
+        if self.last_emit_ms != 0
+            && now_ms.saturating_sub(self.last_emit_ms) < Self::MIN_EMIT_INTERVAL_MS
+        {
+            return None;
+        }
+
+        let signed_travel = if self.accum_y.abs() >= self.accum_x.abs() {
+            self.accum_y
+        } else {
+            self.accum_x
+        };
+        let raw_delta = (signed_travel * 3600.0).round() as i32;
+        let delta = if signed_travel >= 0.0 {
+            raw_delta.clamp(15, 120) as i16
+        } else {
+            raw_delta.clamp(-120, -15) as i16
+        };
+
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.last_emit_ms = now_ms;
+        Some(delta)
+    }
+}
+
 #[cfg(windows)]
 mod win_raw_input {
     use super::{
-        is_windows_pen_extra_info, map_raw_keyboard_event, record_pen_input,
-        record_regular_mouse_input, KeySource, RawHookMsg, HOOKS_PAUSED, HOOK_TX,
-        LAST_HOOK_MOUSE_MS, LAST_HOOK_MOUSE_X, LAST_HOOK_MOUSE_Y, WIN_HOOK_LEFT_DOWN,
+        hid_cap_matches_usage, is_display_power_setting_guid, is_windows_pen_extra_info,
+        last_windows_native_wheel_ms, monotonic_ms, normalize_hid_axis,
+        notify_windows_display_sleep_transition, post_windows_thread_msg, record_pen_input,
+        record_regular_mouse_input, record_windows_native_wheel, win_nonzero_tick32,
+        win_tick_count_u32, PtpContact, PtpFrameAssembler, PtpScrollRecognizer, RawHookMsg,
+        HOOKS_PAUSED, HOOK_TX, LAST_HOOK_MOUSE_MS, LAST_HOOK_MOUSE_X, LAST_HOOK_MOUSE_Y,
+        LAST_MS_HOOK_TICK, WIN_DISPLAY_SLEEP_TRACKER, WIN_HOOK_LEFT_DOWN, WIN_HOOK_TID,
+        WM_KURO_REHOOK_KB,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
-    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, MAPVK_VSC_TO_VK_EX,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetCursorPos, GetSystemMetrics, RI_MOUSE_LEFT_BUTTON_DOWN,
-        RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-        RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_SWAPBUTTON,
-        WM_INPUT,
+        DefWindowProcW, GetCursorPos, GetSystemMetrics, KillTimer, SetTimer,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        PBT_POWERSETTINGCHANGE, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+        RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+        RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_SWAPBUTTON, WM_INPUT, WM_POWERBROADCAST,
+        WM_TIMER, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetTickCount() -> u32;
+    #[repr(C)]
+    struct PowerBroadcastSetting {
+        power_setting: [u8; 16],
+        data_length: u32,
+        data: [u8; 1],
     }
 
+    pub(super) const TIMER_ID_LIFECYCLE_REHOOK: usize = 0x4B52; // 'KR'
+    const LIFECYCLE_REHOOK_DEBOUNCE_MS: u32 = 800;
+
     const RID_INPUT: u32 = 0x1000_0003;
+    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+    const RIDI_DEVICEINFO: u32 = 0x2000_000B;
     const RIM_TYPEMOUSE: u32 = 0;
+    #[allow(dead_code)]
     const RIM_TYPEKEYBOARD: u32 = 1;
-    const RIDEV_REMOVE: u32 = 0x0000_0001;
-    const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+    const RIM_TYPEHID: u32 = 2;
+    pub(super) const RIDEV_REMOVE: u32 = 0x0000_0001;
+    pub(super) const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+    const RI_MOUSE_HWHEEL: u32 = 0x0800;
     const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+
+    const HIDP_INPUT: i32 = 0;
+    const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+    const USAGE_PAGE_GENERIC: u16 = 0x01;
+    const USAGE_GENERIC_X: u16 = 0x30;
+    const USAGE_GENERIC_Y: u16 = 0x31;
+    pub(super) const USAGE_PAGE_DIGITIZER: u16 = 0x0D;
+    pub(super) const USAGE_DIGITIZER_TOUCH_PAD: u16 = 0x05;
+    const USAGE_DIGITIZER_FINGER: u16 = 0x22;
+    const USAGE_DIGITIZER_TIP_SWITCH: u16 = 0x42;
+    const USAGE_DIGITIZER_CONFIDENCE: u16 = 0x47;
+    const USAGE_DIGITIZER_CONTACT_ID: u16 = 0x51;
+    const USAGE_DIGITIZER_CONTACT_COUNT: u16 = 0x54;
+    const USAGE_DIGITIZER_SCAN_TIME: u16 = 0x56;
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -1165,6 +2678,103 @@ mod win_raw_input {
         pub dw_size: u32,
         pub h_device: HANDLE,
         pub w_param: WPARAM,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct RawHidPrefix {
+        pub dw_size_hid: u32,
+        pub dw_count: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub(super) struct RidDeviceInfoHid {
+        pub dw_vendor_id: u32,
+        pub dw_product_id: u32,
+        pub dw_version_number: u32,
+        pub us_usage_page: u16,
+        pub us_usage: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub(super) struct RidDeviceInfo {
+        pub cb_size: u32,
+        pub dw_type: u32,
+        pub hid: RidDeviceInfoHid,
+        pub _union_pad: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub(super) struct HidpCaps {
+        pub usage: u16,
+        pub usage_page: u16,
+        pub input_report_byte_length: u16,
+        pub output_report_byte_length: u16,
+        pub feature_report_byte_length: u16,
+        pub reserved: [u16; 17],
+        pub number_link_collection_nodes: u16,
+        pub number_input_button_caps: u16,
+        pub number_input_value_caps: u16,
+        pub number_input_data_indices: u16,
+        pub number_output_button_caps: u16,
+        pub number_output_value_caps: u16,
+        pub number_output_data_indices: u16,
+        pub number_feature_button_caps: u16,
+        pub number_feature_value_caps: u16,
+        pub number_feature_data_indices: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub(super) struct HidpValueCaps {
+        pub usage_page: u16,
+        pub report_id: u8,
+        pub is_alias: u8,
+        pub bit_field: u16,
+        pub link_collection: u16,
+        pub link_usage: u16,
+        pub link_usage_page: u16,
+        pub is_range: u8,
+        pub is_string_range: u8,
+        pub is_designator_range: u8,
+        pub is_absolute: u8,
+        pub has_null: u8,
+        pub reserved: u8,
+        pub bit_size: u16,
+        pub report_count: u16,
+        pub reserved2: [u16; 5],
+        pub units_exp: u32,
+        pub units: u32,
+        pub logical_min: i32,
+        pub logical_max: i32,
+        pub physical_min: i32,
+        pub physical_max: i32,
+        pub usage_min: u16,
+        pub usage_max: u16,
+        pub _rest: [u16; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub(super) struct HidpButtonCaps {
+        pub usage_page: u16,
+        pub report_id: u8,
+        pub is_alias: u8,
+        pub bit_field: u16,
+        pub link_collection: u16,
+        pub link_usage: u16,
+        pub link_usage_page: u16,
+        pub is_range: u8,
+        pub is_string_range: u8,
+        pub is_designator_range: u8,
+        pub is_absolute: u8,
+        pub reserved: [u32; 10],
+        pub usage_min: u16,
+        pub usage_max: u16,
+        pub _rest: [u16; 6],
     }
 
     #[repr(C)]
@@ -1215,6 +2825,7 @@ mod win_raw_input {
         pub _pad: [u8; 40],
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     #[derive(Copy, Clone)]
     pub(super) struct RawInput {
@@ -1226,19 +2837,137 @@ mod win_raw_input {
         unsafe extern "system" fn(*const RawInputDevice, u32, u32) -> i32;
     type GetRawInputDataFn =
         unsafe extern "system" fn(isize, u32, *mut c_void, *mut u32, u32) -> u32;
+    type GetRawInputDeviceInfoWFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, *mut u32) -> u32;
+
+    type HidPGetCapsFn = unsafe extern "system" fn(*const c_void, *mut HidpCaps) -> i32;
+    type HidPGetValueCapsFn =
+        unsafe extern "system" fn(i32, *mut HidpValueCaps, *mut u16, *const c_void) -> i32;
+    type HidPGetButtonCapsFn =
+        unsafe extern "system" fn(i32, *mut HidpButtonCaps, *mut u16, *const c_void) -> i32;
+    type HidPGetUsagesFn = unsafe extern "system" fn(
+        i32,
+        u16,
+        u16,
+        *mut u16,
+        *mut u32,
+        *const c_void,
+        *mut u8,
+        u32,
+    ) -> i32;
+    type HidPGetUsageValueFn = unsafe extern "system" fn(
+        i32,
+        u16,
+        u16,
+        u16,
+        *mut u32,
+        *const c_void,
+        *const u8,
+        u32,
+    ) -> i32;
 
     #[derive(Copy, Clone)]
     pub(super) struct User32RawInputApi {
         register: RegisterRawInputDevicesFn,
         get_data: GetRawInputDataFn,
+        get_info: Option<GetRawInputDeviceInfoWFn>,
+    }
+
+    #[derive(Copy, Clone)]
+    pub(super) struct HidRawInputApi {
+        get_caps: HidPGetCapsFn,
+        get_value_caps: HidPGetValueCapsFn,
+        get_button_caps: HidPGetButtonCapsFn,
+        get_usages: HidPGetUsagesFn,
+        get_usage_value: HidPGetUsageValueFn,
+    }
+
+    #[derive(Copy, Clone)]
+    struct PtpAxisRange {
+        logical_min: i32,
+        logical_max: i32,
+        bit_size: u16,
+    }
+
+    #[derive(Copy, Clone)]
+    struct PtpFingerSlot {
+        link_collection: u16,
+        is_finger_link: bool,
+        x: PtpAxisRange,
+        y: PtpAxisRange,
+        has_contact_id: bool,
+        has_tip_switch: bool,
+        has_confidence: bool,
+    }
+
+    struct PtpDeviceLayout {
+        report_id: u8,
+        contact_count_link: Option<u16>,
+        scan_time_link: Option<u16>,
+        slots: Vec<PtpFingerSlot>,
+    }
+
+    enum CachedPtpEntry {
+        Ignored {
+            handle: usize,
+        },
+        Touchpad {
+            handle: usize,
+            preparsed: Vec<u8>,
+            layout: PtpDeviceLayout,
+            assembler: PtpFrameAssembler,
+            recognizer: PtpScrollRecognizer,
+        },
+    }
+
+    impl CachedPtpEntry {
+        fn handle(&self) -> usize {
+            match self {
+                Self::Ignored { handle } | Self::Touchpad { handle, .. } => *handle,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PtpThreadState {
+        hid: Option<HidRawInputApi>,
+        devices: Vec<CachedPtpEntry>,
+        raw_buf: Vec<u8>,
+        report_scratch: Vec<u8>,
+        slot_contacts: Vec<PtpContact>,
     }
 
     thread_local! {
         static RAW_INPUT_API: Cell<Option<User32RawInputApi>> = const { Cell::new(None) };
+        static PTP_STATE: RefCell<PtpThreadState> = RefCell::new(PtpThreadState::default());
     }
 
-    pub(super) fn set_thread_api(api: Option<User32RawInputApi>) {
+    pub(super) fn set_thread_api(api: Option<User32RawInputApi>, hid: Option<HidRawInputApi>) {
         RAW_INPUT_API.with(|c| c.set(api));
+        PTP_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.hid = hid;
+            if api.is_none() || hid.is_none() {
+                st.devices.clear();
+            }
+        });
+    }
+
+    pub(super) fn reset_ptp_gestures() {
+        PTP_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            for entry in &mut st.devices {
+                if let CachedPtpEntry::Touchpad {
+                    assembler,
+                    recognizer,
+                    ..
+                } = entry
+                {
+                    assembler.reset();
+                    recognizer.reset();
+                }
+            }
+        });
     }
 
     pub(super) fn load_user32_raw_input_api() -> Option<User32RawInputApi> {
@@ -1256,31 +2985,110 @@ mod win_raw_input {
             }
             let reg = GetProcAddress(hmod, b"RegisterRawInputDevices\0".as_ptr())?;
             let get = GetProcAddress(hmod, b"GetRawInputData\0".as_ptr())?;
+            let info = GetProcAddress(hmod, b"GetRawInputDeviceInfoW\0".as_ptr()).map(|p| {
+                std::mem::transmute::<*const c_void, GetRawInputDeviceInfoWFn>(p as *const c_void)
+            });
             Some(User32RawInputApi {
                 register: std::mem::transmute(reg as *const c_void),
                 get_data: std::mem::transmute(get as *const c_void),
+                get_info: info,
             })
         }
+    }
+
+    /// Dynamically loads `hid.dll` (`HidP_*`, present since Windows XP / Win7 SP1) so Precision
+    /// Touchpad parsing introduces zero static imports and zero Win8+ dependency (#226).
+    pub(super) fn load_hid_raw_input_api() -> Option<(HMODULE, HidRawInputApi)> {
+        const HID_DLL: [u16; 8] = [
+            b'h' as u16, b'i' as u16, b'd' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+            b'l' as u16, 0,
+        ];
+        unsafe {
+            let hmod = LoadLibraryW(HID_DLL.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let Some(c) = GetProcAddress(hmod, b"HidP_GetCaps\0".as_ptr()) else {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(hmod);
+                return None;
+            };
+            let Some(vc) = GetProcAddress(hmod, b"HidP_GetValueCaps\0".as_ptr()) else {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(hmod);
+                return None;
+            };
+            let Some(bc) = GetProcAddress(hmod, b"HidP_GetButtonCaps\0".as_ptr()) else {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(hmod);
+                return None;
+            };
+            let Some(u) = GetProcAddress(hmod, b"HidP_GetUsages\0".as_ptr()) else {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(hmod);
+                return None;
+            };
+            let Some(uv) = GetProcAddress(hmod, b"HidP_GetUsageValue\0".as_ptr()) else {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(hmod);
+                return None;
+            };
+            Some((
+                hmod,
+                HidRawInputApi {
+                    get_caps: std::mem::transmute(c as *const c_void),
+                    get_value_caps: std::mem::transmute(vc as *const c_void),
+                    get_button_caps: std::mem::transmute(bc as *const c_void),
+                    get_usages: std::mem::transmute(u as *const c_void),
+                    get_usage_value: std::mem::transmute(uv as *const c_void),
+                },
+            ))
+        }
+    }
+
+    /// Returns the passive Raw Input registration array: Mouse (`0x01/0x02`) ONLY.
+    /// Deliberately excludes Keyboard (`0x01/0x06`) so `WH_KEYBOARD_LL` remains the sole keyboard
+    /// capture path and `tao`'s main-thread keyboard Raw Input registration is never clobbered (#185).
+    pub(super) fn passive_mouse_register_devices(hwnd: HWND) -> [RawInputDevice; 1] {
+        [RawInputDevice {
+            us_usage_page: 0x01, // Generic Desktop
+            us_usage: 0x02,      // Mouse ONLY
+            dw_flags: RIDEV_INPUTSINK,
+            hwnd_target: hwnd,
+        }]
+    }
+
+    pub(super) fn passive_mouse_remove_devices() -> [RawInputDevice; 1] {
+        [RawInputDevice {
+            us_usage_page: 0x01,
+            us_usage: 0x02,
+            dw_flags: RIDEV_REMOVE,
+            hwnd_target: std::ptr::null_mut(),
+        }]
+    }
+
+    /// Returns the background Raw Input registration array for Windows Precision Touchpads
+    /// (`UsagePage 0x0D` Digitizer / `Usage 0x05` Touch Pad, `RIDEV_INPUTSINK`) so two-finger
+    /// scrolling in DirectManipulation apps (Chrome, Edge, Electron, UWP) is captured without
+    /// DLL injection (#226). Delivers zero events on desktop PCs without a Precision Touchpad.
+    pub(super) fn ptp_touchpad_register_devices(hwnd: HWND) -> [RawInputDevice; 1] {
+        [RawInputDevice {
+            us_usage_page: USAGE_PAGE_DIGITIZER,
+            us_usage: USAGE_DIGITIZER_TOUCH_PAD,
+            dw_flags: RIDEV_INPUTSINK,
+            hwnd_target: hwnd,
+        }]
+    }
+
+    pub(super) fn ptp_touchpad_remove_devices() -> [RawInputDevice; 1] {
+        [RawInputDevice {
+            us_usage_page: USAGE_PAGE_DIGITIZER,
+            us_usage: USAGE_DIGITIZER_TOUCH_PAD,
+            dw_flags: RIDEV_REMOVE,
+            hwnd_target: std::ptr::null_mut(),
+        }]
     }
 
     pub(super) unsafe fn register_passive_devices(
         api: &User32RawInputApi,
         hwnd: HWND,
     ) -> bool {
-        let devs = [
-            RawInputDevice {
-                us_usage_page: 0x01, // Generic Desktop
-                us_usage: 0x02,      // Mouse
-                dw_flags: RIDEV_INPUTSINK,
-                hwnd_target: hwnd,
-            },
-            RawInputDevice {
-                us_usage_page: 0x01, // Generic Desktop
-                us_usage: 0x06,      // Keyboard
-                dw_flags: RIDEV_INPUTSINK,
-                hwnd_target: hwnd,
-            },
-        ];
+        let devs = passive_mouse_register_devices(hwnd);
         (api.register)(
             devs.as_ptr(),
             devs.len() as u32,
@@ -1289,25 +3097,660 @@ mod win_raw_input {
     }
 
     pub(super) unsafe fn unregister_passive_devices(api: &User32RawInputApi) {
-        let devs = [
-            RawInputDevice {
-                us_usage_page: 0x01,
-                us_usage: 0x02,
-                dw_flags: RIDEV_REMOVE,
-                hwnd_target: std::ptr::null_mut(),
-            },
-            RawInputDevice {
-                us_usage_page: 0x01,
-                us_usage: 0x06,
-                dw_flags: RIDEV_REMOVE,
-                hwnd_target: std::ptr::null_mut(),
-            },
-        ];
+        let devs = passive_mouse_remove_devices();
         let _ = (api.register)(
             devs.as_ptr(),
             devs.len() as u32,
             std::mem::size_of::<RawInputDevice>() as u32,
         );
+    }
+
+    pub(super) unsafe fn register_ptp_devices(api: &User32RawInputApi, hwnd: HWND) -> bool {
+        let devs = ptp_touchpad_register_devices(hwnd);
+        (api.register)(
+            devs.as_ptr(),
+            devs.len() as u32,
+            std::mem::size_of::<RawInputDevice>() as u32,
+        ) != 0
+    }
+
+    pub(super) unsafe fn unregister_ptp_devices(api: &User32RawInputApi) {
+        let devs = ptp_touchpad_remove_devices();
+        let _ = (api.register)(
+            devs.as_ptr(),
+            devs.len() as u32,
+            std::mem::size_of::<RawInputDevice>() as u32,
+        );
+    }
+
+    unsafe fn inspect_ptp_device(
+        api: &User32RawInputApi,
+        hid: &HidRawInputApi,
+        h_device: HANDLE,
+    ) -> CachedPtpEntry {
+        let handle = h_device as usize;
+        let Some(get_info) = api.get_info else {
+            return CachedPtpEntry::Ignored { handle };
+        };
+
+        let mut info = RidDeviceInfo {
+            cb_size: std::mem::size_of::<RidDeviceInfo>() as u32,
+            ..Default::default()
+        };
+        let mut info_size = std::mem::size_of::<RidDeviceInfo>() as u32;
+        let got = get_info(
+            h_device,
+            RIDI_DEVICEINFO,
+            (&mut info as *mut RidDeviceInfo) as *mut c_void,
+            &mut info_size,
+        );
+        if got == u32::MAX
+            || info.dw_type != RIM_TYPEHID
+            || info.hid.us_usage_page != USAGE_PAGE_DIGITIZER
+            || info.hid.us_usage != USAGE_DIGITIZER_TOUCH_PAD
+        {
+            return CachedPtpEntry::Ignored { handle };
+        }
+
+        let mut pp_size: u32 = 0;
+        let res = get_info(
+            h_device,
+            RIDI_PREPARSEDDATA,
+            std::ptr::null_mut(),
+            &mut pp_size,
+        );
+        if res == u32::MAX || pp_size == 0 || pp_size > 131_072 {
+            return CachedPtpEntry::Ignored { handle };
+        }
+        let mut preparsed = vec![0u8; pp_size as usize];
+        let mut actual_pp = pp_size;
+        let got_pp = get_info(
+            h_device,
+            RIDI_PREPARSEDDATA,
+            preparsed.as_mut_ptr() as *mut c_void,
+            &mut actual_pp,
+        );
+        if got_pp == u32::MAX {
+            return CachedPtpEntry::Ignored { handle };
+        }
+
+        let mut caps = HidpCaps::default();
+        if (hid.get_caps)(preparsed.as_ptr() as *const c_void, &mut caps) != HIDP_STATUS_SUCCESS
+            || caps.usage_page != USAGE_PAGE_DIGITIZER
+            || caps.usage != USAGE_DIGITIZER_TOUCH_PAD
+        {
+            return CachedPtpEntry::Ignored { handle };
+        }
+
+        let mut value_caps = Vec::new();
+        if caps.number_input_value_caps > 0 {
+            let mut vc_len = caps.number_input_value_caps;
+            value_caps.resize(vc_len as usize, HidpValueCaps::default());
+            if (hid.get_value_caps)(
+                HIDP_INPUT,
+                value_caps.as_mut_ptr(),
+                &mut vc_len,
+                preparsed.as_ptr() as *const c_void,
+            ) != HIDP_STATUS_SUCCESS
+            {
+                value_caps.clear();
+            } else {
+                value_caps.truncate(vc_len as usize);
+            }
+        }
+
+        let mut button_caps = Vec::new();
+        if caps.number_input_button_caps > 0 {
+            let mut bc_len = caps.number_input_button_caps;
+            button_caps.resize(bc_len as usize, HidpButtonCaps::default());
+            if (hid.get_button_caps)(
+                HIDP_INPUT,
+                button_caps.as_mut_ptr(),
+                &mut bc_len,
+                preparsed.as_ptr() as *const c_void,
+            ) != HIDP_STATUS_SUCCESS
+            {
+                button_caps.clear();
+            } else {
+                button_caps.truncate(bc_len as usize);
+            }
+        }
+
+        let mut report_id: u8 = 0;
+        let mut contact_count_link: Option<u16> = None;
+        for vc in &value_caps {
+            if vc.usage_page == USAGE_PAGE_DIGITIZER
+                && hid_cap_matches_usage(
+                    vc.is_range,
+                    vc.usage_min,
+                    vc.usage_max,
+                    USAGE_DIGITIZER_CONTACT_COUNT,
+                )
+            {
+                contact_count_link = Some(vc.link_collection);
+                report_id = vc.report_id;
+                break;
+            }
+        }
+
+        // Fallback report_id discovery if `Contact Count` is absent on a non-standard pad.
+        if report_id == 0 && contact_count_link.is_none() {
+            if let Some(vc) = value_caps.iter().find(|vc| {
+                vc.usage_page == USAGE_PAGE_GENERIC
+                    && hid_cap_matches_usage(vc.is_range, vc.usage_min, vc.usage_max, USAGE_GENERIC_X)
+                    && (vc.link_usage_page == USAGE_PAGE_DIGITIZER
+                        && vc.link_usage == USAGE_DIGITIZER_FINGER)
+            }) {
+                report_id = vc.report_id;
+            }
+        }
+
+        let mut scan_time_link: Option<u16> = None;
+        for vc in &value_caps {
+            if (report_id == 0 || vc.report_id == report_id)
+                && vc.usage_page == USAGE_PAGE_DIGITIZER
+                && hid_cap_matches_usage(
+                    vc.is_range,
+                    vc.usage_min,
+                    vc.usage_max,
+                    USAGE_DIGITIZER_SCAN_TIME,
+                )
+            {
+                scan_time_link = Some(vc.link_collection);
+                break;
+            }
+        }
+
+        #[derive(Default)]
+        struct SlotBuilder {
+            link_collection: u16,
+            is_finger_link: bool,
+            x: Option<PtpAxisRange>,
+            y: Option<PtpAxisRange>,
+            has_contact_id: bool,
+            has_tip_switch: bool,
+            has_confidence: bool,
+        }
+
+        let mut builders: Vec<SlotBuilder> = Vec::new();
+        let find_or_insert = |builders: &mut Vec<SlotBuilder>, link: u16| -> usize {
+            if let Some(idx) = builders.iter().position(|b| b.link_collection == link) {
+                idx
+            } else {
+                builders.push(SlotBuilder {
+                    link_collection: link,
+                    ..Default::default()
+                });
+                builders.len() - 1
+            }
+        };
+
+        for vc in &value_caps {
+            if report_id != 0 && vc.report_id != report_id {
+                continue;
+            }
+            let is_finger = vc.link_usage_page == USAGE_PAGE_DIGITIZER
+                && vc.link_usage == USAGE_DIGITIZER_FINGER;
+            let axis = PtpAxisRange {
+                logical_min: vc.logical_min,
+                logical_max: vc.logical_max,
+                bit_size: vc.bit_size,
+            };
+            if vc.usage_page == USAGE_PAGE_GENERIC {
+                let has_x = hid_cap_matches_usage(
+                    vc.is_range,
+                    vc.usage_min,
+                    vc.usage_max,
+                    USAGE_GENERIC_X,
+                );
+                let has_y = hid_cap_matches_usage(
+                    vc.is_range,
+                    vc.usage_min,
+                    vc.usage_max,
+                    USAGE_GENERIC_Y,
+                );
+                if has_x || has_y {
+                    let idx = find_or_insert(&mut builders, vc.link_collection);
+                    if is_finger {
+                        builders[idx].is_finger_link = true;
+                    }
+                    if has_x {
+                        builders[idx].x = Some(axis);
+                    }
+                    if has_y {
+                        builders[idx].y = Some(axis);
+                    }
+                }
+            } else if vc.usage_page == USAGE_PAGE_DIGITIZER
+                && hid_cap_matches_usage(
+                    vc.is_range,
+                    vc.usage_min,
+                    vc.usage_max,
+                    USAGE_DIGITIZER_CONTACT_ID,
+                )
+            {
+                let idx = find_or_insert(&mut builders, vc.link_collection);
+                if is_finger {
+                    builders[idx].is_finger_link = true;
+                }
+                builders[idx].has_contact_id = true;
+            }
+        }
+
+        for bc in &button_caps {
+            if report_id != 0 && bc.report_id != report_id {
+                continue;
+            }
+            if bc.usage_page != USAGE_PAGE_DIGITIZER {
+                continue;
+            }
+            let has_tip = hid_cap_matches_usage(
+                bc.is_range,
+                bc.usage_min,
+                bc.usage_max,
+                USAGE_DIGITIZER_TIP_SWITCH,
+            );
+            let has_conf = hid_cap_matches_usage(
+                bc.is_range,
+                bc.usage_min,
+                bc.usage_max,
+                USAGE_DIGITIZER_CONFIDENCE,
+            );
+            if has_tip || has_conf {
+                if let Some(b) = builders
+                    .iter_mut()
+                    .find(|b| b.link_collection == bc.link_collection)
+                {
+                    if bc.link_usage_page == USAGE_PAGE_DIGITIZER
+                        && bc.link_usage == USAGE_DIGITIZER_FINGER
+                    {
+                        b.is_finger_link = true;
+                    }
+                    if has_tip {
+                        b.has_tip_switch = true;
+                    }
+                    if has_conf {
+                        b.has_confidence = true;
+                    }
+                }
+            }
+        }
+
+        let mut slots: Vec<PtpFingerSlot> = builders
+            .into_iter()
+            .filter_map(|b| {
+                Some(PtpFingerSlot {
+                    link_collection: b.link_collection,
+                    is_finger_link: b.is_finger_link,
+                    x: b.x?,
+                    y: b.y?,
+                    has_contact_id: b.has_contact_id,
+                    has_tip_switch: b.has_tip_switch,
+                    has_confidence: b.has_confidence,
+                })
+            })
+            .collect();
+
+        if slots.iter().any(|s| s.is_finger_link) {
+            slots.retain(|s| s.is_finger_link);
+        } else if slots.iter().any(|s| s.link_collection > 0) {
+            slots.retain(|s| s.link_collection > 0);
+        }
+        slots.sort_by_key(|s| s.link_collection);
+
+        if slots.is_empty() {
+            return CachedPtpEntry::Ignored { handle };
+        }
+
+        CachedPtpEntry::Touchpad {
+            handle,
+            preparsed,
+            layout: PtpDeviceLayout {
+                report_id,
+                contact_count_link,
+                scan_time_link,
+                slots,
+            },
+            assembler: PtpFrameAssembler::default(),
+            recognizer: PtpScrollRecognizer::default(),
+        }
+    }
+
+    unsafe fn process_ptp_hid_input(
+        api: &User32RawInputApi,
+        raw_bytes: &[u8],
+        header: RawInputHeader,
+    ) {
+        let hdr_len = std::mem::size_of::<RawInputHeader>();
+        let prefix_len = std::mem::size_of::<RawHidPrefix>();
+        let data_offset = hdr_len + prefix_len;
+        if header.h_device.is_null() || raw_bytes.len() < data_offset {
+            return;
+        }
+        let hid_prefix =
+            std::ptr::read_unaligned(raw_bytes.as_ptr().add(hdr_len) as *const RawHidPrefix);
+        let pkt_size = hid_prefix.dw_size_hid as usize;
+        let pkt_count = (hid_prefix.dw_count as usize).min(32);
+        if pkt_size == 0 || pkt_count == 0 || data_offset + pkt_size > raw_bytes.len() {
+            return;
+        }
+
+        PTP_STATE.with(|cell| {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(hid) = st.hid else {
+                return;
+            };
+            let h_key = header.h_device as usize;
+            let dev_idx = match st.devices.iter().position(|d| d.handle() == h_key) {
+                Some(i) => i,
+                None => {
+                    if st.devices.len() >= 16 {
+                        st.devices.remove(0);
+                    }
+                    let entry = inspect_ptp_device(api, &hid, header.h_device);
+                    st.devices.push(entry);
+                    st.devices.len() - 1
+                }
+            };
+
+            let state = &mut *st;
+            let CachedPtpEntry::Touchpad {
+                preparsed,
+                layout,
+                assembler,
+                recognizer,
+                ..
+            } = &mut state.devices[dev_idx]
+            else {
+                return;
+            };
+
+            let now_ms = monotonic_ms();
+            let last_native_ms = last_windows_native_wheel_ms();
+            let max_pkts = ((raw_bytes.len() - data_offset) / pkt_size).min(pkt_count);
+
+            for pkt_idx in 0..max_pkts {
+                let start = data_offset + pkt_idx * pkt_size;
+                let report = &raw_bytes[start..start + pkt_size];
+                if layout.report_id != 0 && report.first().copied() != Some(layout.report_id) {
+                    continue;
+                }
+
+                let contact_count = layout.contact_count_link.and_then(|cc_link| {
+                    let mut val: u32 = 0;
+                    let status = (hid.get_usage_value)(
+                        HIDP_INPUT,
+                        USAGE_PAGE_DIGITIZER,
+                        cc_link,
+                        USAGE_DIGITIZER_CONTACT_COUNT,
+                        &mut val,
+                        preparsed.as_ptr() as *const c_void,
+                        report.as_ptr(),
+                        report.len() as u32,
+                    );
+                    (status == HIDP_STATUS_SUCCESS).then_some(val)
+                });
+
+                let scan_time = layout.scan_time_link.and_then(|st_link| {
+                    let mut val: u32 = 0;
+                    let status = (hid.get_usage_value)(
+                        HIDP_INPUT,
+                        USAGE_PAGE_DIGITIZER,
+                        st_link,
+                        USAGE_DIGITIZER_SCAN_TIME,
+                        &mut val,
+                        preparsed.as_ptr() as *const c_void,
+                        report.as_ptr(),
+                        report.len() as u32,
+                    );
+                    (status == HIDP_STATUS_SUCCESS).then_some(val)
+                });
+
+                state.report_scratch.clear();
+                state.report_scratch.extend_from_slice(report);
+                state.slot_contacts.clear();
+
+                for slot in &layout.slots {
+                    let mut tip_switch = !slot.has_tip_switch;
+                    let mut confident = !slot.has_confidence;
+
+                    if slot.has_tip_switch || slot.has_confidence {
+                        let mut usages = [0u16; 32];
+                        let mut count = usages.len() as u32;
+                        let status = (hid.get_usages)(
+                            HIDP_INPUT,
+                            USAGE_PAGE_DIGITIZER,
+                            slot.link_collection,
+                            usages.as_mut_ptr(),
+                            &mut count,
+                            preparsed.as_ptr() as *const c_void,
+                            state.report_scratch.as_mut_ptr(),
+                            state.report_scratch.len() as u32,
+                        );
+                        if status == HIDP_STATUS_SUCCESS {
+                            let active_usages = &usages[..(count as usize).min(usages.len())];
+                            if slot.has_tip_switch {
+                                tip_switch = active_usages.contains(&USAGE_DIGITIZER_TIP_SWITCH);
+                            }
+                            if slot.has_confidence {
+                                confident = active_usages.contains(&USAGE_DIGITIZER_CONFIDENCE);
+                            }
+                        } else {
+                            tip_switch = false;
+                        }
+                    }
+
+                    let id = if slot.has_contact_id {
+                        let mut cid: u32 = 0;
+                        let status = (hid.get_usage_value)(
+                            HIDP_INPUT,
+                            USAGE_PAGE_DIGITIZER,
+                            slot.link_collection,
+                            USAGE_DIGITIZER_CONTACT_ID,
+                            &mut cid,
+                            preparsed.as_ptr() as *const c_void,
+                            report.as_ptr(),
+                            report.len() as u32,
+                        );
+                        if status == HIDP_STATUS_SUCCESS {
+                            cid
+                        } else {
+                            u32::from(slot.link_collection)
+                        }
+                    } else {
+                        u32::from(slot.link_collection)
+                    };
+
+                    let mut raw_x: u32 = 0;
+                    let mut raw_y: u32 = 0;
+                    let ok_x = (hid.get_usage_value)(
+                        HIDP_INPUT,
+                        USAGE_PAGE_GENERIC,
+                        slot.link_collection,
+                        USAGE_GENERIC_X,
+                        &mut raw_x,
+                        preparsed.as_ptr() as *const c_void,
+                        report.as_ptr(),
+                        report.len() as u32,
+                    ) == HIDP_STATUS_SUCCESS;
+                    let ok_y = (hid.get_usage_value)(
+                        HIDP_INPUT,
+                        USAGE_PAGE_GENERIC,
+                        slot.link_collection,
+                        USAGE_GENERIC_Y,
+                        &mut raw_y,
+                        preparsed.as_ptr() as *const c_void,
+                        report.as_ptr(),
+                        report.len() as u32,
+                    ) == HIDP_STATUS_SUCCESS;
+
+                    if ok_x && ok_y {
+                        state.slot_contacts.push(PtpContact {
+                            id,
+                            nx: normalize_hid_axis(
+                                raw_x,
+                                slot.x.logical_min,
+                                slot.x.logical_max,
+                                slot.x.bit_size,
+                            ),
+                            ny: normalize_hid_axis(
+                                raw_y,
+                                slot.y.logical_min,
+                                slot.y.logical_max,
+                                slot.y.bit_size,
+                            ),
+                            tip_switch,
+                            confident,
+                        });
+                    }
+                }
+
+                if let Some(frame) =
+                    assembler.push_report(contact_count, scan_time, &state.slot_contacts, now_ms)
+                {
+                    if let Some(delta) = recognizer.on_frame(frame, now_ms, last_native_ms) {
+                        LAST_MS_HOOK_TICK.store(win_nonzero_tick32(), Ordering::Relaxed);
+                        record_regular_mouse_input();
+                        if let Some(tx) = HOOK_TX.get() {
+                            let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    unsafe fn dispatch_raw_input_packet(api: &User32RawInputApi, raw_bytes: &[u8]) {
+        let hdr_size = std::mem::size_of::<RawInputHeader>();
+        if raw_bytes.len() < hdr_size {
+            return;
+        }
+        let header = std::ptr::read_unaligned(raw_bytes.as_ptr() as *const RawInputHeader);
+        match header.dw_type {
+            RIM_TYPEMOUSE => {
+                if raw_bytes.len() >= hdr_size + std::mem::size_of::<RawMouse>() {
+                    // Record mouse heartbeat BEFORE any button filter or 32ms
+                    // move throttle so Signal 2 watchdog never mistakes mouse
+                    // activity for silent keyboard input.
+                    LAST_MS_HOOK_TICK.store(win_nonzero_tick32(), Ordering::Relaxed);
+                    if let Some(tx) = HOOK_TX.get() {
+                        let mouse = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(hdr_size) as *const RawMouse,
+                        );
+                        let extra_info = mouse.ul_extra_information as usize;
+                        let is_pen = extra_info != 0 && is_windows_pen_extra_info(extra_info);
+
+                        let btn_flags = mouse.anon.buttons.us_button_flags as u32;
+                        if btn_flags != 0 {
+                            let has_lr = (btn_flags
+                                & (RI_MOUSE_LEFT_BUTTON_DOWN
+                                    | RI_MOUSE_LEFT_BUTTON_UP
+                                    | RI_MOUSE_RIGHT_BUTTON_DOWN
+                                    | RI_MOUSE_RIGHT_BUTTON_UP))
+                                != 0;
+                            let swapped = has_lr && GetSystemMetrics(SM_SWAPBUTTON) != 0;
+
+                            if is_pen {
+                                record_pen_input();
+                            } else if (btn_flags
+                                & (RI_MOUSE_LEFT_BUTTON_DOWN
+                                    | RI_MOUSE_RIGHT_BUTTON_DOWN
+                                    | RI_MOUSE_MIDDLE_BUTTON_DOWN
+                                    | RI_MOUSE_WHEEL
+                                    | RI_MOUSE_HWHEEL))
+                                != 0
+                            {
+                                record_regular_mouse_input();
+                            }
+
+                            if (btn_flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
+                                if swapped {
+                                    let _ = tx.try_send(RawHookMsg::MouseDown("right"));
+                                } else {
+                                    WIN_HOOK_LEFT_DOWN.store(true, Ordering::Release);
+                                    let _ = tx.try_send(RawHookMsg::MouseDown("left"));
+                                }
+                            }
+                            if (btn_flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
+                                if swapped {
+                                    let _ = tx.try_send(RawHookMsg::MouseUp("right"));
+                                } else {
+                                    WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
+                                    let _ = tx.try_send(RawHookMsg::MouseUp("left"));
+                                }
+                            }
+                            if (btn_flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
+                                if swapped {
+                                    WIN_HOOK_LEFT_DOWN.store(true, Ordering::Release);
+                                    let _ = tx.try_send(RawHookMsg::MouseDown("left"));
+                                } else {
+                                    let _ = tx.try_send(RawHookMsg::MouseDown("right"));
+                                }
+                            }
+                            if (btn_flags & RI_MOUSE_RIGHT_BUTTON_UP) != 0 {
+                                if swapped {
+                                    WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
+                                    let _ = tx.try_send(RawHookMsg::MouseUp("left"));
+                                } else {
+                                    let _ = tx.try_send(RawHookMsg::MouseUp("right"));
+                                }
+                            }
+                            if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
+                                let _ = tx.try_send(RawHookMsg::MouseDown("middle"));
+                            }
+                            if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_UP) != 0 {
+                                let _ = tx.try_send(RawHookMsg::MouseUp("middle"));
+                            }
+                            if (btn_flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL)) != 0 {
+                                record_windows_native_wheel();
+                                let delta = mouse.anon.buttons.us_button_data as i16;
+                                let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
+                            }
+                        }
+
+                        if mouse.l_last_x != 0
+                            || mouse.l_last_y != 0
+                            || (mouse.us_flags & MOUSE_MOVE_ABSOLUTE) != 0
+                        {
+                            // Zero-syscall GetTickCount() pre-throttle (>= 32ms) so
+                            // 1000Hz-8000Hz CAD/gaming mice only query GetCursorPos ~30Hz.
+                            let now_ms = win_tick_count_u32();
+                            let prev_ms = LAST_HOOK_MOUSE_MS.load(Ordering::Relaxed);
+                            let lx = LAST_HOOK_MOUSE_X.load(Ordering::Relaxed);
+                            if lx == i32::MIN || now_ms.wrapping_sub(prev_ms) >= 32 {
+                                LAST_HOOK_MOUSE_MS.store(now_ms, Ordering::Relaxed);
+                                let mut pt = POINT { x: 0, y: 0 };
+                                if GetCursorPos(&mut pt) != 0 {
+                                    let ly = LAST_HOOK_MOUSE_Y.load(Ordering::Relaxed);
+                                    if lx == i32::MIN
+                                        || (pt.x as i64 - lx as i64).abs() > 1
+                                        || (pt.y as i64 - ly as i64).abs() > 1
+                                    {
+                                        LAST_HOOK_MOUSE_X.store(pt.x, Ordering::Relaxed);
+                                        LAST_HOOK_MOUSE_Y.store(pt.y, Ordering::Relaxed);
+                                        if is_pen {
+                                            record_pen_input();
+                                        } else {
+                                            record_regular_mouse_input();
+                                        }
+                                        let _ = tx.try_send(RawHookMsg::MouseMove {
+                                            x: pt.x,
+                                            y: pt.y,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RIM_TYPEHID => {
+                process_ptp_hid_input(api, raw_bytes, header);
+            }
+            _ => {}
+        }
     }
 
     pub(super) unsafe extern "system" fn wnd_proc(
@@ -1316,168 +3759,132 @@ mod win_raw_input {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_INPUT && !HOOKS_PAUSED.load(Ordering::Relaxed) {
-            if let Some(api) = RAW_INPUT_API.with(|c| c.get()) {
-                let mut raw: RawInput = std::mem::zeroed();
-                let mut size = std::mem::size_of::<RawInput>() as u32;
-                let hdr_size = std::mem::size_of::<RawInputHeader>() as u32;
-                let copied = (api.get_data)(
-                    lparam,
-                    RID_INPUT,
-                    &mut raw as *mut RawInput as *mut c_void,
-                    &mut size,
-                    hdr_size,
-                );
-                if copied != u32::MAX && (copied as usize) >= hdr_size as usize {
-                    if let Some(tx) = HOOK_TX.get() {
-                        match raw.header.dw_type {
-                            RIM_TYPEKEYBOARD => {
-                                if (copied as usize)
-                                    >= std::mem::size_of::<RawInputHeader>()
-                                        + std::mem::size_of::<RawKeyboard>()
-                                {
-                                    let kb = raw.data.keyboard;
-                                    if let Some((vk, scan, is_down)) = map_raw_keyboard_event(
-                                        kb.vkey,
-                                        kb.make_code,
-                                        kb.flags,
-                                        |sc| MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX),
-                                    ) {
-                                        if is_down {
-                                            let _ = tx.try_send(RawHookMsg::KeyDown {
-                                                vk,
-                                                scan,
-                                                source: KeySource::Primary,
-                                            });
-                                        } else {
-                                            let _ = tx.try_send(RawHookMsg::KeyUp {
-                                                vk,
-                                                scan,
-                                                source: KeySource::Primary,
-                                            });
-                                        }
+        if msg == WM_INPUT {
+            if !HOOKS_PAUSED.load(Ordering::Relaxed) {
+                if let Some(api) = RAW_INPUT_API.with(|c| c.get()) {
+                    let hdr_size = std::mem::size_of::<RawInputHeader>() as u32;
+                    // Fast 1-syscall stack path handles all mouse packets and normal PTP HID frames
+                    // without touching heap or RefCell; oversized batched HID falls back to raw_buf.
+                    let mut stack_buf = [0u8; 512];
+                    let mut size = stack_buf.len() as u32;
+                    let copied = (api.get_data)(
+                        lparam,
+                        RID_INPUT,
+                        stack_buf.as_mut_ptr() as *mut c_void,
+                        &mut size,
+                        hdr_size,
+                    );
+                    if copied != u32::MAX && copied >= hdr_size {
+                        dispatch_raw_input_packet(&api, &stack_buf[..copied as usize]);
+                    } else {
+                        let mut needed: u32 = 0;
+                        let res = (api.get_data)(
+                            lparam,
+                            RID_INPUT,
+                            std::ptr::null_mut(),
+                            &mut needed,
+                            hdr_size,
+                        );
+                        if res != u32::MAX && needed >= hdr_size && needed <= 32_768 {
+                            let mut fetched = Vec::new();
+                            PTP_STATE.with(|cell| {
+                                if let Ok(mut st) = cell.try_borrow_mut() {
+                                    if st.raw_buf.len() < needed as usize {
+                                        st.raw_buf.resize(needed as usize, 0);
+                                    }
+                                    let mut actual = needed;
+                                    let got = (api.get_data)(
+                                        lparam,
+                                        RID_INPUT,
+                                        st.raw_buf.as_mut_ptr() as *mut c_void,
+                                        &mut actual,
+                                        hdr_size,
+                                    );
+                                    if got != u32::MAX && got >= hdr_size {
+                                        fetched.extend_from_slice(&st.raw_buf[..got as usize]);
                                     }
                                 }
+                            });
+                            if !fetched.is_empty() {
+                                dispatch_raw_input_packet(&api, &fetched);
                             }
-                            RIM_TYPEMOUSE => {
-                                if (copied as usize)
-                                    >= std::mem::size_of::<RawInputHeader>()
-                                        + std::mem::size_of::<RawMouse>()
-                                {
-                                    let mouse = raw.data.mouse;
-                                    let extra_info = mouse.ul_extra_information as usize;
-                                    let is_pen =
-                                        extra_info != 0 && is_windows_pen_extra_info(extra_info);
-
-                                    let btn_flags = mouse.anon.buttons.us_button_flags as u32;
-                                    if btn_flags != 0 {
-                                        let has_lr = (btn_flags
-                                            & (RI_MOUSE_LEFT_BUTTON_DOWN
-                                                | RI_MOUSE_LEFT_BUTTON_UP
-                                                | RI_MOUSE_RIGHT_BUTTON_DOWN
-                                                | RI_MOUSE_RIGHT_BUTTON_UP))
-                                            != 0;
-                                        let swapped =
-                                            has_lr && GetSystemMetrics(SM_SWAPBUTTON) != 0;
-
-                                        if is_pen {
-                                            record_pen_input();
-                                        } else if (btn_flags
-                                            & (RI_MOUSE_LEFT_BUTTON_DOWN
-                                                | RI_MOUSE_RIGHT_BUTTON_DOWN
-                                                | RI_MOUSE_MIDDLE_BUTTON_DOWN
-                                                | RI_MOUSE_WHEEL))
-                                            != 0
-                                        {
-                                            record_regular_mouse_input();
-                                        }
-
-                                        if (btn_flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
-                                            if swapped {
-                                                let _ = tx.try_send(RawHookMsg::MouseDown("right"));
-                                            } else {
-                                                WIN_HOOK_LEFT_DOWN.store(true, Ordering::Release);
-                                                let _ = tx.try_send(RawHookMsg::MouseDown("left"));
-                                            }
-                                        }
-                                        if (btn_flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
-                                            if swapped {
-                                                let _ = tx.try_send(RawHookMsg::MouseUp("right"));
-                                            } else {
-                                                WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
-                                                let _ = tx.try_send(RawHookMsg::MouseUp("left"));
-                                            }
-                                        }
-                                        if (btn_flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
-                                            if swapped {
-                                                WIN_HOOK_LEFT_DOWN.store(true, Ordering::Release);
-                                                let _ = tx.try_send(RawHookMsg::MouseDown("left"));
-                                            } else {
-                                                let _ = tx.try_send(RawHookMsg::MouseDown("right"));
-                                            }
-                                        }
-                                        if (btn_flags & RI_MOUSE_RIGHT_BUTTON_UP) != 0 {
-                                            if swapped {
-                                                WIN_HOOK_LEFT_DOWN.store(false, Ordering::Release);
-                                                let _ = tx.try_send(RawHookMsg::MouseUp("left"));
-                                            } else {
-                                                let _ = tx.try_send(RawHookMsg::MouseUp("right"));
-                                            }
-                                        }
-                                        if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
-                                            let _ = tx.try_send(RawHookMsg::MouseDown("middle"));
-                                        }
-                                        if (btn_flags & RI_MOUSE_MIDDLE_BUTTON_UP) != 0 {
-                                            let _ = tx.try_send(RawHookMsg::MouseUp("middle"));
-                                        }
-                                        if (btn_flags & RI_MOUSE_WHEEL) != 0 {
-                                            let delta = mouse.anon.buttons.us_button_data as i16;
-                                            let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
-                                        }
-                                    }
-
-                                    if mouse.l_last_x != 0
-                                        || mouse.l_last_y != 0
-                                        || (mouse.us_flags & MOUSE_MOVE_ABSOLUTE) != 0
-                                    {
-                                        // Zero-syscall GetTickCount() pre-throttle (>= 32ms) so
-                                        // 1000Hz-8000Hz CAD/gaming mice only query GetCursorPos ~30Hz.
-                                        let now_ms = GetTickCount();
-                                        let prev_ms = LAST_HOOK_MOUSE_MS.load(Ordering::Relaxed);
-                                        let lx = LAST_HOOK_MOUSE_X.load(Ordering::Relaxed);
-                                        if lx == i32::MIN || now_ms.wrapping_sub(prev_ms) >= 32 {
-                                            LAST_HOOK_MOUSE_MS.store(now_ms, Ordering::Relaxed);
-                                            let mut pt = POINT { x: 0, y: 0 };
-                                            if GetCursorPos(&mut pt) != 0 {
-                                                let ly = LAST_HOOK_MOUSE_Y.load(Ordering::Relaxed);
-                                                if lx == i32::MIN
-                                                    || (pt.x as i64 - lx as i64).abs() > 1
-                                                    || (pt.y as i64 - ly as i64).abs() > 1
-                                                {
-                                                    LAST_HOOK_MOUSE_X
-                                                        .store(pt.x, Ordering::Relaxed);
-                                                    LAST_HOOK_MOUSE_Y
-                                                        .store(pt.y, Ordering::Relaxed);
-                                                    if is_pen {
-                                                        record_pen_input();
-                                                    } else {
-                                                        record_regular_mouse_input();
-                                                    }
-                                                    let _ = tx.try_send(RawHookMsg::MouseMove {
-                                                        x: pt.x,
-                                                        y: pt.y,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
             }
+        } else if msg == WM_POWERBROADCAST {
+            let event = wparam as u32;
+            if event == PBT_APMSUSPEND {
+                reset_ptp_gestures();
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_system_suspend();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+            } else if matches!(
+                event,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+            ) {
+                reset_ptp_gestures();
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_system_resume();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+                let _ = SetTimer(
+                    hwnd,
+                    TIMER_ID_LIFECYCLE_REHOOK,
+                    LIFECYCLE_REHOOK_DEBOUNCE_MS,
+                    None,
+                );
+            } else if event == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                let pbs = &*(lparam as *const PowerBroadcastSetting);
+                if is_display_power_setting_guid(&pbs.power_setting) && pbs.data_length >= 1 {
+                    let monitor_off = pbs.data[0] == 0;
+                    if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                        let next = guard.on_monitor_power(monitor_off);
+                        drop(guard);
+                        notify_windows_display_sleep_transition(next);
+                    }
+                }
+            }
+        } else if msg == WM_WTSSESSION_CHANGE {
+            let event = wparam as u32;
+            if matches!(
+                event,
+                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT
+            ) {
+                reset_ptp_gestures();
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_session_lock();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+            } else if matches!(
+                event,
+                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT
+            ) {
+                reset_ptp_gestures();
+                if let Ok(mut guard) = WIN_DISPLAY_SLEEP_TRACKER.lock() {
+                    let next = guard.on_session_unlock();
+                    drop(guard);
+                    notify_windows_display_sleep_transition(next);
+                }
+                let _ = SetTimer(
+                    hwnd,
+                    TIMER_ID_LIFECYCLE_REHOOK,
+                    LIFECYCLE_REHOOK_DEBOUNCE_MS,
+                    None,
+                );
+            }
+        } else if msg == WM_TIMER && wparam == TIMER_ID_LIFECYCLE_REHOOK {
+            let _ = KillTimer(hwnd, TIMER_ID_LIFECYCLE_REHOOK);
+            if !HOOKS_PAUSED.load(Ordering::SeqCst) {
+                // wParam = 1 signals power/session resume so WIN_HOOK_TID refreshes both
+                // WH_KEYBOARD_LL and (when active) WH_MOUSE_LL cleanly.
+                post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_REHOOK_KB, 1, 0);
+            }
+            return 0;
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -1533,12 +3940,36 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: usize, lparam: i
     if code >= 0 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         let msg = wparam as u32;
+        let tick = if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+            let t = win_nonzero_tick32();
+            LAST_KB_HOOK_TICK.store(t, Ordering::Relaxed);
+            t
+        } else {
+            0
+        };
         // Distinguish Numpad Enter (VK_RETURN with LLKHF_EXTENDED=0x01) from main Enter for 108-key layouts
         let mapped_vk = if kb.vkCode == 0x0d && (kb.flags & 0x01) != 0 {
             0x10d
         } else {
             kb.vkCode
         };
+        if matches!(mapped_vk, 0x11 | 0xA2 | 0xA3) {
+            match msg {
+                WM_KEYDOWN | WM_SYSKEYDOWN => WIN_HOOK_CTRL_DOWN.store(true, Ordering::Relaxed),
+                WM_KEYUP | WM_SYSKEYUP => WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed),
+                _ => {}
+            }
+        } else if is_cad_confirming_typing_key(
+            msg,
+            mapped_vk,
+            kb.flags,
+            WIN_HOOK_CTRL_DOWN.load(Ordering::Relaxed),
+        ) {
+            LAST_TYPING_KB_HOOK_TICK.store(
+                if tick != 0 { tick } else { win_nonzero_tick32() },
+                Ordering::Relaxed,
+            );
+        }
         if let Some(tx) = HOOK_TX.get() {
             match msg {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1568,8 +3999,12 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
         CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
         WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     };
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
 
     if code >= 0 {
+        // Record mouse heartbeat BEFORE the 24ms move throttle and button filter so Signal 2
+        // watchdog never mistakes mouse moves/side buttons/horizontal wheel for silent keyboard input.
+        LAST_MS_HOOK_TICK.store(win_nonzero_tick32(), Ordering::Relaxed);
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         let msg = wparam as u32;
         let is_pen = ms.dwExtraInfo != 0 && is_windows_pen_extra_info(ms.dwExtraInfo);
@@ -1642,12 +4077,13 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
                     }
                     let _ = tx.try_send(RawHookMsg::MouseUp("middle"));
                 }
-                WM_MOUSEWHEEL => {
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                     if is_pen {
                         record_pen_input();
                     } else {
                         record_regular_mouse_input();
                     }
+                    record_windows_native_wheel();
                     let delta = ((ms.mouseData >> 16) & 0xffff) as i16;
                     let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
                 }
@@ -1658,43 +4094,43 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
+/// Pure, non-blocking Windows low-level hook thread (`WH_KEYBOARD_LL`, non-passive `WH_MOUSE_LL`,
+/// `WM_HOTKEY`, and `WM_KURO_REHOOK_KB`). Deliberately runs NO `WM_INPUT` window, NO `app.emit()`,
+/// NO mutex locks, and NO `std::thread::spawn()` so it can never stall for `LowLevelHooksTimeout`.
 #[cfg(windows)]
-fn run_windows_hook_loop(app: AppHandle) {
+fn run_windows_hook_loop() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW,
-        RegisterClassExW, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW, HHOOK,
-        HWND_MESSAGE, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WNDCLASSEXW,
+        DispatchMessageW, GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+        HHOOK, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
     };
 
     unsafe {
         boost_hook_thread_scheduling();
 
-        // Ensure the thread message queue exists before publishing WIN_HOOK_TID
+        // Ensure the thread message queue exists before publishing WIN_HOOK_TID.
         let mut init_msg: MSG = std::mem::zeroed();
         PeekMessageW(&mut init_msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         WIN_HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
 
+        let notify_hotkey_status = |status: &'static str| {
+            if let Some(tx) = HOOK_TX.get() {
+                let _ = tx.try_send(RawHookMsg::PauseHotkeyStatus(status));
+            }
+        };
+
         let mut hotkey_registered = false;
-        let apply_pause_hotkey = |registered: &mut bool, app: &AppHandle| {
+        let apply_pause_hotkey = |registered: &mut bool| {
             if *registered {
                 let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PAUSE_GUARD);
                 *registered = false;
             }
-            let spec = pause_hotkey_store()
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if spec.is_empty() {
-                PAUSE_HOTKEY_STATE.store(0, Ordering::SeqCst);
-                let _ = app.emit("kuro-pause-hotkey-status", "disabled");
-                return;
-            }
-            if let Some((ctrl, alt, shift, vk)) = crate::config::parse_pause_hotkey_vk(&spec) {
+            let packed = WIN_PAUSE_HOTKEY_PACKED.load(Ordering::SeqCst);
+            if let Some((ctrl, alt, shift, vk)) = unpack_win_pause_hotkey(packed) {
                 let mut mods = MOD_NOREPEAT;
                 if ctrl {
                     mods |= MOD_CONTROL;
@@ -1708,132 +4144,55 @@ fn run_windows_hook_loop(app: AppHandle) {
                 if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PAUSE_GUARD, mods, vk) != 0 {
                     *registered = true;
                     PAUSE_HOTKEY_STATE.store(1, Ordering::SeqCst);
-                    let _ = app.emit("kuro-pause-hotkey-status", "active");
+                    notify_hotkey_status("active");
                 } else {
                     PAUSE_HOTKEY_STATE.store(2, Ordering::SeqCst);
-                    let _ = app.emit("kuro-pause-hotkey-status", "conflict");
+                    notify_hotkey_status("conflict");
                 }
             } else {
                 PAUSE_HOTKEY_STATE.store(0, Ordering::SeqCst);
-                let _ = app.emit("kuro-pause-hotkey-status", "disabled");
+                notify_hotkey_status("disabled");
             }
         };
-        apply_pause_hotkey(&mut hotkey_registered, &app);
+        apply_pause_hotkey(&mut hotkey_registered);
 
         let hmod = GetModuleHandleW(std::ptr::null());
-        let raw_api = win_raw_input::load_user32_raw_input_api();
-        win_raw_input::set_thread_api(raw_api);
-
-        // Create a lightweight hidden message-only window (`HWND_MESSAGE`) to receive passive
-        // Raw Input (`RIDEV_INPUTSINK`) while heavy CAD/GPU/game apps are foreground (#152).
-        let raw_class_name: Vec<u16> = "KuroCatRawInputMsgWin\0".encode_utf16().collect();
-        let mut raw_class_registered = false;
-        let msg_hwnd = if raw_api.is_some() {
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: 0,
-                lpfnWndProc: Some(win_raw_input::wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hmod,
-                hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: raw_class_name.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
-            };
-            if RegisterClassExW(&wc) != 0 {
-                raw_class_registered = true;
-            }
-            CreateWindowExW(
-                0,
-                raw_class_name.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                hmod,
-                std::ptr::null(),
-            )
-        } else {
-            std::ptr::null_mut()
-        };
-
         let mut kb_hook: HHOOK = std::ptr::null_mut();
         let mut ms_hook: HHOOK = std::ptr::null_mut();
-        let mut raw_input_active = false;
 
-        let reconcile_capture_mode = |kb_hook: &mut HHOOK,
-                                      ms_hook: &mut HHOOK,
-                                      raw_input_active: &mut bool| {
+        let reconcile_capture_mode = |kb_hook: &mut HHOOK, ms_hook: &mut HHOOK| {
             let paused = HOOKS_PAUSED.load(Ordering::SeqCst);
             let want_passive = PASSIVE_RAW_INPUT_REQUESTED.load(Ordering::SeqCst);
+            let raw_ready = RAW_MOUSE_READY.load(Ordering::SeqCst);
+            let plan = plan_windows_capture_mode(paused, want_passive, raw_ready);
 
-            if paused {
-                if *raw_input_active {
-                    if let Some(ref api) = raw_api {
-                        win_raw_input::unregister_passive_devices(api);
-                    }
-                    *raw_input_active = false;
-                }
-                if !kb_hook.is_null() {
-                    UnhookWindowsHookEx(*kb_hook);
-                    *kb_hook = std::ptr::null_mut();
-                }
-                if !ms_hook.is_null() {
-                    UnhookWindowsHookEx(*ms_hook);
-                    *ms_hook = std::ptr::null_mut();
-                }
-                return;
-            }
-
-            if want_passive {
-                if !*raw_input_active && !msg_hwnd.is_null() {
-                    if let Some(ref api) = raw_api {
-                        if win_raw_input::register_passive_devices(api, msg_hwnd) {
-                            *raw_input_active = true;
-                        }
-                    }
-                }
-                if *raw_input_active {
-                    // Passive Raw Input succeeded: unhook synchronous WH_*_LL hooks so Windows
-                    // RawInputThread has ZERO kernel hook blocking during CAD panning/zooming.
+            if plan.use_kb_hook {
+                if kb_hook.is_null() {
+                    *kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
                     if !kb_hook.is_null() {
-                        UnhookWindowsHookEx(*kb_hook);
-                        *kb_hook = std::ptr::null_mut();
+                        KB_HOOK_INSTALLED_MS.store(monotonic_ms(), Ordering::Relaxed);
                     }
-                    if !ms_hook.is_null() {
-                        UnhookWindowsHookEx(*ms_hook);
-                        *ms_hook = std::ptr::null_mut();
-                    }
-                    return;
                 }
-                // Registration failed: gracefully fall back to WH_KEYBOARD_LL + WH_MOUSE_LL.
-            } else if *raw_input_active {
-                if let Some(ref api) = raw_api {
-                    win_raw_input::unregister_passive_devices(api);
-                }
-                *raw_input_active = false;
+            } else if !kb_hook.is_null() {
+                UnhookWindowsHookEx(*kb_hook);
+                *kb_hook = std::ptr::null_mut();
+                KB_HOOK_INSTALLED_MS.store(0, Ordering::Relaxed);
+                WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
             }
 
-            if kb_hook.is_null() {
-                *kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
-            }
-            if ms_hook.is_null() {
-                *ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
+            if plan.use_ms_hook {
+                if ms_hook.is_null() {
+                    *ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
+                }
+            } else if !ms_hook.is_null() {
+                UnhookWindowsHookEx(*ms_hook);
+                *ms_hook = std::ptr::null_mut();
             }
         };
 
-        // Honor both HOOKS_PAUSED and PASSIVE_RAW_INPUT_REQUESTED right from startup
-        // (e.g. if AutoCAD was already foreground when KuroCat launched).
-        reconcile_capture_mode(&mut kb_hook, &mut ms_hook, &mut raw_input_active);
+        // Honor HOOKS_PAUSED, PASSIVE_RAW_INPUT_REQUESTED, and RAW_MOUSE_READY right from startup.
+        reconcile_capture_mode(&mut kb_hook, &mut ms_hook);
 
-        let mut last_pause_hotkey_at = Instant::now() - Duration::from_secs(1);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if !msg.hwnd.is_null() {
@@ -1843,33 +4202,48 @@ fn run_windows_hook_loop(app: AppHandle) {
             if msg.message == WM_KURO_PAUSE_TOGGLE
                 || msg.message == WM_KURO_SET_PASSIVE_RAW_INPUT
             {
-                reconcile_capture_mode(&mut kb_hook, &mut ms_hook, &mut raw_input_active);
+                reconcile_capture_mode(&mut kb_hook, &mut ms_hook);
+            } else if msg.message == WM_KURO_REHOOK_KB {
+                WIN_HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
+                if !HOOKS_PAUSED.load(Ordering::SeqCst) {
+                    let want_passive = PASSIVE_RAW_INPUT_REQUESTED.load(Ordering::SeqCst);
+                    let raw_ready = RAW_MOUSE_READY.load(Ordering::SeqCst);
+                    let plan = plan_windows_capture_mode(false, want_passive, raw_ready);
+
+                    if plan.use_kb_hook {
+                        // Install the fresh WH_KEYBOARD_LL at the head of Windows' LIFO hook chain
+                        // BEFORE removing the old handle so zero keystrokes are lost in flight and
+                        // a transient failure never leaves us unhooked (#185).
+                        let fresh_kb =
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hmod, 0);
+                        if !fresh_kb.is_null() {
+                            if !kb_hook.is_null() {
+                                UnhookWindowsHookEx(kb_hook);
+                            }
+                            kb_hook = fresh_kb;
+                            KB_HOOK_INSTALLED_MS.store(monotonic_ms(), Ordering::Relaxed);
+                            KB_REHOOK_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    // On OS power/session resume (wParam == 1), also refresh WH_MOUSE_LL if active.
+                    if msg.wParam == 1 && plan.use_ms_hook {
+                        if !ms_hook.is_null() {
+                            UnhookWindowsHookEx(ms_hook);
+                        }
+                        ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hmod, 0);
+                    }
+                }
             } else if msg.message == WM_KURO_SET_PAUSE_HOTKEY {
-                apply_pause_hotkey(&mut hotkey_registered, &app);
+                apply_pause_hotkey(&mut hotkey_registered);
             } else if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID_PAUSE_GUARD as usize {
-                let now = Instant::now();
-                if now.duration_since(last_pause_hotkey_at) >= Duration::from_millis(240) {
-                    last_pause_hotkey_at = now;
-                    let app_toggle = app.clone();
-                    std::thread::spawn(move || {
-                        let _ = crate::tray::toggle_pause_guard(&app_toggle);
-                    });
+                if let Some(tx) = HOOK_TX.get() {
+                    let _ = tx.try_send(RawHookMsg::TogglePauseHotkey);
                 }
             }
         }
 
-        if raw_input_active {
-            if let Some(ref api) = raw_api {
-                win_raw_input::unregister_passive_devices(api);
-            }
-        }
-        if !msg_hwnd.is_null() {
-            let _ = DestroyWindow(msg_hwnd);
-        }
-        if raw_class_registered {
-            let _ = UnregisterClassW(raw_class_name.as_ptr(), hmod);
-        }
-        win_raw_input::set_thread_api(None);
+        WIN_HOOK_TID.store(0, Ordering::SeqCst);
         if hotkey_registered {
             let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PAUSE_GUARD);
         }
@@ -1878,6 +4252,270 @@ fn run_windows_hook_loop(app: AppHandle) {
         }
         if !ms_hook.is_null() {
             UnhookWindowsHookEx(ms_hook);
+        }
+    }
+}
+
+/// Dedicated Windows thread (`WIN_RAW_TID`) hosting a zero-size, never-shown top-level hidden
+/// `WS_POPUP` window (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, parent `NULL` so it receives
+/// `WM_POWERBROADCAST`) that handles BOTH:
+/// 1. High-rate 1000-8000Hz passive Raw Input Mouse (`WM_INPUT` / `RIDEV_INPUTSINK`) completely
+///    isolated from the `WH_KEYBOARD_LL` thread;
+/// 2. Proactive OS sleep/wake (`WM_POWERBROADCAST`) and session unlock/console/RDP reconnect
+///    (`WM_WTSSESSION_CHANGE`, dynamically resolved from `wtsapi32.dll` for Win7 SP1 compat)
+///    debounced re-hook notifications to `WIN_HOOK_TID`.
+#[cfg(windows)]
+fn run_windows_raw_mouse_and_lifecycle_loop() {
+    use windows_sys::Win32::Foundation::{BOOL, FreeLibrary, HMODULE, HWND};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW,
+        RegisterClassExW, UnregisterClassW, MSG, PM_NOREMOVE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    type WtsRegisterSessionNotificationFn = unsafe extern "system" fn(HWND, u32) -> BOOL;
+    type WtsUnRegisterSessionNotificationFn = unsafe extern "system" fn(HWND) -> BOOL;
+    type RegisterPowerSettingNotificationFn =
+        unsafe extern "system" fn(HWND, *const [u8; 16], u32) -> *mut std::ffi::c_void;
+    type UnregisterPowerSettingNotificationFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void) -> BOOL;
+    const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+    const WTSAPI32_DLL: [u16; 13] = [
+        b'w' as u16, b't' as u16, b's' as u16, b'a' as u16, b'p' as u16, b'i' as u16, b'3' as u16,
+        b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const USER32_DLL: [u16; 11] = [
+        b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+
+    unsafe {
+        // Ensure the thread message queue exists before publishing WIN_RAW_TID.
+        let mut init_msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut init_msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        WIN_RAW_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let raw_api = win_raw_input::load_user32_raw_input_api();
+        let (h_hid, hid_api) = match win_raw_input::load_hid_raw_input_api() {
+            Some((h, api)) => (h, Some(api)),
+            None => (std::ptr::null_mut(), None),
+        };
+        win_raw_input::set_thread_api(raw_api, hid_api);
+
+        let raw_class_name: Vec<u16> = "KuroCatRawInputMsgWin\0".encode_utf16().collect();
+        let mut raw_class_registered = false;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(win_raw_input::wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hmod,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: raw_class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        if RegisterClassExW(&wc) != 0 {
+            raw_class_registered = true;
+        }
+        // Top-level hidden window (parent = NULL, NOT HWND_MESSAGE) so broadcast WM_POWERBROADCAST
+        // and WTS session notifications are delivered alongside passive Raw Input RIDEV_INPUTSINK.
+        let lifecycle_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            raw_class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hmod,
+            std::ptr::null(),
+        );
+
+        let mut h_wts: HMODULE = std::ptr::null_mut();
+        let mut wts_unregister: Option<WtsUnRegisterSessionNotificationFn> = None;
+        let mut wts_registered = false;
+        let mut power_notify_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut power_unregister: Option<UnregisterPowerSettingNotificationFn> = None;
+        if !lifecycle_hwnd.is_null() {
+            h_wts = LoadLibraryW(WTSAPI32_DLL.as_ptr());
+            if !h_wts.is_null() {
+                if let (Some(reg_proc), Some(unreg_proc)) = (
+                    GetProcAddress(h_wts, b"WTSRegisterSessionNotification\0".as_ptr()),
+                    GetProcAddress(h_wts, b"WTSUnRegisterSessionNotification\0".as_ptr()),
+                ) {
+                    let register_fn: WtsRegisterSessionNotificationFn =
+                        std::mem::transmute(reg_proc as *const std::ffi::c_void);
+                    let unregister_fn: WtsUnRegisterSessionNotificationFn =
+                        std::mem::transmute(unreg_proc as *const std::ffi::c_void);
+                    if register_fn(lifecycle_hwnd, NOTIFY_FOR_THIS_SESSION) != 0 {
+                        wts_registered = true;
+                        wts_unregister = Some(unregister_fn);
+                    }
+                }
+            }
+            let h_user32 = GetModuleHandleW(USER32_DLL.as_ptr());
+            if !h_user32.is_null() {
+                if let (Some(reg_pow), Some(unreg_pow)) = (
+                    GetProcAddress(h_user32, b"RegisterPowerSettingNotification\0".as_ptr()),
+                    GetProcAddress(h_user32, b"UnregisterPowerSettingNotification\0".as_ptr()),
+                ) {
+                    let reg_fn: RegisterPowerSettingNotificationFn =
+                        std::mem::transmute(reg_pow as *const std::ffi::c_void);
+                    let unreg_fn: UnregisterPowerSettingNotificationFn =
+                        std::mem::transmute(unreg_pow as *const std::ffi::c_void);
+                    // Win7 SP1/Vista uses GUID_MONITOR_POWER_ON; Win8/10/11 uses
+                    // GUID_CONSOLE_DISPLAY_STATE (falling back to GUID_MONITOR_POWER_ON if null).
+                    let primary_guid = if crate::win_needs_win7_ulw() {
+                        &GUID_MONITOR_POWER_ON
+                    } else {
+                        &GUID_CONSOLE_DISPLAY_STATE
+                    };
+                    let mut h_reg = reg_fn(
+                        lifecycle_hwnd,
+                        primary_guid,
+                        DEVICE_NOTIFY_WINDOW_HANDLE,
+                    );
+                    if h_reg.is_null() && primary_guid == &GUID_CONSOLE_DISPLAY_STATE {
+                        h_reg = reg_fn(
+                            lifecycle_hwnd,
+                            &GUID_MONITOR_POWER_ON,
+                            DEVICE_NOTIFY_WINDOW_HANDLE,
+                        );
+                    }
+                    if !h_reg.is_null() {
+                        power_notify_handle = h_reg;
+                        power_unregister = Some(unreg_fn);
+                    }
+                }
+            }
+        }
+
+        let mut raw_input_active = false;
+        let mut ptp_raw_active = false;
+        let reconcile_raw_inputs = |raw_input_active: &mut bool, ptp_raw_active: &mut bool| {
+            let paused = HOOKS_PAUSED.load(Ordering::SeqCst);
+            let want_passive = PASSIVE_RAW_INPUT_REQUESTED.load(Ordering::SeqCst);
+            let want_raw_mouse = !paused && want_passive;
+            let want_ptp = !paused && hid_api.is_some();
+
+            if want_raw_mouse {
+                if !*raw_input_active && !lifecycle_hwnd.is_null() {
+                    if let Some(ref api) = raw_api {
+                        if win_raw_input::register_passive_devices(api, lifecycle_hwnd) {
+                            *raw_input_active = true;
+                            RAW_MOUSE_READY.store(true, Ordering::SeqCst);
+                            // Poke WIN_HOOK_TID so WH_MOUSE_LL unhooks ONLY after passive Raw
+                            // Input mouse is confirmed active.
+                            post_windows_thread_msg(
+                                &WIN_HOOK_TID,
+                                WM_KURO_SET_PASSIVE_RAW_INPUT,
+                                1,
+                                0,
+                            );
+                        } else {
+                            RAW_MOUSE_READY.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            } else {
+                let was_active = *raw_input_active;
+                if was_active {
+                    if let Some(ref api) = raw_api {
+                        win_raw_input::unregister_passive_devices(api);
+                    }
+                    *raw_input_active = false;
+                }
+                let was_ready = RAW_MOUSE_READY.swap(false, Ordering::SeqCst);
+                if was_active || was_ready {
+                    // Poke WIN_HOOK_TID so WH_MOUSE_LL re-engages immediately if unpaused.
+                    post_windows_thread_msg(&WIN_HOOK_TID, WM_KURO_SET_PASSIVE_RAW_INPUT, 0, 0);
+                }
+            }
+
+            // Windows Precision Touchpad Raw Input (`0x0D / 0x05`, `RIDEV_INPUTSINK`) stays active
+            // whenever unpaused so two-finger scrolling in DirectManipulation apps (Chrome, Edge,
+            // Electron, Explorer, UWP) drives the scroll wheel even without `WM_MOUSEWHEEL` (#226).
+            if want_ptp {
+                if !*ptp_raw_active && !lifecycle_hwnd.is_null() {
+                    if let Some(ref api) = raw_api {
+                        if win_raw_input::register_ptp_devices(api, lifecycle_hwnd) {
+                            *ptp_raw_active = true;
+                        }
+                    }
+                }
+            } else if *ptp_raw_active {
+                if let Some(ref api) = raw_api {
+                    win_raw_input::unregister_ptp_devices(api);
+                }
+                win_raw_input::reset_ptp_gestures();
+                *ptp_raw_active = false;
+            }
+        };
+
+        // Honor initial startup state (e.g. if AutoCAD was already foreground at launch).
+        reconcile_raw_inputs(&mut raw_input_active, &mut ptp_raw_active);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if !msg.hwnd.is_null() {
+                DispatchMessageW(&msg);
+                continue;
+            }
+            if msg.message == WM_KURO_PAUSE_TOGGLE
+                || msg.message == WM_KURO_SET_PASSIVE_RAW_INPUT
+            {
+                reconcile_raw_inputs(&mut raw_input_active, &mut ptp_raw_active);
+            }
+        }
+
+        WIN_RAW_TID.store(0, Ordering::SeqCst);
+        if raw_input_active {
+            if let Some(ref api) = raw_api {
+                win_raw_input::unregister_passive_devices(api);
+            }
+        }
+        if ptp_raw_active {
+            if let Some(ref api) = raw_api {
+                win_raw_input::unregister_ptp_devices(api);
+            }
+        }
+        RAW_MOUSE_READY.store(false, Ordering::SeqCst);
+        if !lifecycle_hwnd.is_null() {
+            let _ = KillTimer(lifecycle_hwnd, win_raw_input::TIMER_ID_LIFECYCLE_REHOOK);
+            if !power_notify_handle.is_null() {
+                if let Some(unreg_pow) = power_unregister {
+                    let _ = unreg_pow(power_notify_handle);
+                }
+            }
+            if wts_registered {
+                if let Some(unreg) = wts_unregister {
+                    let _ = unreg(lifecycle_hwnd);
+                }
+            }
+            let _ = DestroyWindow(lifecycle_hwnd);
+        }
+        if !h_wts.is_null() {
+            let _ = FreeLibrary(h_wts);
+        }
+        if raw_class_registered {
+            let _ = UnregisterClassW(raw_class_name.as_ptr(), hmod);
+        }
+        win_raw_input::set_thread_api(None, None);
+        if !h_hid.is_null() {
+            let _ = FreeLibrary(h_hid);
         }
     }
 }
@@ -2037,25 +4675,110 @@ pub(crate) fn parse_macos_secure_input_pid(ioreg_output: &str) -> Option<u32> {
     None
 }
 
+/// Apple IOKit `kIOReturnExclusiveAccess` (`iokit_common_err(0x2c5)` = `0xe00002c5`).
+/// Returned by `IOHIDManagerOpen` when another process (such as Karabiner-Elements) holds an
+/// exclusive seize on one matched physical keyboard while non-seized devices still opened cleanly.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_IO_RETURN_EXCLUSIVE_ACCESS: i32 = 0xe000_02c5_u32 as i32;
+
+/// Outcome of calling `IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone)` on macOS (#212).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HidManagerOpenDisposition {
+    /// All matched devices opened cleanly (`kIOReturnSuccess`).
+    Opened,
+    /// At least one physical device is exclusively seized by another driver (e.g. Karabiner-Elements),
+    /// while Apple's `IOHIDManager` still marked the manager open for all non-seized devices
+    /// (such as Karabiner's VirtualHIDKeyboard and built-in keyboards). Keep the manager alive
+    /// instead of tearing it down and retrying in a loop.
+    PartialExclusiveAccess,
+    /// Manager failed to open; caller must still call `IOHIDManagerClose` to release any partially
+    /// opened `IOHIDLibUserClient` handles and back off before retrying.
+    Failed,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_hid_manager_open_result(ret: i32) -> HidManagerOpenDisposition {
+    match ret {
+        0 => HidManagerOpenDisposition::Opened,
+        MACOS_IO_RETURN_EXCLUSIVE_ACCESS => HidManagerOpenDisposition::PartialExclusiveAccess,
+        _ => HidManagerOpenDisposition::Failed,
+    }
+}
+
+/// Capped exponential backoff (seconds) after consecutive macOS `IOHIDManagerOpen` failures or
+/// immediate run-loop exits so KuroCat never hammers `IOServiceOpen` every 2s (#212).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn hid_open_retry_backoff_secs(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 30,
+        _ => 60,
+    }
+}
+
+/// Explicit opt-out (`KUROCAT_MACOS_DISABLE_HID=1|true|yes|on`) to disable the macOS `IOHIDManager`
+/// keyboard channel while keeping `CGEventTap` + `AppKit NSEvent` system keyboard/mouse tracking (#212).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_hid_keyboard_disabled_env(val: Option<&str>) -> bool {
+    val.map(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Resolves macOS `CGEvent` scroll wheel delta from vertical line (`axis1`), fine pixel
+/// (`point_axis1`), horizontal line (`axis2`), and horizontal pixel (`point_axis2`) fields
+/// so slow trackpad scrolling and horizontal two-finger swipes never collapse to `0` (#226).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_scroll_delta(
+    axis1: i64,
+    axis2: i64,
+    point_axis1: i64,
+    point_axis2: i64,
+) -> i16 {
+    let raw = if axis1 != 0 {
+        axis1
+    } else if point_axis1 != 0 {
+        point_axis1
+    } else if axis2 != 0 {
+        axis2
+    } else {
+        point_axis2
+    };
+    raw.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+}
+
 #[cfg(target_os = "macos")]
 pub mod macos_hook {
     use super::{
-        hid_usage_to_vk, parse_macos_secure_input_pid, parse_macos_signing_identity,
-        stale_macos_tcc_services_to_reset, KeySource, RawHookMsg, HOOK_TX, KEY_EVENTS_RECEIVED,
+        classify_hid_manager_open_result, hid_open_retry_backoff_secs, hid_usage_to_vk,
+        is_macos_hid_keyboard_disabled_env, parse_macos_secure_input_pid,
+        parse_macos_signing_identity, resolve_macos_scroll_delta,
+        stale_macos_tcc_services_to_reset, HidManagerOpenDisposition, KeySource, RawHookMsg,
+        HOOK_TX, KEY_EVENTS_RECEIVED,
     };
     use crate::mac_keycodes::{keyboard_action_vk, macos_keycode_to_vk, modifier_down};
+    use crate::mac_modifier_mapping::{is_remappable_modifier, ModifierPresses};
     use block2::{Block, RcBlock};
     use objc2_app_kit::{
         NSEvent, NSEventMask, NSEventType, NSWorkspace, NSWorkspaceDidWakeNotification,
         NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
     };
     use objc2_foundation::NSNotification;
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
     use std::sync::{Once, OnceLock};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tauri::AppHandle;
 
     type CGEventTapProxy = *mut c_void;
@@ -2120,6 +4843,9 @@ pub mod macos_hook {
 
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
     const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
+    const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
+    const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+    const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
@@ -2131,13 +4857,13 @@ pub mod macos_hook {
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 
     const K_IO_HID_OPTIONS_TYPE_NONE: IOOptionBits = 0;
-    const K_IO_RETURN_SUCCESS: IOReturn = 0;
     const K_HID_PAGE_GENERIC_DESKTOP: i32 = 0x01;
     const K_HID_USAGE_GD_KEYBOARD: i32 = 0x06;
     const K_HID_USAGE_GD_KEYPAD: i32 = 0x07;
     const K_HID_PAGE_KEYBOARD_OR_KEYPAD: u32 = 0x07;
 
     // CGEventFlags modifier masks
+    const FLAG_CONTROL: u64 = 0x00040000;
     const FLAG_OPTION: u64 = 0x00080000;
 
     type CGEventTapCallBack = extern "C" fn(
@@ -2174,6 +4900,7 @@ pub mod macos_hook {
         fn CGRequestListenEventAccess() -> bool;
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
         fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+        fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -2292,6 +5019,8 @@ pub mod macos_hook {
         fn IOHIDValueGetIntegerValue(value: IOHIDValueRef) -> isize;
         fn IOHIDElementGetUsagePage(element: IOHIDElementRef) -> u32;
         fn IOHIDElementGetUsage(element: IOHIDElementRef) -> u32;
+        fn IOHIDElementGetDevice(element: IOHIDElementRef) -> IOHIDDeviceRef;
+        fn IOHIDDeviceGetService(device: IOHIDDeviceRef) -> u32;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -2317,6 +5046,19 @@ pub mod macos_hook {
     static RECONNECT_REQUESTED: AtomicBool = AtomicBool::new(false);
     static HID_RECONNECT_REQUESTED: AtomicBool = AtomicBool::new(false);
     static LAST_TICK_WALL_MS: AtomicU64 = AtomicU64::new(0);
+    static MAC_WAKE_GEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEEN_TAP_KEYS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEEN_HID_KEYS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEEN_APPKIT_KEYS: AtomicU64 = AtomicU64::new(0);
+    static LAST_STALL_RECONNECT_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn wake_gen() -> u64 {
+        MAC_WAKE_GEN.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_secure_event_input_enabled() -> bool {
+        unsafe { IsSecureEventInputEnabled() != 0 }
+    }
 
     /// Channel 3 (#63): Passive AppKit `NSEvent` global keyboard monitor backed purely by
     /// Accessibility (`AXIsProcessTrusted`), rescuing keyboard capture on macOS 15/26 when
@@ -2432,6 +5174,7 @@ pub mod macos_hook {
     }
 
     fn request_reconnect() {
+        MAC_WAKE_GEN.fetch_add(1, Ordering::Release);
         HID_RECONNECT_REQUESTED.store(true, Ordering::Release);
         if RECONNECT_REQUESTED.swap(true, Ordering::AcqRel) {
             return;
@@ -2614,7 +5357,7 @@ pub mod macos_hook {
     }
 
     pub fn cursor_pos_points() -> Option<(f64, f64)> {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let ev = CGEventCreate(std::ptr::null());
             if ev.is_null() {
                 return None;
@@ -2622,7 +5365,7 @@ pub mod macos_hook {
             let pt = CGEventGetLocation(ev);
             CFRelease(ev as *const c_void);
             Some((pt.x, pt.y))
-        }
+        })
     }
 
     const MACOS_BUNDLE_ID: &str = "com.kurocat.pet";
@@ -2853,11 +5596,26 @@ pub mod macos_hook {
                         let _ = tx.try_send(RawHookMsg::MouseUp("middle"));
                     }
                     K_CG_EVENT_SCROLL_WHEEL => {
-                        let delta = CGEventGetIntegerValueField(
+                        let axis1 = CGEventGetIntegerValueField(
                             event,
                             K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
-                        ) as i16;
-                        let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
+                        );
+                        let axis2 = CGEventGetIntegerValueField(
+                            event,
+                            K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                        );
+                        let point1 = CGEventGetIntegerValueField(
+                            event,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+                        );
+                        let point2 = CGEventGetIntegerValueField(
+                            event,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                        );
+                        let delta = resolve_macos_scroll_delta(axis1, axis2, point1, point2);
+                        if delta != 0 {
+                            let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
+                        }
                     }
                     _ => {}
                 }
@@ -2875,12 +5633,24 @@ pub mod macos_hook {
         HID_DEVICE_COUNT.fetch_add(1, Ordering::AcqRel);
     }
 
+    extern "C" {
+        fn kurocat_mapped_modifier_usage(service: u32, usage: u32) -> u32;
+    }
+
+    thread_local! {
+        static MODIFIER_PRESSES: RefCell<ModifierPresses> = RefCell::default();
+    }
+
     extern "C" fn hid_device_removed_callback(
         _context: *mut c_void,
         _result: IOReturn,
         _sender: *mut c_void,
-        _device: IOHIDDeviceRef,
+        device: IOHIDDeviceRef,
     ) {
+        if !device.is_null() {
+            let service = unsafe { IOHIDDeviceGetService(device) };
+            MODIFIER_PRESSES.with(|keys| keys.borrow_mut().remove_device(service));
+        }
         let _ = HID_DEVICE_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.saturating_sub(1))
         });
@@ -2908,15 +5678,34 @@ pub mod macos_hook {
             }
             let page = IOHIDElementGetUsagePage(elem);
             let usage = IOHIDElementGetUsage(elem);
+            let pressed = IOHIDValueGetIntegerValue(value) != 0;
             let mapped = if page == K_HID_PAGE_KEYBOARD_OR_KEYPAD {
-                hid_usage_to_vk(usage)
+                let logical_usage = if is_remappable_modifier(usage) {
+                    let device = IOHIDElementGetDevice(elem);
+                    if device.is_null() {
+                        usage
+                    } else {
+                        let service = IOHIDDeviceGetService(device);
+                        if service == 0 {
+                            usage
+                        } else {
+                            MODIFIER_PRESSES.with(|keys| {
+                                keys.borrow_mut().resolve(service, usage, pressed, || {
+                                    kurocat_mapped_modifier_usage(service, usage)
+                                })
+                            })
+                        }
+                    }
+                } else {
+                    usage
+                };
+                hid_usage_to_vk(logical_usage)
             } else {
                 keyboard_action_vk(page, usage)
             };
             let Some(vk) = mapped else {
                 return;
             };
-            let pressed = IOHIDValueGetIntegerValue(value) != 0;
             if let Some(tx) = HOOK_TX.get() {
                 if pressed {
                     HID_KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -3060,39 +5849,79 @@ pub mod macos_hook {
         IOHIDManagerScheduleWithRunLoop(mgr, rl, kCFRunLoopCommonModes);
 
         let ret = IOHIDManagerOpen(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
-        if ret != K_IO_RETURN_SUCCESS {
-            IOHIDManagerRegisterDeviceMatchingCallback(mgr, None, std::ptr::null_mut());
-            IOHIDManagerRegisterDeviceRemovalCallback(mgr, None, std::ptr::null_mut());
-            IOHIDManagerRegisterInputValueCallback(mgr, None, std::ptr::null_mut());
-            IOHIDManagerUnscheduleFromRunLoop(mgr, rl, kCFRunLoopCommonModes);
-            CFRelease(mgr as *const c_void);
-            return std::ptr::null_mut();
+        match classify_hid_manager_open_result(ret) {
+            HidManagerOpenDisposition::Opened => mgr,
+            HidManagerOpenDisposition::PartialExclusiveAccess => {
+                // Another driver (e.g. Karabiner-Elements) holds an exclusive seize on one
+                // physical keyboard. Apple's IOHIDManager still keeps all non-seized keyboards
+                // open; do NOT tear down and hammer IOServiceOpen in a retry loop (#212).
+                eprintln!(
+                    "[kurocat] macOS IOHIDManager opened with partial exclusive access (0x{:x}); keeping non-seized keyboards active",
+                    ret as u32
+                );
+                mgr
+            }
+            HidManagerOpenDisposition::Failed => {
+                // Always close the manager even on non-zero return: IOHIDManagerOpen can partially
+                // open some matched HID interfaces before failing on another, and skipping
+                // IOHIDManagerClose leaks IOHIDLibUserClient handles (#212).
+                IOHIDManagerRegisterDeviceMatchingCallback(mgr, None, std::ptr::null_mut());
+                IOHIDManagerRegisterDeviceRemovalCallback(mgr, None, std::ptr::null_mut());
+                IOHIDManagerRegisterInputValueCallback(mgr, None, std::ptr::null_mut());
+                IOHIDManagerUnscheduleFromRunLoop(mgr, rl, kCFRunLoopCommonModes);
+                let _ = IOHIDManagerClose(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
+                CFRelease(mgr as *const c_void);
+                std::ptr::null_mut()
+            }
         }
-        mgr
+    }
+
+    fn sleep_hid_backoff_interruptible(secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if HID_RECONNECT_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     fn run_hid_loop() {
         initialize_input_permissions();
+        if is_macos_hid_keyboard_disabled_env(std::env::var("KUROCAT_MACOS_DISABLE_HID").ok().as_deref()) {
+            eprintln!(
+                "[kurocat] macOS IOHIDManager keyboard channel disabled via KUROCAT_MACOS_DISABLE_HID; using CGEventTap + AppKit"
+            );
+            return;
+        }
         // A single worker owns the HID manager, even if opening a device is slow.
         // Other notifications can request a reconnect without spawning more workers.
         unsafe {
             let rl = CFRunLoopGetCurrent();
+            let mut consec_failures: u32 = 0;
             loop {
                 HID_RECONNECT_REQUESTED.store(false, Ordering::Release);
                 if !CGPreflightListenEventAccess() {
+                    consec_failures = 0;
                     thread::sleep(Duration::from_secs(2));
                     continue;
                 }
 
                 let mgr = start_hid_keyboard_listener(rl);
                 if mgr.is_null() {
-                    thread::sleep(Duration::from_secs(2));
+                    consec_failures = consec_failures.saturating_add(1);
+                    let wait_secs = hid_open_retry_backoff_secs(consec_failures);
+                    sleep_hid_backoff_interruptible(wait_secs);
                     continue;
                 }
+                let started_at = Instant::now();
+                let mut explicit_reconnect = false;
                 HID_ACTIVE.store(true, Ordering::Release);
-                while !HID_RECONNECT_REQUESTED.swap(false, Ordering::AcqRel)
-                    && CGPreflightListenEventAccess()
-                {
+                while CGPreflightListenEventAccess() {
+                    if HID_RECONNECT_REQUESTED.swap(false, Ordering::AcqRel) {
+                        explicit_reconnect = true;
+                        break;
+                    }
                     if CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.0, 0)
                         == K_CF_RUN_LOOP_RUN_FINISHED
                     {
@@ -3101,13 +5930,22 @@ pub mod macos_hook {
                 }
                 HID_ACTIVE.store(false, Ordering::Release);
                 HID_DEVICE_COUNT.store(0, Ordering::Release);
+                MODIFIER_PRESSES.with(|keys| *keys.borrow_mut() = ModifierPresses::default());
                 IOHIDManagerRegisterDeviceMatchingCallback(mgr, None, std::ptr::null_mut());
                 IOHIDManagerRegisterDeviceRemovalCallback(mgr, None, std::ptr::null_mut());
                 IOHIDManagerRegisterInputValueCallback(mgr, None, std::ptr::null_mut());
                 IOHIDManagerUnscheduleFromRunLoop(mgr, rl, kCFRunLoopCommonModes);
-                IOHIDManagerClose(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
+                let _ = IOHIDManagerClose(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
                 CFRelease(mgr);
-                thread::sleep(Duration::from_millis(500));
+
+                if explicit_reconnect || started_at.elapsed() >= Duration::from_secs(5) {
+                    consec_failures = 0;
+                    thread::sleep(Duration::from_millis(500));
+                } else {
+                    consec_failures = consec_failures.saturating_add(1);
+                    let wait_secs = hid_open_retry_backoff_secs(consec_failures);
+                    sleep_hid_backoff_interruptible(wait_secs);
+                }
             }
         }
     }
@@ -3124,6 +5962,7 @@ pub mod macos_hook {
             let prev_ms = LAST_TICK_WALL_MS.swap(now_ms, Ordering::AcqRel);
             let woke_from_sleep = prev_ms > 0 && now_ms.saturating_sub(prev_ms) > 12_000;
             if woke_from_sleep {
+                MAC_WAKE_GEN.fetch_add(1, Ordering::Release);
                 HID_RECONNECT_REQUESTED.store(true, Ordering::Release);
             }
 
@@ -3145,6 +5984,34 @@ pub mod macos_hook {
             } else if ax_now || listen_now {
                 tap_dead = true;
             }
+
+            // Cross-channel silent stall watchdog (mirrors Windows Signal-1/2 concept):
+            // if HID or AppKit delivers live keystrokes while CGEventTap reports enabled yet
+            // stays completely silent (and SecureEventInput is NOT active), rebuild the tap.
+            let cur_tap_keys = TAP_KEY_EVENTS.load(Ordering::Relaxed);
+            let cur_hid_keys = HID_KEY_EVENTS.load(Ordering::Relaxed);
+            let cur_appkit_keys = APPKIT_KEY_EVENTS.load(Ordering::Relaxed);
+            let prev_tap_keys = LAST_SEEN_TAP_KEYS.swap(cur_tap_keys, Ordering::Relaxed);
+            let prev_hid_keys = LAST_SEEN_HID_KEYS.swap(cur_hid_keys, Ordering::Relaxed);
+            let prev_appkit_keys = LAST_SEEN_APPKIT_KEYS.swap(cur_appkit_keys, Ordering::Relaxed);
+            let tap_delta = cur_tap_keys.saturating_sub(prev_tap_keys);
+            let other_delta = cur_hid_keys
+                .saturating_sub(prev_hid_keys)
+                .saturating_add(cur_appkit_keys.saturating_sub(prev_appkit_keys));
+            if !tap_dead
+                && !tap.is_null()
+                && TAP_HAS_KEYBOARD.load(Ordering::Acquire)
+                && IsSecureEventInputEnabled() == 0
+                && tap_delta == 0
+                && other_delta >= 3
+            {
+                let last_stall = LAST_STALL_RECONNECT_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_stall) >= 30_000 {
+                    LAST_STALL_RECONNECT_MS.store(now_ms, Ordering::Relaxed);
+                    tap_dead = true;
+                }
+            }
+
             TAP_ACTIVE.store(!tap.is_null() && !tap_dead, Ordering::Release);
 
             if ax_now && !APPKIT_MONITOR_ACTIVE.load(Ordering::Acquire) {
@@ -3162,11 +6029,35 @@ pub mod macos_hook {
     // kCGEventSourceStateCombinedSessionState = 0; works without Accessibility / Input Monitoring
     // permissions so macOS users can always hold Option or drag the pet reliably.
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+    /// Zero-allocation CoreGraphics idle time since the last keyboard/mouse/scroll/trackpad event
+    /// across the combined session (works without Accessibility or Input Monitoring permissions).
+    pub fn seconds_since_last_input() -> f64 {
+        let secs = unsafe {
+            CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_ANY_INPUT_EVENT_TYPE,
+            )
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        }
+    }
 
     pub fn is_alt_pressed() -> bool {
         let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
         (flags & FLAG_OPTION) != 0
+    }
+
+    pub fn is_ctrl_pressed() -> bool {
+        let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
+        (flags & FLAG_CONTROL) != 0
     }
 
     pub fn is_left_mouse_down() -> bool {
@@ -3176,6 +6067,25 @@ pub mod macos_hook {
                 K_CG_MOUSE_BUTTON_LEFT,
             )
         }
+    }
+
+    pub fn is_middle_mouse_down() -> bool {
+        unsafe {
+            CGEventSourceButtonState(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_MOUSE_BUTTON_CENTER,
+            )
+        }
+    }
+
+    pub(super) fn is_mouse_button_down(idx: usize) -> bool {
+        let btn = match idx {
+            0 => K_CG_MOUSE_BUTTON_LEFT,
+            1 => K_CG_MOUSE_BUTTON_RIGHT,
+            2 => K_CG_MOUSE_BUTTON_CENTER,
+            _ => return false,
+        };
+        unsafe { CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE, btn) }
     }
 
     fn run_event_tap_loop() {
@@ -3406,13 +6316,10 @@ pub(crate) fn is_wayland_session_env(
     xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
 }
 
-/// Parses Linux `/sys/class/input/eventN/device/capabilities/key` (space-separated hex
-/// `unsigned long` words, MSB word first) and returns `true` only when core keyboard keys
-/// (`KEY_ENTER = 28`, `KEY_A = 30`, `KEY_SPACE = 57`) are all present.
-/// Prevents uaccess-readable gamepads, power buttons, or headset knobs from falsely
-/// triggering the Wayland evdev path when the user has not granted keyboard access.
+/// Parses a Linux sysfs input capability bitmap (`/sys/class/input/eventN/device/capabilities/*`,
+/// space-separated hex `unsigned long` words, MSB word first) and checks whether `code` is set.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn sysfs_key_cap_has_keyboard(raw: &str, bits_per_long: usize) -> bool {
+pub(crate) fn sysfs_cap_has_bit(raw: &str, code: usize, bits_per_long: usize) -> bool {
     if bits_per_long != 32 && bits_per_long != 64 {
         return false;
     }
@@ -3424,35 +6331,343 @@ pub(crate) fn sysfs_key_cap_has_keyboard(raw: &str, bits_per_long: usize) -> boo
     if words.is_empty() {
         return false;
     }
-    let has_key = |code: usize| -> bool {
-        let word_idx = code / bits_per_long;
-        let bit_idx = code % bits_per_long;
-        words
-            .get(word_idx)
-            .is_some_and(|&w| (w & (1u64 << bit_idx)) != 0)
-    };
-    has_key(28) && has_key(30) && has_key(57)
+    let word_idx = code / bits_per_long;
+    let bit_idx = code % bits_per_long;
+    words
+        .get(word_idx)
+        .is_some_and(|&w| (w & (1u64 << bit_idx)) != 0)
+}
+
+/// Parses Linux `/sys/class/input/eventN/device/capabilities/key` (space-separated hex
+/// `unsigned long` words, MSB word first) and returns `true` only when core keyboard keys
+/// (`KEY_ENTER = 28`, `KEY_A = 30`, `KEY_SPACE = 57`) are all present.
+/// Prevents uaccess-readable gamepads, power buttons, or headset knobs from falsely
+/// triggering the Wayland evdev path when the user has not granted keyboard access.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sysfs_key_cap_has_keyboard(raw: &str, bits_per_long: usize) -> bool {
+    sysfs_cap_has_bit(raw, 28, bits_per_long)
+        && sysfs_cap_has_bit(raw, 30, bits_per_long)
+        && sysfs_cap_has_bit(raw, 57, bits_per_long)
+}
+
+/// Device capability classification derived from Linux sysfs `capabilities/{key,rel,abs}` (#178).
+/// Prevents opening unrelated nodes (power buttons, audio jacks, accelerometers) and separates
+/// laptop touchpads (`BTN_TOOL_FINGER`) from drawing-tablet styluses (`BTN_TOOL_PEN`/`BTN_STYLUS`)
+/// so resting a finger on a touchpad never triggers stylus mode or phantom clicks.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EvdevDeviceCaps {
+    pub is_keyboard: bool,
+    pub is_mouse: bool,
+    pub is_touchpad: bool,
+    pub is_stylus: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl EvdevDeviceCaps {
+    pub(crate) fn is_relevant(self) -> bool {
+        self.is_keyboard || self.is_mouse || self.is_touchpad || self.is_stylus
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_evdev_device(
+    key_caps: &str,
+    rel_caps: &str,
+    abs_caps: &str,
+    bits_per_long: usize,
+) -> EvdevDeviceCaps {
+    const REL_X: usize = 0;
+    const REL_Y: usize = 1;
+    const ABS_X: usize = 0;
+    const ABS_Y: usize = 1;
+    const ABS_MT_POSITION_X: usize = 53;
+    const ABS_MT_POSITION_Y: usize = 54;
+    const BTN_LEFT: usize = 272;
+    const BTN_TOOL_PEN: usize = 320;
+    const BTN_TOOL_RUBBER: usize = 321;
+    const BTN_TOOL_FINGER: usize = 325;
+    const BTN_STYLUS: usize = 331;
+
+    let is_keyboard = sysfs_key_cap_has_keyboard(key_caps, bits_per_long);
+    let is_stylus = sysfs_cap_has_bit(key_caps, BTN_TOOL_PEN, bits_per_long)
+        || sysfs_cap_has_bit(key_caps, BTN_TOOL_RUBBER, bits_per_long)
+        || sysfs_cap_has_bit(key_caps, BTN_STYLUS, bits_per_long);
+    let has_abs_xy = (sysfs_cap_has_bit(abs_caps, ABS_MT_POSITION_X, bits_per_long)
+        && sysfs_cap_has_bit(abs_caps, ABS_MT_POSITION_Y, bits_per_long))
+        || (sysfs_cap_has_bit(abs_caps, ABS_X, bits_per_long)
+            && sysfs_cap_has_bit(abs_caps, ABS_Y, bits_per_long));
+    let is_touchpad =
+        !is_stylus && has_abs_xy && sysfs_cap_has_bit(key_caps, BTN_TOOL_FINGER, bits_per_long);
+    let is_mouse = !is_touchpad
+        && !is_stylus
+        && ((sysfs_cap_has_bit(rel_caps, REL_X, bits_per_long)
+            && sysfs_cap_has_bit(rel_caps, REL_Y, bits_per_long))
+            || sysfs_cap_has_bit(key_caps, BTN_LEFT, bits_per_long));
+
+    EvdevDeviceCaps {
+        is_keyboard,
+        is_mouse,
+        is_touchpad,
+        is_stylus,
+    }
+}
+
+/// Converts raw laptop touchpad `EV_ABS` coordinates into smooth relative cursor deltas (1 finger)
+/// and scroll wheel deltas (2 fingers via `BTN_TOOL_DOUBLETAP`) for Wayland `evdev` mode (#178, #226),
+/// tracking primary finger slot `0`, ignoring legacy `ABS_X/Y` duplicates once `ABS_MT_POSITION_X/Y`
+/// is observed, and resetting origin on finger count transitions or lift.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EvdevTouchpadState {
+    mt_slot: i32,
+    seen_mt: bool,
+    two_finger_down: bool,
+    multi_finger_down: bool,
+    last_x: Option<i32>,
+    last_y: Option<i32>,
+    scroll_accum_x: i32,
+    scroll_accum_y: i32,
+    pending_scroll_delta: Option<i16>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl EvdevTouchpadState {
+    const TWO_FINGER_SCROLL_THRESHOLD: i32 = 20;
+
+    pub(crate) fn on_key(&mut self, code: u16, val: i32) {
+        const BTN_TOOL_FINGER: u16 = 325;
+        const BTN_TOUCH: u16 = 330;
+        const BTN_TOOL_DOUBLETAP: u16 = 333;
+        const BTN_TOOL_TRIPLETAP: u16 = 334;
+        const BTN_TOOL_QUADTAP: u16 = 335;
+        match code {
+            BTN_TOOL_DOUBLETAP => {
+                self.two_finger_down = val != 0;
+                self.last_x = None;
+                self.last_y = None;
+                self.scroll_accum_x = 0;
+                self.scroll_accum_y = 0;
+            }
+            BTN_TOOL_TRIPLETAP | BTN_TOOL_QUADTAP => {
+                self.multi_finger_down = val != 0;
+                self.last_x = None;
+                self.last_y = None;
+                self.scroll_accum_x = 0;
+                self.scroll_accum_y = 0;
+            }
+            BTN_TOUCH if val == 0 => {
+                self.two_finger_down = false;
+                self.multi_finger_down = false;
+                self.last_x = None;
+                self.last_y = None;
+                self.scroll_accum_x = 0;
+                self.scroll_accum_y = 0;
+            }
+            BTN_TOOL_FINGER if val == 0 => {
+                self.last_x = None;
+                self.last_y = None;
+                self.scroll_accum_x = 0;
+                self.scroll_accum_y = 0;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn take_scroll_delta(&mut self) -> Option<i16> {
+        self.pending_scroll_delta.take()
+    }
+
+    fn apply_axis_delta(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        if self.multi_finger_down {
+            return (0, 0);
+        }
+        if self.two_finger_down {
+            self.scroll_accum_x = self.scroll_accum_x.saturating_add(dx);
+            self.scroll_accum_y = self.scroll_accum_y.saturating_add(dy);
+            if self.scroll_accum_y.abs() >= Self::TWO_FINGER_SCROLL_THRESHOLD
+                || self.scroll_accum_x.abs() >= Self::TWO_FINGER_SCROLL_THRESHOLD
+            {
+                let travel = if self.scroll_accum_y.abs() >= self.scroll_accum_x.abs() {
+                    self.scroll_accum_y
+                } else {
+                    self.scroll_accum_x
+                };
+                let raw = (travel * 3).clamp(-120, 120);
+                let delta = if travel >= 0 {
+                    raw.max(15) as i16
+                } else {
+                    raw.min(-15) as i16
+                };
+                self.pending_scroll_delta = Some(delta);
+                self.scroll_accum_x = 0;
+                self.scroll_accum_y = 0;
+            }
+            return (0, 0);
+        }
+        (dx, dy)
+    }
+
+    pub(crate) fn on_abs(&mut self, code: u16, val: i32) -> (i32, i32) {
+        const ABS_X: u16 = 0;
+        const ABS_Y: u16 = 1;
+        const ABS_MT_SLOT: u16 = 47;
+        const ABS_MT_POSITION_X: u16 = 53;
+        const ABS_MT_POSITION_Y: u16 = 54;
+        const ABS_MT_TRACKING_ID: u16 = 57;
+
+        match code {
+            ABS_MT_SLOT => {
+                self.seen_mt = true;
+                self.mt_slot = val;
+                (0, 0)
+            }
+            ABS_MT_TRACKING_ID => {
+                self.seen_mt = true;
+                if self.mt_slot == 0 && val < 0 {
+                    self.last_x = None;
+                    self.last_y = None;
+                    self.scroll_accum_x = 0;
+                    self.scroll_accum_y = 0;
+                }
+                (0, 0)
+            }
+            ABS_MT_POSITION_X => {
+                self.seen_mt = true;
+                if self.mt_slot != 0 {
+                    return (0, 0);
+                }
+                let dx = self
+                    .last_x
+                    .map(|prev| ((val - prev) / 2).clamp(-64, 64))
+                    .unwrap_or(0);
+                self.last_x = Some(val);
+                self.apply_axis_delta(dx, 0)
+            }
+            ABS_MT_POSITION_Y => {
+                self.seen_mt = true;
+                if self.mt_slot != 0 {
+                    return (0, 0);
+                }
+                let dy = self
+                    .last_y
+                    .map(|prev| ((val - prev) / 2).clamp(-64, 64))
+                    .unwrap_or(0);
+                self.last_y = Some(val);
+                self.apply_axis_delta(0, dy)
+            }
+            ABS_X if !self.seen_mt => {
+                let dx = self
+                    .last_x
+                    .map(|prev| ((val - prev) / 2).clamp(-64, 64))
+                    .unwrap_or(0);
+                self.last_x = Some(val);
+                self.apply_axis_delta(dx, 0)
+            }
+            ABS_Y if !self.seen_mt => {
+                let dy = self
+                    .last_y
+                    .map(|prev| ((val - prev) / 2).clamp(-64, 64))
+                    .unwrap_or(0);
+                self.last_y = Some(val);
+                self.apply_axis_delta(0, dy)
+            }
+            _ => (0, 0),
+        }
+    }
+}
+
+/// Reconciles an X11/XWayland `XQueryPointer` sample `(x11_x, x11_y)` with the live cursor
+/// position when Wayland `evdev` is active (#178).
+///
+/// Under Wayland + XWayland, `XQueryPointer` still succeeds after the pointer leaves KuroCat's
+/// XWayland surface, returning a **frozen** exit coordinate. Writing that frozen coordinate back
+/// into `LAST_CURSOR_X / Y` every 25ms would snap `evdev`'s integrated cursor back to the window
+/// edge. When `evdev_active` is `true`, we ONLY re-anchor to `cur_x11` when `cur_x11` actually
+/// changed since `prev_x11_raw` (meaning the pointer is actively moving across an XWayland surface);
+/// otherwise we preserve `cur_evdev_pos` untouched.
+///
+/// Returns `(effective_pos, should_update_shared_cursor)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn reconcile_x11_cursor_sample(
+    evdev_active: bool,
+    prev_x11_raw: Option<(i32, i32)>,
+    cur_x11: (i32, i32),
+    cur_evdev_pos: Option<(i32, i32)>,
+) -> ((i32, i32), bool) {
+    if !evdev_active {
+        return (cur_x11, true);
+    }
+    let x11_moved = prev_x11_raw.is_some_and(|prev| prev != cur_x11);
+    if x11_moved || cur_evdev_pos.is_none() {
+        (cur_x11, true)
+    } else {
+        (cur_evdev_pos.unwrap_or(cur_x11), false)
+    }
+}
+
+/// Normalizes an X11/evdev root cursor coordinate `(x, y)` to `[0.0, 1.0]` relative to the
+/// physical monitor containing `(x, y)` (or the nearest valid monitor on exact bezel pixels).
+///
+/// Using per-monitor bounds instead of `XDisplayWidth`/`XDisplayHeight` prevents dual/multi-monitor
+/// desktops (e.g. `3840x1080`) from skewing eye gaze to `[0.5, 1.0]` on the right monitor (permanently
+/// staring right) or `[0.0, 0.5]` on the left monitor (permanently staring left).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn normalize_point_in_monitors(
+    x: i32,
+    y: i32,
+    monitors: &[(i32, i32, i32, i32)],
+    fallback_size: (i32, i32),
+) -> (f64, f64) {
+    let chosen = monitors
+        .iter()
+        .copied()
+        .find(|&(mx, my, mw, mh)| mw > 0 && mh > 0 && x >= mx && x < mx + mw && y >= my && y < my + mh)
+        .or_else(|| {
+            monitors
+                .iter()
+                .copied()
+                .filter(|&(_, _, mw, mh)| mw > 0 && mh > 0)
+                .min_by_key(|&(mx, my, mw, mh)| {
+                    let cx = x.clamp(mx, mx + mw);
+                    let cy = y.clamp(my, my + mh);
+                    let dx = i64::from(x - cx);
+                    let dy = i64::from(y - cy);
+                    dx * dx + dy * dy
+                })
+        });
+    if let Some((mx, my, mw, mh)) = chosen {
+        let nx = (f64::from(x - mx) / f64::from(mw.max(1))).clamp(0.0, 1.0);
+        let ny = (f64::from(y - my) / f64::from(mh.max(1))).clamp(0.0, 1.0);
+        (nx, ny)
+    } else {
+        let nx = (f64::from(x) / f64::from(fallback_size.0.max(1))).clamp(0.0, 1.0);
+        let ny = (f64::from(y) / f64::from(fallback_size.1.max(1))).clamp(0.0, 1.0);
+        (nx, ny)
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub mod linux_hook {
     use super::{
-        is_wayland_session_env, linux_evdev_to_vk, sysfs_key_cap_has_keyboard, KeySource,
-        RawHookMsg, HOOK_TX,
+        classify_evdev_device, is_wayland_session_env, linux_evdev_to_vk,
+        normalize_point_in_monitors, reconcile_x11_cursor_sample, sysfs_key_cap_has_keyboard,
+        EvdevDeviceCaps, EvdevTouchpadState, KeySource, RawHookMsg, HOOK_TX,
     };
     use std::cell::RefCell;
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString};
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use std::sync::{Once, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+    use std::sync::{Mutex, Once, OnceLock};
     use std::time::{Duration, Instant};
 
     const RTLD_LAZY: c_int = 0x00001;
     const RTLD_LOCAL: c_int = 0x00000;
     const X_RECORD_ALL_CLIENTS: c_ulong = 3;
     const X_RECORD_FROM_SERVER: c_int = 0;
+    const CONTROL_MASK: c_uint = 1 << 2; // Control key in X11 modifier mask
     const MOD1_MASK: c_uint = 1 << 3; // Alt key in X11 modifier mask
 
     #[link(name = "dl")]
@@ -3542,6 +6757,7 @@ pub mod linux_hook {
         XRecordInterceptProc,
         *mut c_void,
     ) -> c_int;
+    type XRecordDisableContextFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
     type XRecordFreeContextFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
     type XRecordFreeDataFn = unsafe extern "C" fn(*mut XRecordInterceptData);
 
@@ -3580,6 +6796,7 @@ pub mod linux_hook {
         alloc_range: XRecordAllocRangeFn,
         create_context: XRecordCreateContextFn,
         enable_context: XRecordEnableContextFn,
+        disable_context: Option<XRecordDisableContextFn>,
         free_context: XRecordFreeContextFn,
         free_data: XRecordFreeDataFn,
     }
@@ -3594,6 +6811,70 @@ pub mod linux_hook {
     static LAST_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
     static HAS_CURSOR: AtomicBool = AtomicBool::new(false);
     static X11_ALT_HELD: AtomicBool = AtomicBool::new(false);
+    static X11_CTRL_HELD: AtomicBool = AtomicBool::new(false);
+    static EVDEV_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static WAYLAND_NEEDS_INPUT_GROUP: AtomicBool = AtomicBool::new(false);
+    static HAS_X11_RAW: AtomicBool = AtomicBool::new(false);
+    static LAST_X11_RAW_X: AtomicI32 = AtomicI32::new(0);
+    static LAST_X11_RAW_Y: AtomicI32 = AtomicI32::new(0);
+    static MONITOR_BOUNDS: OnceLock<Mutex<Vec<(i32, i32, i32, i32)>>> = OnceLock::new();
+    static MONO_BASE: OnceLock<Instant> = OnceLock::new();
+    static LAST_HOOK_MOTION_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn mono_ms() -> u64 {
+        let base = MONO_BASE.get_or_init(Instant::now);
+        base.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64 + 1
+    }
+
+    pub fn update_monitor_bounds(monitors: Vec<(i32, i32, i32, i32)>) {
+        let valid: Vec<(i32, i32, i32, i32)> = monitors
+            .into_iter()
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let store = MONITOR_BOUNDS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = store.lock() {
+            *guard = valid;
+        }
+    }
+
+    pub fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
+        let fallback = primary_screen_size();
+        if let Some(store) = MONITOR_BOUNDS.get() {
+            if let Ok(guard) = store.lock() {
+                if !guard.is_empty() {
+                    return normalize_point_in_monitors(x, y, &guard, fallback);
+                }
+            }
+        }
+        normalize_point_in_monitors(x, y, &[], fallback)
+    }
+
+    pub fn has_recent_motion_event(max_age_ms: u64) -> bool {
+        let last = LAST_HOOK_MOTION_MS.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        mono_ms().saturating_sub(last) <= max_age_ms
+    }
+
+    /// Feeds a polled `XQueryPointer` sample into the global `MouseMove` pipeline when `XRecord`
+    /// (`libXtst.so.6`) is absent or blocked so eye gaze and desk mouse tracking still work cleanly.
+    pub fn emit_polled_mouse_move(x: i32, y: i32) {
+        if let Some(tx) = HOOK_TX.get() {
+            let _ = tx.try_send(RawHookMsg::MouseMove { x, y });
+        }
+    }
+
+    pub fn is_wayland_input_group_needed() -> bool {
+        WAYLAND_NEEDS_INPUT_GROUP.load(Ordering::Relaxed)
+    }
+
+    pub fn is_evdev_active() -> bool {
+        EVDEV_ACTIVE.load(Ordering::Relaxed)
+    }
 
     unsafe fn load_sym<T>(lib: *mut c_void, name: &'static [u8]) -> Option<T> {
         let ptr = dlsym(lib, name.as_ptr() as *const c_char);
@@ -3640,6 +6921,7 @@ pub mod linux_hook {
                     alloc_range: load_sym(lib, b"XRecordAllocRange\0")?,
                     create_context: load_sym(lib, b"XRecordCreateContext\0")?,
                     enable_context: load_sym(lib, b"XRecordEnableContext\0")?,
+                    disable_context: load_sym(lib, b"XRecordDisableContext\0"),
                     free_context: load_sym(lib, b"XRecordFreeContext\0")?,
                     free_data: load_sym(lib, b"XRecordFreeData\0")?,
                 })
@@ -3685,6 +6967,60 @@ pub mod linux_hook {
         dpy: *mut c_void,
         root: c_ulong,
         close_fn: XCloseDisplayFn,
+        atoms_loaded: bool,
+        atom_active: c_ulong,
+        atom_wm_class: c_ulong,
+        atom_wm_state: c_ulong,
+        atom_fullscreen: c_ulong,
+        atom_wm_pid: c_ulong,
+        atom_net_wm_name: c_ulong,
+        atom_wm_name: c_ulong,
+        atom_utf8: c_ulong,
+    }
+
+    impl X11QueryConn {
+        fn new(dpy: *mut c_void, root: c_ulong, close_fn: XCloseDisplayFn) -> Self {
+            Self {
+                dpy,
+                root,
+                close_fn,
+                atoms_loaded: false,
+                atom_active: 0,
+                atom_wm_class: 0,
+                atom_wm_state: 0,
+                atom_fullscreen: 0,
+                atom_wm_pid: 0,
+                atom_net_wm_name: 0,
+                atom_wm_name: 0,
+                atom_utf8: 0,
+            }
+        }
+
+        unsafe fn ensure_atoms(&mut self, intern_atom: XInternAtomFn) {
+            if self.atoms_loaded {
+                return;
+            }
+            self.atom_active =
+                intern_atom(self.dpy, b"_NET_ACTIVE_WINDOW\0".as_ptr() as *const c_char, 1);
+            self.atom_wm_class =
+                intern_atom(self.dpy, b"WM_CLASS\0".as_ptr() as *const c_char, 1);
+            self.atom_wm_state =
+                intern_atom(self.dpy, b"_NET_WM_STATE\0".as_ptr() as *const c_char, 1);
+            self.atom_fullscreen = intern_atom(
+                self.dpy,
+                b"_NET_WM_STATE_FULLSCREEN\0".as_ptr() as *const c_char,
+                1,
+            );
+            self.atom_wm_pid =
+                intern_atom(self.dpy, b"_NET_WM_PID\0".as_ptr() as *const c_char, 1);
+            self.atom_net_wm_name =
+                intern_atom(self.dpy, b"_NET_WM_NAME\0".as_ptr() as *const c_char, 1);
+            self.atom_wm_name =
+                intern_atom(self.dpy, b"WM_NAME\0".as_ptr() as *const c_char, 1);
+            self.atom_utf8 =
+                intern_atom(self.dpy, b"UTF8_STRING\0".as_ptr() as *const c_char, 1);
+            self.atoms_loaded = true;
+        }
     }
 
     impl Drop for X11QueryConn {
@@ -3701,10 +7037,12 @@ pub mod linux_hook {
         static QUERY_CONN: RefCell<Option<Option<X11QueryConn>>> = const { RefCell::new(None) };
     }
 
-    /// Queries X11 root pointer coordinates and live left-mouse-button state (`Button1Mask`).
-    /// Returns `None` on pure Wayland sessions where X11 display connection is unavailable.
-    pub fn query_pointer_state() -> Option<(i32, i32, bool)> {
+    /// Queries X11 root pointer coordinates and live left/middle mouse button states
+    /// (`Button1Mask` and `Button2Mask`). Returns `None` on pure Wayland sessions where
+    /// an X11 display connection is unavailable.
+    pub fn query_pointer_buttons() -> Option<(i32, i32, bool, bool)> {
         const BUTTON1_MASK: c_uint = 1 << 8;
+        const BUTTON2_MASK: c_uint = 1 << 9;
         if let Some(api) = x11_api() {
             return QUERY_CONN.with(|cell| {
                 let mut borrow = cell.borrow_mut();
@@ -3716,11 +7054,7 @@ pub mod linux_hook {
                         } else {
                             let root = (api.default_root_window)(dpy);
                             update_screen_size_from_display(api, dpy);
-                            Some(X11QueryConn {
-                                dpy,
-                                root,
-                                close_fn: api.close_display,
-                            })
+                            Some(X11QueryConn::new(dpy, root, api.close_display))
                         }
                     };
                     *borrow = Some(conn);
@@ -3747,17 +7081,58 @@ pub mod linux_hook {
                         )
                     };
                     if ok != 0 {
-                        X11_ALT_HELD.store((mask & MOD1_MASK) != 0, Ordering::Relaxed);
-                        LAST_CURSOR_X.store(root_x, Ordering::Relaxed);
-                        LAST_CURSOR_Y.store(root_y, Ordering::Relaxed);
-                        HAS_CURSOR.store(true, Ordering::Relaxed);
-                        return Some((root_x, root_y, (mask & BUTTON1_MASK) != 0));
+                        let evdev_active = EVDEV_ACTIVE.load(Ordering::Relaxed);
+                        let prev_x11 = if HAS_X11_RAW.swap(true, Ordering::Relaxed) {
+                            Some((
+                                LAST_X11_RAW_X.swap(root_x, Ordering::Relaxed),
+                                LAST_X11_RAW_Y.swap(root_y, Ordering::Relaxed),
+                            ))
+                        } else {
+                            LAST_X11_RAW_X.store(root_x, Ordering::Relaxed);
+                            LAST_X11_RAW_Y.store(root_y, Ordering::Relaxed);
+                            None
+                        };
+                        let cur_evdev = if HAS_CURSOR.load(Ordering::Relaxed) {
+                            Some((
+                                LAST_CURSOR_X.load(Ordering::Relaxed),
+                                LAST_CURSOR_Y.load(Ordering::Relaxed),
+                            ))
+                        } else {
+                            None
+                        };
+                        let ((eff_x, eff_y), should_store) = reconcile_x11_cursor_sample(
+                            evdev_active,
+                            prev_x11,
+                            (root_x, root_y),
+                            cur_evdev,
+                        );
+                        if should_store {
+                            if !evdev_active {
+                                X11_ALT_HELD.store((mask & MOD1_MASK) != 0, Ordering::Relaxed);
+                                X11_CTRL_HELD.store((mask & CONTROL_MASK) != 0, Ordering::Relaxed);
+                            }
+                            LAST_CURSOR_X.store(eff_x, Ordering::Relaxed);
+                            LAST_CURSOR_Y.store(eff_y, Ordering::Relaxed);
+                            HAS_CURSOR.store(true, Ordering::Relaxed);
+                        }
+                        return Some((
+                            eff_x,
+                            eff_y,
+                            (mask & BUTTON1_MASK) != 0,
+                            (mask & BUTTON2_MASK) != 0,
+                        ));
                     }
                 }
                 None
             });
         }
         None
+    }
+
+    /// Queries X11 root pointer coordinates and live left-mouse-button state (`Button1Mask`).
+    /// Returns `None` on pure Wayland sessions where X11 display connection is unavailable.
+    pub fn query_pointer_state() -> Option<(i32, i32, bool)> {
+        query_pointer_buttons().map(|(x, y, left, _)| (x, y, left))
     }
 
     /// Active X11 window metadata queried read-only via the already-`dlopen`ed `libX11.so.6`.
@@ -3791,36 +7166,22 @@ pub mod linux_hook {
                     } else {
                         let root = (api.default_root_window)(dpy);
                         update_screen_size_from_display(api, dpy);
-                        Some(X11QueryConn {
-                            dpy,
-                            root,
-                            close_fn: api.close_display,
-                        })
+                        Some(X11QueryConn::new(dpy, root, api.close_display))
                     }
                 };
                 *borrow = Some(conn);
             }
-            let conn = borrow.as_ref()?.as_ref()?;
+            let conn = borrow.as_mut()?.as_mut()?;
             unsafe {
-                let atom_active =
-                    intern_atom(conn.dpy, b"_NET_ACTIVE_WINDOW\0".as_ptr() as *const c_char, 1);
-                let atom_wm_class =
-                    intern_atom(conn.dpy, b"WM_CLASS\0".as_ptr() as *const c_char, 1);
-                let atom_wm_state =
-                    intern_atom(conn.dpy, b"_NET_WM_STATE\0".as_ptr() as *const c_char, 1);
-                let atom_fullscreen = intern_atom(
-                    conn.dpy,
-                    b"_NET_WM_STATE_FULLSCREEN\0".as_ptr() as *const c_char,
-                    1,
-                );
-                let atom_wm_pid =
-                    intern_atom(conn.dpy, b"_NET_WM_PID\0".as_ptr() as *const c_char, 1);
-                let atom_net_wm_name =
-                    intern_atom(conn.dpy, b"_NET_WM_NAME\0".as_ptr() as *const c_char, 1);
-                let atom_wm_name =
-                    intern_atom(conn.dpy, b"WM_NAME\0".as_ptr() as *const c_char, 1);
-                let atom_utf8 =
-                    intern_atom(conn.dpy, b"UTF8_STRING\0".as_ptr() as *const c_char, 1);
+                conn.ensure_atoms(intern_atom);
+                let atom_active = conn.atom_active;
+                let atom_wm_class = conn.atom_wm_class;
+                let atom_wm_state = conn.atom_wm_state;
+                let atom_fullscreen = conn.atom_fullscreen;
+                let atom_wm_pid = conn.atom_wm_pid;
+                let atom_net_wm_name = conn.atom_net_wm_name;
+                let atom_wm_name = conn.atom_wm_name;
+                let atom_utf8 = conn.atom_utf8;
                 if atom_active == 0 || atom_wm_class == 0 {
                     return None;
                 }
@@ -4026,7 +7387,19 @@ pub mod linux_hook {
     }
 
     pub fn is_alt_pressed() -> bool {
-        X11_ALT_HELD.load(Ordering::Relaxed)
+        if EVDEV_ACTIVE.load(Ordering::Relaxed) {
+            super::ALT_HELD.load(Ordering::Relaxed)
+        } else {
+            X11_ALT_HELD.load(Ordering::Relaxed) || super::ALT_HELD.load(Ordering::Relaxed)
+        }
+    }
+
+    pub fn is_ctrl_pressed() -> bool {
+        if EVDEV_ACTIVE.load(Ordering::Relaxed) {
+            super::CTRL_HELD.load(Ordering::Relaxed)
+        } else {
+            X11_CTRL_HELD.load(Ordering::Relaxed) || super::CTRL_HELD.load(Ordering::Relaxed)
+        }
     }
 
     unsafe extern "C" fn record_callback(
@@ -4095,6 +7468,12 @@ pub mod linux_hook {
                                 5 => {
                                     let _ = tx.try_send(RawHookMsg::MouseWheel(-120));
                                 }
+                                6 => {
+                                    let _ = tx.try_send(RawHookMsg::MouseWheel(120));
+                                }
+                                7 => {
+                                    let _ = tx.try_send(RawHookMsg::MouseWheel(-120));
+                                }
                                 _ => {}
                             }
                         }
@@ -4128,8 +7507,11 @@ pub mod linux_hook {
                             LAST_CURSOR_X.store(x, Ordering::Relaxed);
                             LAST_CURSOR_Y.store(y, Ordering::Relaxed);
                             HAS_CURSOR.store(true, Ordering::Relaxed);
+                            LAST_HOOK_MOTION_MS.store(mono_ms(), Ordering::Relaxed);
                             X11_ALT_HELD
                                 .store((state & (MOD1_MASK as u16)) != 0, Ordering::Relaxed);
+                            X11_CTRL_HELD
+                                .store((state & (CONTROL_MASK as u16)) != 0, Ordering::Relaxed);
                             let _ = tx.try_send(RawHookMsg::MouseMove { x, y });
                         }
                         _ => {}
@@ -4142,7 +7524,7 @@ pub mod linux_hook {
         }
     }
 
-    fn try_run_xrecord_loop() -> bool {
+    fn try_run_xrecord_loop(upgrade_to_evdev_on_wayland: bool) -> bool {
         let (Some(x11), Some(xrec)) = (x11_api(), xrecord_api()) else {
             return false;
         };
@@ -4193,8 +7575,48 @@ pub mod linux_hook {
             // Flush context creation on control connection before enabling on data connection
             (x11.sync)(ctrl_dpy, 0);
 
+            // On Wayland, if no evdev keyboard was readable at startup (e.g. delayed USB/BT
+            // keyboard attach or udev ACL settling, #208), periodically re-probe so we hot-switch
+            // from restricted XWayland XRecord into full system-wide evdev without restarting.
+            let stop_watch = std::sync::Arc::new(AtomicBool::new(false));
+            if upgrade_to_evdev_on_wayland {
+                if let Some(disable_fn) = xrec.disable_context {
+                    let stop_watch_bg = std::sync::Arc::clone(&stop_watch);
+                    let open_dpy = x11.open_display;
+                    let sync_dpy = x11.sync;
+                    let close_dpy = x11.close_display;
+                    let _ = std::thread::Builder::new()
+                        .name("kuro-wayland-evdev-probe".to_string())
+                        .spawn(move || {
+                            while !stop_watch_bg.load(Ordering::Acquire) {
+                                for _ in 0..25 {
+                                    if stop_watch_bg.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(200));
+                                }
+                                if stop_watch_bg.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if has_readable_evdev_keyboard() {
+                                    // Use a thread-private X11 connection to cancel the server-side
+                                    // XRecordContext cleanly (100% Xlib thread-safe).
+                                    let watch_dpy = open_dpy(std::ptr::null());
+                                    if !watch_dpy.is_null() {
+                                        let _ = disable_fn(watch_dpy, ctx);
+                                        let _ = sync_dpy(watch_dpy, 0);
+                                        let _ = close_dpy(watch_dpy);
+                                    }
+                                    return;
+                                }
+                            }
+                        });
+                }
+            }
+
             // Blocks until context is disabled or display disconnects
             let ok = (xrec.enable_context)(data_dpy, ctx, record_callback, std::ptr::null_mut());
+            stop_watch.store(true, Ordering::Release);
 
             (xrec.free_context)(ctrl_dpy, ctx);
             (x11.close_display)(data_dpy);
@@ -4204,7 +7626,20 @@ pub mod linux_hook {
     }
 
     static LINUX_SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+    static LINUX_WAKE_GEN: AtomicU64 = AtomicU64::new(0);
     static LINUX_LOCK_WATCHER_INIT: Once = Once::new();
+
+    pub(super) fn is_session_locked() -> bool {
+        LINUX_SESSION_LOCKED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_session_locked_flag(locked: bool) {
+        LINUX_SESSION_LOCKED.store(locked, Ordering::Relaxed);
+    }
+
+    pub(super) fn wake_gen() -> u64 {
+        LINUX_WAKE_GEN.load(Ordering::Acquire)
+    }
 
     /// Zero-dependency D-Bus screen-lock watcher for the Linux `evdev` path (Issue #147).
     /// Monitors `org.freedesktop.ScreenSaver` (KDE KScreenLocker / XFCE / Cinnamon / MATE),
@@ -4433,7 +7868,9 @@ pub mod linux_hook {
                     if !c0.is_null() {
                         if (api.var_is_type)(c0, b"b\0".as_ptr() as *const c_char) != 0 {
                             let active = (api.var_get_bool)(c0) != 0;
-                            LINUX_SESSION_LOCKED.store(active, Ordering::Relaxed);
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_screensaver_active(active)
+                            });
                         }
                         (api.var_unref)(c0);
                     }
@@ -4448,7 +7885,7 @@ pub mod linux_hook {
                     _parameters: *mut c_void,
                     _user_data: *mut c_void,
                 ) {
-                    LINUX_SESSION_LOCKED.store(true, Ordering::Relaxed);
+                    super::apply_linux_display_sleep_update(|tr| tr.on_logind_lock());
                 }
 
                 unsafe extern "C" fn on_logind_unlock(
@@ -4460,7 +7897,7 @@ pub mod linux_hook {
                     _parameters: *mut c_void,
                     _user_data: *mut c_void,
                 ) {
-                    LINUX_SESSION_LOCKED.store(false, Ordering::Relaxed);
+                    super::apply_linux_display_sleep_update(|tr| tr.on_logind_unlock());
                 }
 
                 unsafe extern "C" fn on_logind_props_changed(
@@ -4478,8 +7915,41 @@ pub mod linux_hook {
                     let api = &*(user_data as *const LockGioApi);
                     if let Some(ref spath) = api.logind_session_path {
                         if let Some(locked) = query_logind_locked_hint(api, conn, spath) {
-                            LINUX_SESSION_LOCKED.store(locked, Ordering::Relaxed);
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_logind_locked_hint(locked)
+                            });
                         }
+                    }
+                }
+
+                unsafe extern "C" fn on_logind_prepare_for_sleep(
+                    _conn: *mut c_void,
+                    _sender: *const c_char,
+                    _path: *const c_char,
+                    _iface: *const c_char,
+                    _signal: *const c_char,
+                    parameters: *mut c_void,
+                    user_data: *mut c_void,
+                ) {
+                    if parameters.is_null() || user_data.is_null() {
+                        return;
+                    }
+                    let api = &*(user_data as *const LockGioApi);
+                    if (api.var_n_children)(parameters) < 1 {
+                        return;
+                    }
+                    let c0 = (api.var_get_child)(parameters, 0);
+                    if !c0.is_null() {
+                        if (api.var_is_type)(c0, b"b\0".as_ptr() as *const c_char) != 0 {
+                            let going_to_sleep = (api.var_get_bool)(c0) != 0;
+                            super::apply_linux_display_sleep_update(|tr| {
+                                tr.on_prepare_for_sleep(going_to_sleep)
+                            });
+                            if !going_to_sleep {
+                                LINUX_WAKE_GEN.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                        (api.var_unref)(c0);
                     }
                 }
 
@@ -4622,7 +8092,9 @@ pub mod linux_hook {
                         }
                     }
                 }
-                LINUX_SESSION_LOCKED.store(initially_locked, Ordering::Relaxed);
+                super::apply_linux_display_sleep_update(|tr| {
+                    tr.on_initial_locked(initially_locked)
+                });
 
                 let api_box = Box::into_raw(Box::new(api));
                 if !session_bus.is_null() {
@@ -4652,6 +8124,18 @@ pub mod linux_hook {
                     );
                 }
                 if !system_bus.is_null() {
+                    ((*api_box).subscribe)(
+                        system_bus,
+                        b"org.freedesktop.login1\0".as_ptr() as *const c_char,
+                        b"org.freedesktop.login1.Manager\0".as_ptr() as *const c_char,
+                        b"PrepareForSleep\0".as_ptr() as *const c_char,
+                        b"/org/freedesktop/login1\0".as_ptr() as *const c_char,
+                        std::ptr::null(),
+                        G_DBUS_SIGNAL_FLAGS_NONE,
+                        on_logind_prepare_for_sleep,
+                        api_box as *mut c_void,
+                        std::ptr::null(),
+                    );
                     if let Some(ref spath) = (*api_box).logind_session_path {
                         ((*api_box).subscribe)(
                             system_bus,
@@ -4700,12 +8184,41 @@ pub mod linux_hook {
         });
     }
 
+    fn enumerate_evdev_event_indices() -> Vec<u32> {
+        let mut indices: Vec<u32> = std::fs::read_dir("/dev/input")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let s = name.to_str()?;
+                s.strip_prefix("event")?.parse::<u32>().ok()
+            })
+            .collect();
+        if indices.is_empty() {
+            return (0..64).collect();
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    fn read_evdev_device_caps(event_idx: u32) -> EvdevDeviceCaps {
+        let bits = usize::BITS as usize;
+        let base = format!("/sys/class/input/event{}/device/capabilities", event_idx);
+        let key = std::fs::read_to_string(format!("{base}/key")).unwrap_or_default();
+        let rel = std::fs::read_to_string(format!("{base}/rel")).unwrap_or_default();
+        let abs = std::fs::read_to_string(format!("{base}/abs")).unwrap_or_default();
+        classify_evdev_device(&key, &rel, &abs, bits)
+    }
+
     /// Returns `true` when at least one real keyboard `/dev/input/event*` device is readable
     /// (read-only) by the current user, verified via sysfs `capabilities/key`.
     fn has_readable_evdev_keyboard() -> bool {
         const O_NONBLOCK: c_int = 0x800;
         let bits = usize::BITS as usize;
-        for i in 0..64 {
+        for i in enumerate_evdev_event_indices() {
             let cap_path = format!("/sys/class/input/event{}/device/capabilities/key", i);
             let Ok(caps) = std::fs::read_to_string(&cap_path) else {
                 continue;
@@ -4726,24 +8239,43 @@ pub mod linux_hook {
         false
     }
 
+    struct EvdevHandle {
+        event_idx: u32,
+        file: std::fs::File,
+        caps: EvdevDeviceCaps,
+        touchpad: EvdevTouchpadState,
+        seen_hi_res_wheel: bool,
+        dead: bool,
+    }
+
     /// Non-blocking `evdev` capture for Wayland sessions when the user has explicitly granted
     /// read access to `/dev/input/event*` (e.g. via the `input` group). Never requests root,
-    /// drains and drops all kernel events while the screen is locked, and also translates
-    /// relative mouse motion (`REL_X`/`REL_Y`) so mouse paw & eye gaze work across native
-    /// Wayland windows.
+    /// drains and drops all kernel events while the screen is locked, translates both mouse
+    /// (`EV_REL`) and laptop touchpad (`EV_ABS`) motion so mouse paw & eye gaze work across
+    /// native Wayland windows, separates stylus `BTN_TOUCH` from touchpad finger contact (#178),
+    /// and preserves live device FDs / touchpad state across hotplug & sleep/wake rescans.
     fn run_evdev_fallback_loop() {
         const O_NONBLOCK: c_int = 0x800; // Identical on Linux x86_64 and aarch64
         const EV_KEY: u16 = 1;
         const EV_REL: u16 = 2;
+        const EV_ABS: u16 = 3;
         const REL_X: u16 = 0;
         const REL_Y: u16 = 1;
+        const REL_HWHEEL: u16 = 6;
         const REL_WHEEL: u16 = 8;
+        const REL_WHEEL_HI_RES: u16 = 11;
+        const REL_HWHEEL_HI_RES: u16 = 12;
         const BTN_LEFT: u16 = 272;
         const BTN_RIGHT: u16 = 273;
         const BTN_MIDDLE: u16 = 274;
         const BTN_TOOL_PEN: u16 = 320;
+        const BTN_TOOL_FINGER: u16 = 325;
         const BTN_TOUCH: u16 = 330;
         const BTN_STYLUS: u16 = 331;
+
+        // Portable Linux `struct input_event` layout: timeval(2 * c_long) + type(2) + code(2) + value(4).
+        let timeval_bytes = std::mem::size_of::<c_long>() * 2;
+        let event_size = timeval_bytes + 8;
 
         ensure_linux_lock_watcher_started();
         let (init_w, init_h) = primary_screen_size();
@@ -4752,31 +8284,66 @@ pub mod linux_hook {
             LAST_CURSOR_Y.store(init_h / 2, Ordering::Relaxed);
         }
 
-        let mut files: Vec<std::fs::File> = Vec::new();
+        let mut handles: Vec<EvdevHandle> = Vec::new();
         let mut last_scan = Instant::now() - Duration::from_secs(10);
+        let mut last_wake_gen = LINUX_WAKE_GEN.load(Ordering::Acquire);
+        let mut needs_rescan = true;
         let mut last_move_emit = Instant::now() - Duration::from_secs(1);
-        let mut buf = [0u8; 24 * 16];
+        let mut buf = vec![0u8; event_size * 16];
 
         loop {
-            if files.is_empty() || last_scan.elapsed() >= Duration::from_secs(10) {
+            let cur_wake_gen = LINUX_WAKE_GEN.load(Ordering::Acquire);
+            let woke_from_sleep = cur_wake_gen != last_wake_gen;
+            if woke_from_sleep {
+                last_wake_gen = cur_wake_gen;
+                // Reopen all FDs cleanly after system suspend/resume so stale USB/BT devices recover.
+                handles.clear();
+                needs_rescan = true;
+            }
+
+            if needs_rescan || handles.is_empty() || last_scan.elapsed() >= Duration::from_secs(10) {
+                needs_rescan = false;
                 last_scan = Instant::now();
-                let mut opened = Vec::new();
-                for i in 0..64 {
+                let current_indices = enumerate_evdev_event_indices();
+                let present: std::collections::HashSet<u32> =
+                    current_indices.iter().copied().collect();
+                // Retain live handles that are still present so mid-gesture touchpad state is
+                // never wiped on periodic 10s rescans, while immediately purging dead/removed FDs.
+                handles.retain(|h| !h.dead && present.contains(&h.event_idx));
+                let already_open: std::collections::HashSet<u32> =
+                    handles.iter().map(|h| h.event_idx).collect();
+
+                for i in current_indices {
+                    if already_open.contains(&i) {
+                        continue;
+                    }
+                    let caps = read_evdev_device_caps(i);
+                    if !caps.is_relevant() {
+                        continue;
+                    }
                     let path = format!("/dev/input/event{}", i);
-                    if let Ok(f) = OpenOptions::new()
+                    if let Ok(file) = OpenOptions::new()
                         .read(true)
                         .custom_flags(O_NONBLOCK)
                         .open(&path)
                     {
-                        opened.push(f);
+                        handles.push(EvdevHandle {
+                            event_idx: i,
+                            file,
+                            caps,
+                            touchpad: EvdevTouchpadState::default(),
+                            seen_hi_res_wheel: false,
+                            dead: false,
+                        });
                     }
                 }
-                if !opened.is_empty() {
-                    files = opened;
+                if !handles.is_empty() {
+                    EVDEV_ACTIVE.store(true, Ordering::Relaxed);
+                    WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
                 }
             }
 
-            if files.is_empty() {
+            if handles.is_empty() {
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
@@ -4786,32 +8353,35 @@ pub mod linux_hook {
             let mut rel_dx: i32 = 0;
             let mut rel_dy: i32 = 0;
 
-            for f in &mut files {
-                match f.read(&mut buf) {
-                    Ok(n) if n >= 24 => {
+            for h in &mut handles {
+                match h.file.read(&mut buf) {
+                    Ok(n) if n >= event_size => {
                         any_read = true;
                         // Drain kernel ring buffer while locked so lock-screen password keystrokes
                         // are discarded immediately and never replay after unlock.
                         if session_locked {
                             continue;
                         }
-                        let count = n / 24;
+                        let count = n / event_size;
                         if let Some(tx) = HOOK_TX.get() {
                             for idx in 0..count {
-                                let off = idx * 24;
-                                // 64-bit Linux struct input_event: tv_sec(8), tv_usec(8), type(2), code(2), value(4)
-                                let ev_type = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]);
-                                let code = u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
+                                let off = idx * event_size + timeval_bytes;
+                                let ev_type = u16::from_ne_bytes([buf[off], buf[off + 1]]);
+                                let code = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]);
                                 let val = i32::from_ne_bytes([
-                                    buf[off + 20],
-                                    buf[off + 21],
-                                    buf[off + 22],
-                                    buf[off + 23],
+                                    buf[off + 4],
+                                    buf[off + 5],
+                                    buf[off + 6],
+                                    buf[off + 7],
                                 ]);
                                 if ev_type == EV_KEY {
+                                    if h.caps.is_touchpad {
+                                        h.touchpad.on_key(code, val);
+                                    }
                                     match code {
                                         BTN_LEFT => {
                                             if val == 1 {
+                                                crate::input_hook::record_regular_mouse_input();
                                                 let _ = tx.try_send(RawHookMsg::MouseDown("left"));
                                             } else if val == 0 {
                                                 let _ = tx.try_send(RawHookMsg::MouseUp("left"));
@@ -4830,13 +8400,19 @@ pub mod linux_hook {
                                             }
                                         }
                                         BTN_TOUCH => {
-                                            if val == 1 {
-                                                crate::input_hook::record_pen_input();
-                                                let _ = tx.try_send(RawHookMsg::MouseDown("left"));
-                                            } else if val == 0 {
-                                                let _ = tx.try_send(RawHookMsg::MouseUp("left"));
+                                            // Only real drawing-tablet styluses treat BTN_TOUCH as
+                                            // pen contact + left-click; laptop touchpads emit
+                                            // BTN_TOUCH on every finger touch (#178).
+                                            if h.caps.is_stylus {
+                                                if val == 1 {
+                                                    crate::input_hook::record_pen_input();
+                                                    let _ = tx.try_send(RawHookMsg::MouseDown("left"));
+                                                } else if val == 0 {
+                                                    let _ = tx.try_send(RawHookMsg::MouseUp("left"));
+                                                }
                                             }
                                         }
+                                        BTN_TOOL_FINGER => {}
                                         BTN_MIDDLE => {
                                             if val == 1 {
                                                 let _ =
@@ -4865,19 +8441,55 @@ pub mod linux_hook {
                                     }
                                 } else if ev_type == EV_REL && val != 0 {
                                     match code {
-                                        REL_WHEEL => {
-                                            let delta = if val > 0 { 120 } else { -120 };
+                                        REL_WHEEL_HI_RES | REL_HWHEEL_HI_RES => {
+                                            h.seen_hi_res_wheel = true;
+                                            let delta = val.clamp(-120, 120) as i16;
                                             let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
                                         }
-                                        REL_X => rel_dx = rel_dx.saturating_add(val),
-                                        REL_Y => rel_dy = rel_dy.saturating_add(val),
+                                        REL_WHEEL | REL_HWHEEL => {
+                                            if !h.seen_hi_res_wheel {
+                                                let delta = if val > 0 { 120 } else { -120 };
+                                                let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
+                                            }
+                                        }
+                                        REL_X => {
+                                            crate::input_hook::record_regular_mouse_input();
+                                            rel_dx = rel_dx.saturating_add(val);
+                                        }
+                                        REL_Y => {
+                                            crate::input_hook::record_regular_mouse_input();
+                                            rel_dy = rel_dy.saturating_add(val);
+                                        }
                                         _ => {}
+                                    }
+                                } else if ev_type == EV_ABS && h.caps.is_touchpad {
+                                    let (dx, dy) = h.touchpad.on_abs(code, val);
+                                    if dx != 0 || dy != 0 {
+                                        crate::input_hook::record_regular_mouse_input();
+                                        rel_dx = rel_dx.saturating_add(dx);
+                                        rel_dy = rel_dy.saturating_add(dy);
+                                    }
+                                    if let Some(delta) = h.touchpad.take_scroll_delta() {
+                                        crate::input_hook::record_regular_mouse_input();
+                                        let _ = tx.try_send(RawHookMsg::MouseWheel(delta));
                                     }
                                 }
                             }
                         }
                     }
-                    _ => {}
+                    Ok(0) => {
+                        h.dead = true;
+                        needs_rescan = true;
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        // ENODEV / EIO / EBADF (unplugged USB/BT device or suspend revocation)
+                        h.dead = true;
+                        needs_rescan = true;
+                    }
+                    Ok(_) => {}
                 }
             }
 
@@ -4888,6 +8500,7 @@ pub mod linux_hook {
                 LAST_CURSOR_X.store(next_x, Ordering::Relaxed);
                 LAST_CURSOR_Y.store(next_y, Ordering::Relaxed);
                 HAS_CURSOR.store(true, Ordering::Relaxed);
+                LAST_HOOK_MOTION_MS.store(mono_ms(), Ordering::Relaxed);
                 if last_move_emit.elapsed() >= Duration::from_millis(16) {
                     last_move_emit = Instant::now();
                     if let Some(tx) = HOOK_TX.get() {
@@ -4906,33 +8519,73 @@ pub mod linux_hook {
     }
 
     pub fn run_linux_hook_loop() {
+        ensure_linux_lock_watcher_started();
+
         // On Wayland sessions, XWayland's XRecord connects cleanly yet only receives events for
-        // X11/XWayland clients (Issue #147). If the user has explicitly granted read access to a
-        // real keyboard `/dev/input/event*` node (e.g. via the `input` group), prefer evdev
+        // X11/XWayland clients (Issues #147 & #178). If the user has explicitly granted read access
+        // to a real keyboard `/dev/input/event*` node (e.g. via the `input` group), prefer evdev
         // directly while keeping `DISPLAY` intact and honoring screen-lock privacy.
         let on_wayland = is_wayland_session_env(
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
         );
-        if on_wayland && has_readable_evdev_keyboard() {
-            run_evdev_fallback_loop();
-            return;
+        if on_wayland {
+            if has_readable_evdev_keyboard() {
+                WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
+                run_evdev_fallback_loop();
+                return;
+            }
+            WAYLAND_NEEDS_INPUT_GROUP.store(true, Ordering::Relaxed);
+            eprintln!(
+                "[KuroCat] Wayland session detected without read access to /dev/input/event*; \
+                 XWayland XRecord only sees events over X11/KuroCat windows. \
+                 Run `sudo usermod -aG input \"$USER\"` and log out/in for system-wide tracking."
+            );
         }
 
-        // Primary: X11 XRecord (zero-root global keyboard + mouse + wheel + motion on Xorg/UKUI/XWayland)
-        let mut retries = 0u8;
-        while retries < 3 {
-            if try_run_xrecord_loop() {
-                // XRecord ran and exited cleanly (e.g. display reset); brief pause before re-attaching
-                std::thread::sleep(Duration::from_secs(1));
-                retries = 0;
-            } else {
-                retries = retries.saturating_add(1);
-                std::thread::sleep(Duration::from_millis(500));
+        // Primary: X11 XRecord (zero-root global keyboard + mouse + wheel + motion on Xorg/UKUI/XWayland).
+        // Use capped exponential backoff + wake trigger instead of permanently abandoning XRecord
+        // after a transient VT switch / suspend / XWayland restart.
+        let mut backoff_ms: u64 = 500;
+        let mut consec_failures: u32 = 0;
+        let mut last_wake_gen = LINUX_WAKE_GEN.load(Ordering::Acquire);
+        loop {
+            if on_wayland && has_readable_evdev_keyboard() {
+                WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
+                run_evdev_fallback_loop();
+                return;
             }
+            if try_run_xrecord_loop(on_wayland) {
+                if on_wayland && has_readable_evdev_keyboard() {
+                    WAYLAND_NEEDS_INPUT_GROUP.store(false, Ordering::Relaxed);
+                    run_evdev_fallback_loop();
+                    return;
+                }
+                // XRecord ran and exited cleanly (e.g. display reset); brief pause before re-attaching
+                consec_failures = 0;
+                backoff_ms = 500;
+                last_wake_gen = LINUX_WAKE_GEN.load(Ordering::Acquire);
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            consec_failures = consec_failures.saturating_add(1);
+            if consec_failures >= 3 && has_readable_evdev_keyboard() {
+                // Fall back to evdev if X11/XRecord is genuinely unavailable and evdev is readable.
+                run_evdev_fallback_loop();
+                return;
+            }
+            let sleep_until = Instant::now() + Duration::from_millis(backoff_ms);
+            while Instant::now() < sleep_until {
+                let wake_now = LINUX_WAKE_GEN.load(Ordering::Acquire);
+                if wake_now != last_wake_gen {
+                    last_wake_gen = wake_now;
+                    backoff_ms = 500;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(8_000);
         }
-        // Fallback: non-blocking evdev capture (for pure Wayland users with readable `/dev/input/event*`)
-        run_evdev_fallback_loop();
     }
 }
 
@@ -4978,6 +8631,96 @@ mod tests {
         assert!(!sysfs_key_cap_has_keyboard("10000000000000 0", 64));
         assert!(!sysfs_key_cap_has_keyboard("70000 0 0 0 0", 64));
         assert!(!sysfs_key_cap_has_keyboard("", 64));
+
+        // Issue #178: evdev device classifier separates keyboard, mouse, laptop touchpad, and stylus
+        let kbd = classify_evdev_device(
+            "120273 3ff 0 0 0 0 0 10000 7ff9f207ac14057f febeffdffefffff fffffffffffffffe",
+            "",
+            "",
+            64,
+        );
+        assert!(kbd.is_keyboard && !kbd.is_touchpad && !kbd.is_stylus);
+
+        // Laptop touchpad: BTN_TOOL_FINGER (325 -> word 5 bit 5 = 0x20) + ABS_MT_POSITION_X/Y (53, 54)
+        let tp = classify_evdev_device("20 0 0 0 0 0", "", "60000000000000", 64);
+        assert!(tp.is_touchpad && !tp.is_stylus && !tp.is_mouse && tp.is_relevant());
+
+        // Drawing tablet stylus: BTN_TOOL_PEN (320 -> word 5 bit 0 = 0x1) + ABS_X/Y (0, 1)
+        let pen = classify_evdev_device("1 0 0 0 0 0", "", "3", 64);
+        assert!(pen.is_stylus && !pen.is_touchpad && pen.is_relevant());
+
+        // Mouse: REL_X/Y (0, 1 -> 0x3)
+        let mouse = classify_evdev_device("", "3", "", 64);
+        assert!(mouse.is_mouse && !mouse.is_touchpad && !mouse.is_stylus && mouse.is_relevant());
+
+        // Power button only -> irrelevant (not opened!)
+        let pwr = classify_evdev_device("10000000000000 0", "", "", 64);
+        assert!(!pwr.is_relevant());
+
+        // Issue #178: laptop touchpad EV_ABS relative delta tracking (MT preferred, no double count, clean lift)
+        let mut tp_state = EvdevTouchpadState::default();
+        assert_eq!(tp_state.on_abs(53, 1000), (0, 0)); // first MT_X sets anchor
+        assert_eq!(tp_state.on_abs(54, 500), (0, 0));  // first MT_Y sets anchor
+        assert_eq!(tp_state.on_abs(53, 1020), (10, 0));
+        assert_eq!(tp_state.on_abs(54, 480), (0, -10));
+        // Legacy ABS_X/Y after MT was seen MUST be ignored (no double counting!)
+        assert_eq!(tp_state.on_abs(0, 1020), (0, 0));
+        assert_eq!(tp_state.on_abs(1, 480), (0, 0));
+        // Secondary finger slot 1 ignored so two-finger gestures never teleport cursor
+        assert_eq!(tp_state.on_abs(47, 1), (0, 0));
+        assert_eq!(tp_state.on_abs(53, 2500), (0, 0));
+        assert_eq!(tp_state.on_abs(47, 0), (0, 0));
+        // Finger lift resets anchor so next touch starts smoothly with (0, 0)
+        tp_state.on_key(325, 0);
+        assert_eq!(tp_state.on_abs(53, 200), (0, 0));
+        assert_eq!(tp_state.on_abs(53, 212), (6, 0));
+
+        // Issue #178: frozen XWayland XQueryPointer must NEVER clobber evdev cursor!
+        // Frozen sample (same as prev_x11) preserves evdev cursor (1400, 620)
+        assert_eq!(
+            reconcile_x11_cursor_sample(true, Some((320, 410)), (320, 410), Some((1400, 620))),
+            ((1400, 620), false)
+        );
+        // Live movement over XWayland surface (cur_x11 != prev_x11) smoothly re-anchors!
+        assert_eq!(
+            reconcile_x11_cursor_sample(true, Some((320, 410)), (328, 414), Some((1400, 620))),
+            ((328, 414), true)
+        );
+        // Plain Xorg (evdev_active == false) always stores X11 pointer directly
+        assert_eq!(
+            reconcile_x11_cursor_sample(false, Some((320, 410)), (320, 410), Some((1400, 620))),
+            ((320, 410), true)
+        );
+    }
+
+    #[test]
+    fn linux_normalize_point_in_monitors_centers_each_display_independently() {
+        let dual = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)];
+        // Left monitor: center is 0.5, right edge is ~1.0 (not 0.5!)
+        let (nx, ny) = normalize_point_in_monitors(960, 540, &dual, (3840, 1080));
+        assert!((nx - 0.5).abs() < 1e-6 && (ny - 0.5).abs() < 1e-6);
+        let (nx, _) = normalize_point_in_monitors(1900, 540, &dual, (3840, 1080));
+        assert!(nx > 0.98);
+
+        // Right monitor: left side (2100) must be ~0.09 (LEFT!), NOT 0.55 (RIGHT!)
+        let (nx, ny) = normalize_point_in_monitors(2100, 270, &dual, (3840, 1080));
+        assert!((nx - 180.0 / 1920.0).abs() < 1e-6);
+        assert!((ny - 0.25).abs() < 1e-6);
+        // Right monitor center (2880, 540) -> (0.5, 0.5)
+        let (nx, ny) = normalize_point_in_monitors(2880, 540, &dual, (3840, 1080));
+        assert!((nx - 0.5).abs() < 1e-6 && (ny - 0.5).abs() < 1e-6);
+        // Exact far-right bezel pixel clamps cleanly to 1.0 on nearest monitor
+        let (nx, ny) = normalize_point_in_monitors(3840, 1080, &dual, (3840, 1080));
+        assert!((nx - 1.0).abs() < 1e-6 && (ny - 1.0).abs() < 1e-6);
+
+        // Negative-X monitor left of primary
+        let neg = [(-2560, 0, 2560, 1440), (0, 0, 1920, 1080)];
+        let (nx, ny) = normalize_point_in_monitors(-1280, 720, &neg, (4480, 1440));
+        assert!((nx - 0.5).abs() < 1e-6 && (ny - 0.5).abs() < 1e-6);
+
+        // Empty monitors falls back safely to primary_screen_size
+        let (nx, ny) = normalize_point_in_monitors(960, 540, &[], (1920, 1080));
+        assert!((nx - 0.5).abs() < 1e-6 && (ny - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -4995,6 +8738,71 @@ mod tests {
         assert_eq!(hid_usage_to_vk(0xE7), Some(0x5C)); // RCommand
         assert_eq!(hid_usage_to_vk(0x00), None);
         assert_eq!(hid_usage_to_vk(0x01), None);
+    }
+
+    #[test]
+    fn remapped_hid_modifiers_match_logical_events_without_collapsing_a_chord() {
+        use crate::mac_keycodes::macos_keycode_to_vk;
+        use crate::mac_modifier_mapping::ModifierPresses;
+
+        let mut presses = ModifierPresses::default();
+        let mut dedup = KeyDeduplicator::new();
+        let now = Instant::now();
+        // Left Option -> left Command, left Command -> left Option, Caps -> Esc.
+        let mappings = [(0xe2, 0xe3, 0x37), (0xe3, 0xe2, 0x3a), (0x39, 0x29, 0x35)];
+        for (physical, destination, mac_keycode) in mappings {
+            let resolved = presses.resolve(1, physical, true, || destination);
+            let vk = hid_usage_to_vk(resolved).unwrap();
+            assert_eq!(Some(vk), macos_keycode_to_vk(mac_keycode));
+            assert_eq!(dedup.on_key_down(vk, KeySource::Hid, now), Some(false));
+            assert_eq!(dedup.on_key_down(vk, KeySource::Primary, now), None);
+        }
+        // Command and Option really held together still light both keycaps.
+        assert!(dedup.logical_pressed[0x5b] && dedup.logical_pressed[0xa4]);
+        for (physical, _, _) in mappings {
+            let resolved = presses.resolve(1, physical, false, || unreachable!());
+            let vk = hid_usage_to_vk(resolved).unwrap();
+            assert!(dedup.on_key_up(vk, KeySource::Hid));
+            assert!(!dedup.on_key_up(vk, KeySource::Primary));
+        }
+    }
+
+    #[test]
+    fn macos_hid_open_disposition_keeps_manager_alive_on_exclusive_access_and_backs_off_failures() {
+        assert_eq!(
+            classify_hid_manager_open_result(0),
+            HidManagerOpenDisposition::Opened
+        );
+        // kIOReturnExclusiveAccess (0xe00002c5 / -536870203) from Karabiner-seized keyboards (#212)
+        assert_eq!(MACOS_IO_RETURN_EXCLUSIVE_ACCESS, -536_870_203);
+        assert_eq!(
+            classify_hid_manager_open_result(MACOS_IO_RETURN_EXCLUSIVE_ACCESS),
+            HidManagerOpenDisposition::PartialExclusiveAccess
+        );
+        // kIOReturnNotPermitted (0xe00002e2) and generic errors still fail cleanly
+        assert_eq!(
+            classify_hid_manager_open_result(0xe000_02e2_u32 as i32),
+            HidManagerOpenDisposition::Failed
+        );
+        assert_eq!(
+            classify_hid_manager_open_result(-1),
+            HidManagerOpenDisposition::Failed
+        );
+
+        assert_eq!(hid_open_retry_backoff_secs(1), 2);
+        assert_eq!(hid_open_retry_backoff_secs(2), 4);
+        assert_eq!(hid_open_retry_backoff_secs(3), 8);
+        assert_eq!(hid_open_retry_backoff_secs(4), 16);
+        assert_eq!(hid_open_retry_backoff_secs(5), 30);
+        assert_eq!(hid_open_retry_backoff_secs(10), 60);
+
+        assert!(!is_macos_hid_keyboard_disabled_env(None));
+        assert!(!is_macos_hid_keyboard_disabled_env(Some("")));
+        assert!(!is_macos_hid_keyboard_disabled_env(Some("0")));
+        assert!(!is_macos_hid_keyboard_disabled_env(Some("false")));
+        assert!(is_macos_hid_keyboard_disabled_env(Some("1")));
+        assert!(is_macos_hid_keyboard_disabled_env(Some(" true ")));
+        assert!(is_macos_hid_keyboard_disabled_env(Some("ON")));
     }
 
     #[test]
@@ -5281,9 +9089,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_raw_input_abi_layouts_match_win32_spec() {
-        use std::mem::size_of;
+        use std::mem::{offset_of, size_of};
         assert_eq!(size_of::<win_raw_input::RawMouse>(), 24);
         assert_eq!(size_of::<win_raw_input::RawKeyboard>(), 16);
+        assert_eq!(size_of::<win_raw_input::RawHidPrefix>(), 8);
+        assert_eq!(size_of::<win_raw_input::RidDeviceInfoHid>(), 16);
+        assert_eq!(size_of::<win_raw_input::RidDeviceInfo>(), 32);
+        assert_eq!(size_of::<win_raw_input::HidpCaps>(), 64);
+        assert_eq!(size_of::<win_raw_input::HidpValueCaps>(), 72);
+        assert_eq!(size_of::<win_raw_input::HidpButtonCaps>(), 72);
+        assert_eq!(offset_of!(win_raw_input::HidpValueCaps, usage_min), 56);
+        assert_eq!(offset_of!(win_raw_input::HidpButtonCaps, usage_min), 56);
         if cfg!(target_pointer_width = "64") {
             assert_eq!(size_of::<win_raw_input::RawInputHeader>(), 24);
             assert_eq!(size_of::<win_raw_input::RawInputDevice>(), 16);
@@ -5292,6 +9108,759 @@ mod tests {
             assert_eq!(size_of::<win_raw_input::RawInputHeader>(), 16);
             assert_eq!(size_of::<win_raw_input::RawInputDevice>(), 12);
             assert_eq!(size_of::<win_raw_input::RawInput>(), 56);
+        }
+    }
+
+    #[test]
+    fn windows_capture_plan_keeps_keyboard_hook_active_during_cad_passive_mouse_mode() {
+        // Normal desktop app (e.g. Notepad): both WH_KEYBOARD_LL and WH_MOUSE_LL active.
+        assert_eq!(
+            plan_windows_capture_mode(false, false, false),
+            WindowsCapturePlan {
+                use_kb_hook: true,
+                use_ms_hook: true,
+                use_raw_mouse: false,
+            }
+        );
+        // Heavy CAD/GPU app (e.g. AutoCAD acad.exe, #152 & #185): mouse moves to passive Raw Input,
+        // while WH_KEYBOARD_LL MUST remain active so real keys, keybd_event/SendInput, IMEs, and
+        // CAD command-line plugins never drop.
+        assert_eq!(
+            plan_windows_capture_mode(false, true, true),
+            WindowsCapturePlan {
+                use_kb_hook: true,
+                use_ms_hook: false,
+                use_raw_mouse: true,
+            }
+        );
+        // If passive Raw Input registration fails: gracefully fall back to both LL hooks.
+        assert_eq!(
+            plan_windows_capture_mode(false, true, false),
+            WindowsCapturePlan {
+                use_kb_hook: true,
+                use_ms_hook: true,
+                use_raw_mouse: false,
+            }
+        );
+        // Paused (Anti-Cheat Safe Mode): tear down everything cleanly.
+        assert_eq!(
+            plan_windows_capture_mode(true, true, true),
+            WindowsCapturePlan {
+                use_kb_hook: false,
+                use_ms_hook: false,
+                use_raw_mouse: false,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_passive_raw_input_targets_mouse_only_never_keyboard() {
+        let fake_hwnd = 0x1234usize as windows_sys::Win32::Foundation::HWND;
+        let reg = win_raw_input::passive_mouse_register_devices(fake_hwnd);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].us_usage_page, 0x01);
+        assert_eq!(reg[0].us_usage, 0x02, "passive Raw Input must register Mouse (0x02) ONLY");
+        assert_eq!(reg[0].dw_flags, win_raw_input::RIDEV_INPUTSINK);
+        assert_eq!(reg[0].hwnd_target, fake_hwnd);
+
+        let rem = win_raw_input::passive_mouse_remove_devices();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].us_usage_page, 0x01);
+        assert_eq!(rem[0].us_usage, 0x02, "passive Raw Input removal must touch Mouse (0x02) ONLY");
+        assert_eq!(rem[0].dw_flags, win_raw_input::RIDEV_REMOVE);
+        assert!(rem[0].hwnd_target.is_null());
+    }
+
+    fn base_watchdog_input(now_ms: u64) -> WinKbHookWatchdogInput {
+        WinKbHookWatchdogInput {
+            paused: false,
+            hook_installed_age_ms: 10_000,
+            has_foreground_window: true,
+            fg_is_elevated_or_protected: false,
+            now_mono_ms: now_ms,
+            now_tick32: now_ms as u32,
+            last_kb_tick32: 1_000,
+            last_ms_tick32: 1_000,
+            last_pen_mono_ms: 0,
+            lii_tick32: 1_000,
+            cursor_pos: (500, 400),
+            live_unseen_key_down: false,
+        }
+    }
+
+    #[test]
+    fn win_kb_watchdog_healthy_keyboard_ticks_reset_strikes_and_backoff() {
+        let mut wd = WinKbHookWatchdog::new();
+
+        // Baseline sample at t = 10_000
+        let mut inp = base_watchdog_input(10_000);
+        assert!(!wd.evaluate(inp));
+
+        // First quiet-mouse LII strike at t = 11_000 (not enough alone)
+        inp.now_mono_ms = 11_000;
+        inp.now_tick32 = 11_000;
+        inp.lii_tick32 = 10_900;
+        assert!(!wd.evaluate(inp));
+
+        // Healthy real keyboard tick arrives at t = 11_800 -> resets strikes cleanly!
+        inp.now_mono_ms = 11_800;
+        inp.now_tick32 = 11_800;
+        inp.last_kb_tick32 = 11_750;
+        inp.lii_tick32 = 11_750;
+        assert!(!wd.evaluate(inp));
+
+        // A single quiet-mouse LII advance at t = 13_000 is now only strike 1 (NOT strike 2!)
+        inp.now_mono_ms = 13_000;
+        inp.now_tick32 = 13_000;
+        inp.lii_tick32 = 12_900;
+        assert!(!wd.evaluate(inp));
+
+        // Second quiet-mouse advance at t = 13_900 now completes 2 fresh strikes -> triggers!
+        inp.now_mono_ms = 13_900;
+        inp.now_tick32 = 13_900;
+        inp.lii_tick32 = 13_800;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 15_000);
+
+        // Next healthy real keyboard tick resets backoff back to 0 (15s schedule)
+        inp.now_mono_ms = 15_000;
+        inp.now_tick32 = 15_000;
+        inp.last_kb_tick32 = 14_950;
+        inp.lii_tick32 = 14_950;
+        assert!(!wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 15_000);
+    }
+
+    #[test]
+    fn win_kb_watchdog_never_false_triggers_on_paused_startup_null_fg_or_elevated_fg() {
+        let mut wd = WinKbHookWatchdog::new();
+
+        // Even with Signal 1 live_unseen_key_down=true, every guard must suppress rehooks:
+        // 1) Paused
+        let mut inp = base_watchdog_input(10_000);
+        inp.paused = true;
+        inp.live_unseen_key_down = true;
+        assert!(!wd.evaluate(inp));
+
+        // 2) Hook installed < 3s ago
+        inp.paused = false;
+        inp.hook_installed_age_ms = 2_999;
+        assert!(!wd.evaluate(inp));
+
+        // 3) Null foreground window (Lock screen / UAC / Secure Desktop)
+        inp.hook_installed_age_ms = 5_000;
+        inp.has_foreground_window = false;
+        assert!(!wd.evaluate(inp));
+
+        // 4) Elevated / UIPI-protected / anti-cheat / PPL foreground window
+        inp.has_foreground_window = true;
+        inp.fg_is_elevated_or_protected = true;
+        assert!(!wd.evaluate(inp));
+
+        // Transitioning out of an elevated window after typing there must NOT treat the
+        // elevated window's LII jumps as quiet-mouse strikes in a normal window!
+        inp.live_unseen_key_down = false;
+        inp.now_mono_ms = 11_000;
+        inp.now_tick32 = 11_000;
+        inp.lii_tick32 = 10_950;
+        assert!(!wd.evaluate(inp)); // still elevated, baseline updates to 10_950
+
+        inp.fg_is_elevated_or_protected = false;
+        inp.now_mono_ms = 12_000;
+        inp.now_tick32 = 12_000;
+        inp.lii_tick32 = 10_950; // unchanged since leaving elevated window
+        assert!(!wd.evaluate(inp));
+
+        // Explicit pause transition clears strikes and baseline so resuming starts clean
+        inp.now_mono_ms = 13_000;
+        inp.now_tick32 = 13_000;
+        inp.lii_tick32 = 12_950; // quiet strike 1
+        assert!(!wd.evaluate(inp));
+        wd.on_paused();
+        inp.now_mono_ms = 14_000;
+        inp.now_tick32 = 14_000;
+        inp.lii_tick32 = 13_950; // first post-resume sample is only a baseline, NOT strike 2!
+        assert!(!wd.evaluate(inp));
+    }
+
+    #[test]
+    fn win_kb_watchdog_signal1_triggers_immediately_and_filters_special_vks() {
+        // Verify VK filter & Numpad Enter alias tracking
+        assert!(!is_watchdog_checkable_vk(0x01)); // VK_LBUTTON excluded
+        assert!(!is_watchdog_checkable_vk(0x06)); // VK_XBUTTON2 excluded
+        assert!(!is_watchdog_checkable_vk(0x10)); // generic VK_SHIFT excluded (sided 0xA0/0xA1 checked)
+        assert!(!is_watchdog_checkable_vk(0x11)); // generic VK_CONTROL excluded
+        assert!(!is_watchdog_checkable_vk(0x12)); // generic VK_MENU excluded
+        assert!(!is_watchdog_checkable_vk(0x14)); // CapsLock excluded
+        assert!(!is_watchdog_checkable_vk(0x90)); // NumLock excluded
+        assert!(!is_watchdog_checkable_vk(0x91)); // ScrollLock excluded
+        assert!(!is_watchdog_checkable_vk(0xE5)); // VK_PROCESSKEY excluded
+        assert!(!is_watchdog_checkable_vk(0xE7)); // VK_PACKET excluded
+        assert!(is_watchdog_checkable_vk(0x08)); // Backspace
+        assert!(is_watchdog_checkable_vk(0x0D)); // Enter
+        assert!(is_watchdog_checkable_vk(0x20)); // Space
+        assert!(is_watchdog_checkable_vk(0x41)); // A
+        assert!(is_watchdog_checkable_vk(0xA0)); // LShift
+
+        let mut pressed = [false; 512];
+        assert!(!is_vk_tracked_pressed(&pressed, 0x0D));
+        pressed[0x10D] = true; // Numpad Enter tracked at 0x10D
+        assert!(is_vk_tracked_pressed(&pressed, 0x0D));
+
+        // Signal 1 requires WH_KEYBOARD_LL silent >= 1000ms
+        let mut wd = WinKbHookWatchdog::new();
+        let mut inp = base_watchdog_input(10_000);
+        inp.last_kb_tick32 = 9_001; // 999ms ago -> NOT silent enough
+        inp.live_unseen_key_down = true;
+        assert!(!wd.evaluate(inp));
+
+        // At exactly 1000ms silent -> immediate trigger!
+        inp.now_mono_ms = 10_001;
+        inp.now_tick32 = 10_001;
+        assert!(wd.evaluate(inp));
+    }
+
+    #[test]
+    fn win_kb_watchdog_signal2_requires_two_spaced_quiet_mouse_lii_advances() {
+        let mut wd = WinKbHookWatchdog::new();
+
+        // Baseline at t = 10_000
+        let mut inp = base_watchdog_input(10_000);
+        assert!(!wd.evaluate(inp));
+
+        // Mouse-active advance (last_ms_tick32 within 250ms of lii) -> ignored
+        inp.now_mono_ms = 11_000;
+        inp.now_tick32 = 11_000;
+        inp.lii_tick32 = 10_950;
+        inp.last_ms_tick32 = 10_800; // lag = 150ms <= 250ms
+        assert!(!wd.evaluate(inp));
+
+        // Cursor-moved advance -> ignored
+        inp.now_mono_ms = 12_000;
+        inp.now_tick32 = 12_000;
+        inp.lii_tick32 = 11_950;
+        inp.last_ms_tick32 = 1_000;
+        inp.cursor_pos = (520, 410);
+        assert!(!wd.evaluate(inp));
+
+        // Pen-active advance (pen seen <= 1500ms ago) -> ignored
+        inp.now_mono_ms = 13_000;
+        inp.now_tick32 = 13_000;
+        inp.lii_tick32 = 12_950;
+        inp.last_pen_mono_ms = 12_000; // 1000ms ago <= 1500ms
+        assert!(!wd.evaluate(inp));
+
+        // Stale LII (> 1500ms older than now_tick32) -> ignored
+        inp.now_mono_ms = 16_000;
+        inp.now_tick32 = 16_000;
+        inp.lii_tick32 = 14_400; // 1600ms old > 1500ms
+        inp.last_pen_mono_ms = 0;
+        assert!(!wd.evaluate(inp));
+
+        // First genuine quiet-mouse LII advance at t = 17_000 -> strike 1 (does NOT trigger yet)
+        inp.now_mono_ms = 17_000;
+        inp.now_tick32 = 17_000;
+        inp.lii_tick32 = 16_950;
+        assert!(!wd.evaluate(inp));
+
+        // Second advance only 400ms later (< 500ms spacing) -> does NOT trigger
+        inp.now_mono_ms = 17_400;
+        inp.now_tick32 = 17_400;
+        inp.lii_tick32 = 17_350;
+        assert!(!wd.evaluate(inp));
+
+        // Wait past the 10s correlation window -> old strike 1 expires, so t = 28_000 is fresh strike 1
+        inp.now_mono_ms = 28_000;
+        inp.now_tick32 = 28_000;
+        inp.lii_tick32 = 27_950;
+        assert!(!wd.evaluate(inp));
+
+        // Second spaced advance 900ms after fresh strike 1 (>= 500ms within 10s) -> triggers!
+        inp.now_mono_ms = 28_900;
+        inp.now_tick32 = 28_900;
+        inp.lii_tick32 = 28_850;
+        assert!(wd.evaluate(inp));
+
+        // Verify 32-bit GetTickCount() wraparound across u32::MAX -> 0 works cleanly
+        let mut wd_wrap = WinKbHookWatchdog::new();
+        let mut wrap_inp = base_watchdog_input(50_000);
+        wrap_inp.last_kb_tick32 = u32::MAX - 5_000;
+        wrap_inp.last_ms_tick32 = u32::MAX - 5_000;
+        wrap_inp.now_tick32 = u32::MAX - 100;
+        wrap_inp.lii_tick32 = u32::MAX - 200;
+        assert!(!wd_wrap.evaluate(wrap_inp)); // baseline
+
+        wrap_inp.now_mono_ms = 51_000;
+        wrap_inp.now_tick32 = 900; // wrapped past u32::MAX!
+        wrap_inp.lii_tick32 = 800;
+        assert!(!wd_wrap.evaluate(wrap_inp)); // strike 1
+
+        wrap_inp.now_mono_ms = 51_900;
+        wrap_inp.now_tick32 = 1_800;
+        wrap_inp.lii_tick32 = 1_700;
+        assert!(wd_wrap.evaluate(wrap_inp)); // strike 2 -> triggers across rollover!
+    }
+
+    #[test]
+    fn win_kb_watchdog_exponential_cooldown_backs_off_and_resets_after_real_kb_tick() {
+        let mut wd = WinKbHookWatchdog::new();
+        let mut inp = base_watchdog_input(10_000);
+        inp.live_unseen_key_down = true;
+
+        // Attempt 1 fires immediately at t = 10_000 -> cooldown becomes 15s
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 15_000);
+
+        // Blocked at +14_999ms, fires Attempt 2 at +15_000ms (t = 25_000) -> cooldown becomes 30s
+        inp.now_mono_ms = 24_999;
+        inp.now_tick32 = 24_999;
+        assert!(!wd.evaluate(inp));
+        inp.now_mono_ms = 25_000;
+        inp.now_tick32 = 25_000;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 30_000);
+
+        // Blocked at +29_999ms, fires Attempt 3 at +30_000ms (t = 55_000) -> cooldown becomes 60s
+        inp.now_mono_ms = 54_999;
+        inp.now_tick32 = 54_999;
+        assert!(!wd.evaluate(inp));
+        inp.now_mono_ms = 55_000;
+        inp.now_tick32 = 55_000;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 60_000);
+
+        // Blocked at +59_999ms, fires Attempt 4 at +60_000ms (t = 115_000) -> cooldown caps at 120s
+        inp.now_mono_ms = 114_999;
+        inp.now_tick32 = 114_999;
+        assert!(!wd.evaluate(inp));
+        inp.now_mono_ms = 115_000;
+        inp.now_tick32 = 115_000;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 120_000);
+
+        // Blocked at +119_999ms, fires Attempt 5 at +120_000ms (t = 235_000) -> stays capped at 120s
+        inp.now_mono_ms = 234_999;
+        inp.now_tick32 = 234_999;
+        assert!(!wd.evaluate(inp));
+        inp.now_mono_ms = 235_000;
+        inp.now_tick32 = 235_000;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 120_000);
+
+        // Real keyboard hook tick arrives at t = 240_000 -> resets backoff back to 15s!
+        inp.live_unseen_key_down = false;
+        inp.now_mono_ms = 240_000;
+        inp.now_tick32 = 240_000;
+        inp.last_kb_tick32 = 240_000;
+        inp.lii_tick32 = 240_000;
+        assert!(!wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 15_000);
+
+        // If hook dies again at t = 250_000 (15s after t = 235_000), it fires immediately under 15s
+        // cooldown instead of waiting 120s!
+        inp.live_unseen_key_down = true;
+        inp.now_mono_ms = 250_000;
+        inp.now_tick32 = 250_000;
+        assert!(wd.evaluate(inp));
+        assert_eq!(wd.current_cooldown_ms(), 15_000);
+    }
+
+    #[test]
+    fn ctrl_and_alt_vk_classifiers_cover_generic_left_and_right_keys() {
+        assert!(is_ctrl_vk(0x11));
+        assert!(is_ctrl_vk(0xA2));
+        assert!(is_ctrl_vk(0xA3));
+        assert!(!is_ctrl_vk(0x12));
+        assert!(!is_ctrl_vk(0x41));
+
+        assert!(is_alt_vk(0x12));
+        assert!(is_alt_vk(0xA4));
+        assert!(is_alt_vk(0xA5));
+        assert!(!is_alt_vk(0x11));
+    }
+
+    #[test]
+    fn windows_display_sleep_tracker_handles_lock_monitor_off_and_suspend_transitions() {
+        let mut tr = WindowsDisplaySleepTracker::new();
+        assert!(!tr.is_sleeping());
+
+        // Lock screen triggers sleep once; monitor turning off while locked does not double-fire
+        assert_eq!(tr.on_session_lock(), Some(true));
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_monitor_power(true), None);
+        assert!(tr.is_sleeping());
+
+        // Monitor wakes on lock screen (still locked -> stay sleeping)
+        assert_eq!(tr.on_monitor_power(false), None);
+        assert!(tr.is_sleeping());
+
+        // User unlocks -> wakes cleanly
+        assert_eq!(tr.on_session_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Idle monitor timeout off -> sleeps; monitor back on -> wakes
+        assert_eq!(tr.on_monitor_power(true), Some(true));
+        assert_eq!(tr.on_monitor_power(false), Some(false));
+
+        // System suspend + resume cycle
+        assert_eq!(tr.on_system_suspend(), Some(true));
+        assert_eq!(tr.on_system_resume(), Some(false));
+        assert!(!tr.is_sleeping());
+    }
+
+    #[test]
+    fn windows_display_power_guid_accepts_win7_and_win10_guids() {
+        assert!(is_display_power_setting_guid(&GUID_CONSOLE_DISPLAY_STATE));
+        assert!(is_display_power_setting_guid(&GUID_MONITOR_POWER_ON));
+        assert!(!is_display_power_setting_guid(&[0u8; 16]));
+    }
+
+    #[test]
+    fn linux_display_sleep_tracker_handles_screensaver_logind_and_suspend() {
+        let mut tr = LinuxDisplaySleepTracker::new();
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
+
+        // Initial lock detection
+        assert_eq!(tr.on_initial_locked(false), None);
+        assert!(!tr.is_sleeping());
+
+        // Lock via GNOME/freedesktop ScreenSaver, then logind Lock & system suspend (no duplicate sleep emit)
+        assert_eq!(tr.on_screensaver_active(true), Some(true));
+        assert!(tr.is_locked());
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_logind_lock(), None);
+        assert_eq!(tr.on_prepare_for_sleep(true), None);
+
+        // Resume directly onto lock screen -> stays sleeping & locked until unlock!
+        assert_eq!(tr.on_prepare_for_sleep(false), None);
+        assert!(tr.is_locked());
+        assert!(tr.is_sleeping());
+
+        // Unlock via ScreenSaver ActiveChanged(false) -> clears both lock flags & wakes cleanly
+        assert_eq!(tr.on_screensaver_active(false), Some(false));
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
+
+        // Suspend without lock screen -> sleeps on PrepareForSleep(true), wakes on PrepareForSleep(false)
+        assert_eq!(tr.on_prepare_for_sleep(true), Some(true));
+        assert!(!tr.is_locked());
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_prepare_for_sleep(false), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Hyprlock / swaylock via logind LockedHint
+        assert_eq!(tr.on_logind_locked_hint(true), Some(true));
+        assert!(tr.is_locked());
+        assert_eq!(tr.on_logind_unlock(), Some(false));
+        assert!(!tr.is_locked());
+        assert!(!tr.is_sleeping());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ptp_raw_input_registration_targets_digitizer_touchpad() {
+        let fake_hwnd = 0x5678usize as windows_sys::Win32::Foundation::HWND;
+        let reg = win_raw_input::ptp_touchpad_register_devices(fake_hwnd);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].us_usage_page, win_raw_input::USAGE_PAGE_DIGITIZER);
+        assert_eq!(reg[0].us_usage, win_raw_input::USAGE_DIGITIZER_TOUCH_PAD);
+        assert_eq!(reg[0].dw_flags, win_raw_input::RIDEV_INPUTSINK);
+        assert_eq!(reg[0].hwnd_target, fake_hwnd);
+
+        let rem = win_raw_input::ptp_touchpad_remove_devices();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].us_usage_page, 0x0D);
+        assert_eq!(rem[0].us_usage, 0x05);
+        assert_eq!(rem[0].dw_flags, win_raw_input::RIDEV_REMOVE);
+        assert!(rem[0].hwnd_target.is_null());
+    }
+
+    #[test]
+    fn ptp_hid_helpers_match_range_and_normalize_axes() {
+        // NotRange (is_range == 0) matches only usage_min
+        assert!(hid_cap_matches_usage(0, 0x30, 0x00, 0x30));
+        assert!(!hid_cap_matches_usage(0, 0x30, 0x31, 0x31));
+        // Range (is_range != 0) matches inclusive usage_min..=usage_max
+        assert!(hid_cap_matches_usage(1, 0x30, 0x31, 0x30));
+        assert!(hid_cap_matches_usage(1, 0x30, 0x31, 0x31));
+        assert!(!hid_cap_matches_usage(1, 0x30, 0x31, 0x32));
+
+        // Standard unsigned PTP axis (0..=4000)
+        assert!((normalize_hid_axis(0, 0, 4000, 12) - 0.0).abs() < 1e-6);
+        assert!((normalize_hid_axis(2000, 0, 4000, 12) - 0.5).abs() < 1e-6);
+        assert!((normalize_hid_axis(4000, 0, 4000, 12) - 1.0).abs() < 1e-6);
+        // Signed 12-bit axis (-1000..=1000): raw 0xFC18 (-1000 in 12-bit two's complement) -> 0.0
+        assert!((normalize_hid_axis(0x0C18, -1000, 1000, 12) - 0.0).abs() < 1e-6);
+        assert!((normalize_hid_axis(0, -1000, 1000, 12) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ptp_frame_assembler_handles_parallel_and_hybrid_reports() {
+        let c = |id: u32, x: f32, y: f32| PtpContact {
+            id,
+            nx: x,
+            ny: y,
+            tip_switch: true,
+            confident: true,
+        };
+
+        let mut asm = PtpFrameAssembler::default();
+
+        // Parallel mode: 5-slot report with Contact Count = 2 ignores stale trailing slots 2..4
+        let slots = [
+            c(0, 0.3, 0.5),
+            c(1, 0.5, 0.5),
+            c(9, 0.9, 0.9),
+        ];
+        let frame = asm.push_report(Some(2), Some(100), &slots, 10).unwrap();
+        assert_eq!(frame.len(), 2);
+        assert_eq!(frame[0].id, 0);
+        assert_eq!(frame[1].id, 1);
+
+        // Hybrid mode: 3 contacts split across 2-slot packets (Packet 1 cc=3, Packet 2 cc=0)
+        assert!(asm
+            .push_report(Some(3), Some(200), &[c(0, 0.2, 0.5), c(1, 0.4, 0.5)], 20)
+            .is_none());
+        let hybrid = asm
+            .push_report(Some(0), Some(200), &[c(2, 0.6, 0.5), c(99, 0.0, 0.0)], 24)
+            .unwrap();
+        assert_eq!(hybrid.len(), 3);
+        assert_eq!(hybrid[2].id, 2);
+
+        // Idle lift frame (cc=0 with no pending hybrid frame) -> empty frame
+        let empty = asm.push_report(Some(0), Some(210), &[], 30).unwrap();
+        assert!(empty.is_empty());
+
+        // Stale hybrid continuation (> 40ms timeout) discards partial frame cleanly
+        assert!(asm
+            .push_report(Some(3), Some(300), &[c(0, 0.2, 0.5), c(1, 0.4, 0.5)], 100)
+            .is_none());
+        let expired = asm
+            .push_report(Some(0), Some(300), &[c(2, 0.6, 0.5)], 200)
+            .unwrap();
+        assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn ptp_scroll_recognizer_captures_direct_manipulation_scroll_and_rejects_false_positives() {
+        let mk = |id: u32, x: f32, y: f32, tip: bool, conf: bool| PtpContact {
+            id,
+            nx: x,
+            ny: y,
+            tip_switch: tip,
+            confident: conf,
+        };
+
+        let mut rec = PtpScrollRecognizer::default();
+
+        // 1. Single-finger cursor movement never emits scroll
+        assert_eq!(rec.on_frame(&[mk(0, 0.5, 0.5, true, true)], 100, 0), None);
+        assert_eq!(rec.on_frame(&[mk(0, 0.5, 0.3, true, true)], 110, 0), None);
+
+        // 2. Two-finger tap right-click (tiny < deadzone jitter) never emits scroll
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.50, true, true), mk(1, 0.55, 0.50, true, true)], 200, 0),
+            None
+        );
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.402, 0.503, true, true), mk(1, 0.551, 0.502, true, true)], 210, 0),
+            None
+        );
+        assert_eq!(rec.on_frame(&[], 220, 0), None);
+
+        // 3. Two-finger vertical scroll in Chrome (no native WM_MOUSEWHEEL -> last_native = 0)
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.60, true, true), mk(1, 0.55, 0.60, true, true)], 300, 0),
+            None
+        );
+        // Fingers slide up -> negative dy -> negative wheel delta (scroll down)
+        let d1 = rec.on_frame(
+            &[mk(0, 0.40, 0.575, true, true), mk(1, 0.55, 0.575, true, true)],
+            316,
+            0,
+        );
+        assert!(d1.is_some_and(|v| v < 0), "expected downward scroll delta, got {:?}", d1);
+
+        // Immediate frame (+8ms) is throttled while preserving accumulated travel
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.555, true, true), mk(1, 0.55, 0.555, true, true)], 324, 0),
+            None
+        );
+        // Once >= 28ms elapsed (t=348), accumulated travel flushes cleanly
+        let d2 = rec.on_frame(
+            &[mk(0, 0.40, 0.545, true, true), mk(1, 0.55, 0.545, true, true)],
+            348,
+            0,
+        );
+        assert!(d2.is_some_and(|v| v < 0), "expected throttled continuation delta, got {:?}", d2);
+
+        // 4. Native WM_MOUSEWHEEL deduplication (Word scenario): recent native wheel suppresses PTP
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.50, true, true), mk(1, 0.55, 0.50, true, true)], 380, 370),
+            None
+        );
+
+        // 5. Horizontal two-finger scroll also lights up scroll wheel
+        assert_eq!(rec.on_frame(&[], 450, 0), None);
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.30, 0.50, true, true), mk(1, 0.30, 0.65, true, true)], 500, 0),
+            None
+        );
+        let dh = rec.on_frame(
+            &[mk(0, 0.33, 0.50, true, true), mk(1, 0.33, 0.65, true, true)],
+            540,
+            0,
+        );
+        assert!(dh.is_some_and(|v| v > 0), "expected horizontal scroll delta, got {:?}", dh);
+
+        // 6. Pinch-to-zoom (symmetric AND single-anchored thumb) must NOT emit scroll
+        assert_eq!(rec.on_frame(&[], 600, 0), None);
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.45, 0.50, true, true), mk(1, 0.55, 0.50, true, true)], 650, 0),
+            None
+        );
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.50, true, true), mk(1, 0.60, 0.50, true, true)], 690, 0),
+            None
+        );
+        // Anchored thumb at (0.40, 0.50), index slides away to (0.68, 0.50)
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.50, true, true), mk(1, 0.68, 0.50, true, true)], 730, 0),
+            None
+        );
+
+        // 7. Palm touch (confident == false) ignored so 1 finger + 1 palm never triggers scroll
+        assert_eq!(rec.on_frame(&[], 800, 0), None);
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.50, true, true), mk(1, 0.70, 0.80, true, false)], 820, 0),
+            None
+        );
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.40, 0.45, true, true), mk(1, 0.70, 0.75, true, false)], 860, 0),
+            None
+        );
+
+        // 8. 3-finger gesture suppresses lift transition (3 -> 2 fingers within 140ms cooldown)
+        assert_eq!(
+            rec.on_frame(
+                &[
+                    mk(0, 0.30, 0.50, true, true),
+                    mk(1, 0.50, 0.50, true, true),
+                    mk(2, 0.70, 0.50, true, true),
+                ],
+                1000,
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.30, 0.45, true, true), mk(1, 0.50, 0.45, true, true)], 1050, 0),
+            None
+        );
+        assert_eq!(
+            rec.on_frame(&[mk(0, 0.30, 0.40, true, true), mk(1, 0.50, 0.40, true, true)], 1100, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_scroll_delta_falls_back_to_point_and_horizontal_axes() {
+        assert_eq!(resolve_macos_scroll_delta(-3, 0, -24, 0), -3);
+        assert_eq!(resolve_macos_scroll_delta(0, 0, -12, 0), -12);
+        assert_eq!(resolve_macos_scroll_delta(0, 4, 0, 18), 4);
+        assert_eq!(resolve_macos_scroll_delta(0, 0, 0, -9), -9);
+        assert_eq!(resolve_macos_scroll_delta(0, 0, 0, 0), 0);
+        assert_eq!(resolve_macos_scroll_delta(100_000, 0, 0, 0), i16::MAX);
+    }
+
+    #[test]
+    fn linux_evdev_touchpad_two_finger_scroll_emits_wheel_without_moving_cursor() {
+        let mut tp = EvdevTouchpadState::default();
+        // Enter 2-finger mode (BTN_TOOL_DOUBLETAP = 333)
+        tp.on_key(333, 1);
+        assert_eq!(tp.on_abs(54, 500), (0, 0));
+        assert_eq!(tp.take_scroll_delta(), None);
+
+        // Slide 2 fingers vertically -> cursor stays (0, 0), wheel delta emitted
+        assert_eq!(tp.on_abs(54, 450), (0, 0));
+        let delta = tp.take_scroll_delta();
+        assert!(delta.is_some_and(|v| v < 0), "expected negative wheel delta, got {:?}", delta);
+
+        // 3-finger gesture (BTN_TOOL_TRIPLETAP = 334) emits neither cursor move nor scroll
+        tp.on_key(333, 0);
+        tp.on_key(334, 1);
+        assert_eq!(tp.on_abs(54, 400), (0, 0));
+        assert_eq!(tp.on_abs(54, 300), (0, 0));
+        assert_eq!(tp.take_scroll_delta(), None);
+
+        // Release all fingers (BTN_TOUCH = 330 -> 0), then 1-finger move works normally again
+        tp.on_key(330, 0);
+        assert_eq!(tp.on_abs(53, 200), (0, 0));
+        assert_eq!(tp.on_abs(53, 220), (10, 0));
+        assert_eq!(tp.take_scroll_delta(), None);
+    }
+
+    #[test]
+    fn cad_confirming_typing_key_accepts_plain_typing_and_rejects_shortcuts_modifiers_and_keyups() {
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        const WM_SYSKEYDOWN: u32 = 0x0104;
+        const WM_SYSKEYUP: u32 = 0x0105;
+        const LLKHF_EXTENDED: u32 = 0x01;
+        const LLKHF_ALTDOWN: u32 = 0x20;
+
+        // Plain typing & CAD command keys confirm alive
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x41, 0, false)); // A
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x4C, 0, false)); // L (Line)
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x5A, 0, false)); // Z
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x30, 0, false)); // 0
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x39, 0, false)); // 9
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x60, 0, false)); // Numpad 0
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x69, 0, false)); // Numpad 9
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x6B, 0, false)); // Numpad +
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x6E, 0, false)); // Numpad .
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x6F, LLKHF_EXTENDED, false)); // Numpad /
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x20, 0, false)); // Space
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x0D, 0, false)); // Enter
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x10D, LLKHF_EXTENDED, false)); // Numpad Enter
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0x08, 0, false)); // Backspace
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xBA, 0, false)); // ;
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xBE, 0, false)); // .
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xC0, 0, false)); // `
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xDB, 0, false)); // [
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xDF, 0, false)); // OEM_8
+        assert!(is_cad_confirming_typing_key(WM_KEYDOWN, 0xE2, 0, false)); // OEM_102
+
+        // Reject Alt+Q, Alt+Tab, and any WM_SYSKEYDOWN or LLKHF_ALTDOWN event
+        assert!(!is_cad_confirming_typing_key(WM_SYSKEYDOWN, 0x51, LLKHF_ALTDOWN, false)); // Alt+Q
+        assert!(!is_cad_confirming_typing_key(WM_KEYDOWN, 0x51, LLKHF_ALTDOWN, false)); // Alt+Q with WM_KEYDOWN
+        assert!(!is_cad_confirming_typing_key(WM_SYSKEYDOWN, 0x51, 0, false)); // WM_SYSKEYDOWN alone
+        assert!(!is_cad_confirming_typing_key(WM_SYSKEYDOWN, 0x09, LLKHF_ALTDOWN, false)); // Alt+Tab
+
+        // Reject Ctrl+* shortcuts
+        assert!(!is_cad_confirming_typing_key(WM_KEYDOWN, 0x43, 0, true)); // Ctrl+C
+        assert!(!is_cad_confirming_typing_key(WM_KEYDOWN, 0x53, 0, true)); // Ctrl+S
+        assert!(!is_cad_confirming_typing_key(WM_KEYDOWN, 0x5A, 0, true)); // Ctrl+Z
+        assert!(!is_cad_confirming_typing_key(WM_KEYDOWN, 0x20, 0, true)); // Ctrl+Space
+
+        // Reject key-ups
+        assert!(!is_cad_confirming_typing_key(WM_KEYUP, 0x41, 0, false));
+        assert!(!is_cad_confirming_typing_key(WM_SYSKEYUP, 0x51, LLKHF_ALTDOWN, false));
+
+        // Reject bare modifiers (Shift, Ctrl, Alt, Win), Esc, Tab, and F1..F12
+        for vk in [0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x5B, 0x5C, 0x1B, 0x09] {
+            assert!(
+                !is_cad_confirming_typing_key(WM_KEYDOWN, vk, 0, false),
+                "vk=0x{vk:X} must not confirm CAD typing"
+            );
+        }
+        for vk in 0x70..=0x7B {
+            assert!(
+                !is_cad_confirming_typing_key(WM_KEYDOWN, vk, 0, false),
+                "F-key vk=0x{vk:X} must not confirm CAD typing"
+            );
         }
     }
 }

@@ -12,15 +12,19 @@ mod input_hook;
 mod linux_webview;
 #[cfg(any(target_os = "macos", test))]
 mod mac_keycodes;
+#[cfg(any(target_os = "macos", test))]
+mod mac_modifier_mapping;
 #[cfg(target_os = "macos")]
 mod macos_window;
 mod mcp;
 mod obs;
 mod privacy;
+mod progress;
 mod tray;
 #[cfg(target_os = "macos")]
 mod trackpad;
 mod updater;
+mod wardrobe;
 mod win_autostart;
 #[cfg(windows)]
 mod win7_layered;
@@ -39,7 +43,7 @@ use config::{
     try_save_settings, AppSettings,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Listener, LogicalSize, Manager, PhysicalPosition, Size, State};
@@ -167,6 +171,268 @@ pub(crate) fn macos_drag_bounds(
     (min_x, max_x, min_y, max_y)
 }
 
+/// Pure macOS NSWindow level coordinator for `"main"` and `"menu"` (#168):
+/// - `"menu"` uses `NSModalPanelWindowLevel` (`8`): strictly above normal apps (`0`) and
+///   floating palettes (`3`), yet strictly below macOS built-in SCIM IME candidate windows
+///   (`~20`), menu bar (`24`), third-party IMK IMEs (`25`), and native `<select>` popups (`101`).
+/// - `"main"` stays at `NSStatusWindowLevel` (`25`) when `always_on_top && !menu_open && !yielded_rdp`,
+///   smoothly yields to `NSFloatingWindowLevel` (`3`) while `"menu"` is open (so `"menu"` always
+///   renders above `"main"`), and drops to `NSNormalWindowLevel` (`0`) when unpinned or yielded to RDP.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_window_levels(
+    always_on_top: bool,
+    menu_open: bool,
+    yielded_rdp: bool,
+) -> (isize, isize) {
+    const NORMAL_LEVEL: isize = 0;
+    const FLOATING_LEVEL: isize = 3;
+    const MODAL_PANEL_LEVEL: isize = 8;
+    const STATUS_LEVEL: isize = 25;
+
+    let main_level = if !always_on_top || yielded_rdp {
+        NORMAL_LEVEL
+    } else if menu_open {
+        FLOATING_LEVEL
+    } else {
+        STATUS_LEVEL
+    };
+    (main_level, MODAL_PANEL_LEVEL)
+}
+
+/// Bitmask constants matching Apple AppKit's `NSWindowCollectionBehavior` (`NSUInteger`) ABI so
+/// collection-behavior policy can be shared between macOS production code and cross-platform
+/// unit tests (#228).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_behavior_bits {
+    pub const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+    pub const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+    pub const MANAGED: usize = 1 << 2;
+    pub const TRANSIENT: usize = 1 << 3;
+    pub const STATIONARY: usize = 1 << 4;
+    pub const FULL_SCREEN_PRIMARY: usize = 1 << 7;
+    pub const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+    pub const FULL_SCREEN_NONE: usize = 1 << 9;
+    pub const PRIMARY: usize = 1 << 16;
+    pub const AUXILIARY: usize = 1 << 17;
+    pub const CAN_JOIN_ALL_APPLICATIONS: usize = 1 << 18;
+}
+
+/// Updates an existing `NSWindowCollectionBehavior` bitmask for KuroCat's macOS overlay windows:
+/// - Always joins all Spaces (`CanJoinAllSpaces | Stationary`) and clears `MoveToActiveSpace |
+///   Managed | Transient`.
+/// - When `!yield_on_fullscreen`, ALWAYS inserts `FullScreenAuxiliary` (even on macOS 13+ / 26
+///   Tahoe) AND on macOS 13+ removes `Primary | Auxiliary` and inserts `CanJoinAllApplications`
+///   so the pet stays visible across Spaces and fullscreen apps (#228).
+/// - When `yield_on_fullscreen`, sets `FullScreenNone` and clears `Primary | Auxiliary |
+///   CanJoinAllApplications` on macOS 13+.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_macos_collection_behavior_bits(
+    existing_bits: usize,
+    _on_top: bool,
+    yield_on_fullscreen: bool,
+    is_macos_13_plus: bool,
+) -> usize {
+    use macos_behavior_bits::*;
+    let mut bits = existing_bits;
+    bits &= !(MOVE_TO_ACTIVE_SPACE | MANAGED | TRANSIENT);
+    bits |= CAN_JOIN_ALL_SPACES | STATIONARY;
+    bits &= !(FULL_SCREEN_PRIMARY | FULL_SCREEN_AUXILIARY | FULL_SCREEN_NONE);
+
+    if yield_on_fullscreen {
+        if is_macos_13_plus {
+            bits &= !(PRIMARY | AUXILIARY | CAN_JOIN_ALL_APPLICATIONS);
+        }
+        bits |= FULL_SCREEN_NONE;
+    } else {
+        bits |= FULL_SCREEN_AUXILIARY;
+        if is_macos_13_plus {
+            bits &= !(PRIMARY | AUXILIARY);
+            bits |= CAN_JOIN_ALL_APPLICATIONS;
+        }
+    }
+    bits
+}
+
+/// Pure helper computing KuroCat's target `NSWindowCollectionBehavior` bitmask from a clean base
+/// (#228).
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+pub(crate) fn compute_macos_collection_behavior_bits(
+    on_top: bool,
+    yield_on_fullscreen: bool,
+    is_macos_13_plus: bool,
+) -> usize {
+    apply_macos_collection_behavior_bits(0, on_top, yield_on_fullscreen, is_macos_13_plus)
+}
+
+/// Returns `true` when at least one connected macOS `NSScreen` (full `frame`, AppKit Y-up
+/// logical points) overlaps `frame` by a meaningful visible region (`>= min(48pt, 45%)` in
+/// both axes). Preserves valid Edge-Peek push (up to 28% off-edge) and 17% top ear headroom
+/// while rejecting corrupted, NaN, DPI-mismatched, or disconnected-monitor coordinates (#169, #104).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_frame_is_on_screens(
+    frame: (f64, f64, f64, f64),
+    screens: &[(f64, f64, f64, f64)],
+) -> bool {
+    let (fx, fy, fw, fh) = frame;
+    if !(fx.is_finite() && fy.is_finite() && fw.is_finite() && fh.is_finite())
+        || fw < 1.0
+        || fh < 1.0
+        || screens.is_empty()
+    {
+        return false;
+    }
+    let min_w = (fw * 0.45).max(48.0).min(fw);
+    let min_h = (fh * 0.45).max(48.0).min(fh);
+    screens.iter().any(|&(sx, sy, sw, sh)| {
+        if !(sx.is_finite() && sy.is_finite() && sw.is_finite() && sh.is_finite())
+            || sw <= 0.0
+            || sh <= 0.0
+        {
+            return false;
+        }
+        let ix = (fx + fw).min(sx + sw) - fx.max(sx);
+        let iy = (fy + fh).min(sy + sh) - fy.max(sy);
+        ix >= min_w && iy >= min_h
+    })
+}
+
+/// Ensures a macOS window frame `(x, y, w, h)` in AppKit Y-up logical points lies visibly on
+/// at least one connected screen (`screens` = `(full_frame, visible_frame)` pairs, primary first).
+/// - Valid on-screen positions (including Edge-Peek & ear headroom) are returned untouched.
+/// - Frames that partially drifted off an edge (e.g. scaling up near top-left) clamp gently onto
+///   the nearest screen's `visibleFrame`.
+/// - Wildly off-screen / NaN / disconnected-monitor coordinates snap cleanly to the primary
+///   screen's bottom-right home corner (#169, #104).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_clamp_frame_to_screens(
+    frame: (f64, f64, f64, f64),
+    screens: &[((f64, f64, f64, f64), (f64, f64, f64, f64))],
+) -> (f64, f64, f64, f64) {
+    let (fx, fy, raw_w, raw_h) = frame;
+    let fw = if raw_w.is_finite() && raw_w >= 1.0 {
+        raw_w
+    } else {
+        420.0
+    };
+    let fh = if raw_h.is_finite() && raw_h >= 1.0 {
+        raw_h
+    } else {
+        440.0
+    };
+    let Some(&(_, primary_vis)) = screens.first() else {
+        return (
+            if fx.is_finite() { fx } else { 0.0 },
+            if fy.is_finite() { fy } else { 0.0 },
+            fw,
+            fh,
+        );
+    };
+    let home_frame = |vis: (f64, f64, f64, f64)| -> (f64, f64, f64, f64) {
+        let (vx, vy, vw, _vh) = vis;
+        let hx = (vx + vw - fw - 28.0).max(vx);
+        let hy = vy + 16.0;
+        (hx, hy, fw, fh)
+    };
+    if !fx.is_finite() || !fy.is_finite() {
+        return home_frame(primary_vis);
+    }
+
+    let fulls: Vec<(f64, f64, f64, f64)> = screens.iter().map(|s| s.0).collect();
+    if macos_frame_is_on_screens((fx, fy, fw, fh), &fulls) {
+        return (fx, fy, fw, fh);
+    }
+
+    // Measure proximity & overlap against every connected screen to distinguish edge-overflow
+    // from corrupted / disconnected-monitor coordinates.
+    let cx = fx + fw * 0.5;
+    let cy = fy + fh * 0.5;
+    let mut best_idx = 0usize;
+    let mut best_dist = f64::INFINITY;
+    let mut best_edge_dist = f64::INFINITY;
+    for (idx, &(full, _)) in screens.iter().enumerate() {
+        let (sx, sy, sw, sh) = full;
+        if !(sx.is_finite() && sy.is_finite() && sw.is_finite() && sh.is_finite())
+            || sw <= 0.0
+            || sh <= 0.0
+        {
+            continue;
+        }
+        let dx = if cx < sx {
+            sx - cx
+        } else if cx > sx + sw {
+            cx - (sx + sw)
+        } else {
+            0.0
+        };
+        let dy = if cy < sy {
+            sy - cy
+        } else if cy > sy + sh {
+            cy - (sy + sh)
+        } else {
+            0.0
+        };
+        let edge_dist = dx.hypot(dy);
+        let center_dist = (cx - (sx + sw * 0.5)).hypot(cy - (sy + sh * 0.5));
+        if edge_dist < best_edge_dist
+            || ((edge_dist - best_edge_dist).abs() < 1e-6 && center_dist < best_dist)
+        {
+            best_edge_dist = edge_dist;
+            best_dist = center_dist;
+            best_idx = idx;
+        }
+    }
+
+    // Far away from every connected display (e.g. disconnected external monitor or DPI-corrupted
+    // PhysicalPosition from <=v5.1.7) -> recover cleanly to primary bottom-right home corner.
+    let edge_threshold = fw.max(fh);
+    if best_edge_dist > edge_threshold {
+        return home_frame(primary_vis);
+    }
+
+    let (_, vis) = screens[best_idx];
+    let (vx, vy, vw, vh) = vis;
+    let max_x = (vx + vw - fw).max(vx);
+    let max_y = (vy + vh - fh).max(vy);
+    (fx.clamp(vx, max_x), fy.clamp(vy, max_y), fw, fh)
+}
+
+/// Computes the post-resize macOS AppKit Y-up logical frame keeping bottom-right (or Edge-Peek
+/// flush edge & vertical midpoint) anchored, then clamps cleanly onto connected screens (#169).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_anchored_resize_frame(
+    old_frame: (f64, f64, f64, f64),
+    new_w: f64,
+    new_h: f64,
+    peek_edge: &str,
+    screens: &[((f64, f64, f64, f64), (f64, f64, f64, f64))],
+) -> (f64, f64, f64, f64) {
+    let (ox, oy, ow, oh) = old_frame;
+    let nw = new_w.max(1.0);
+    let nh = new_h.max(1.0);
+    let (cand_x, cand_y) = match peek_edge {
+        "left" => (ox, (oy + (oh - nh) * 0.5).round()),
+        "right" => ((ox + ow - nw).round(), (oy + (oh - nh) * 0.5).round()),
+        // AppKit Y-up: `origin.y` IS the bottom edge! Keeping `oy` fixed anchors the bottom edge
+        // without any fragile `CGDisplay::main().pixels_high()` Y-flip!
+        _ => ((ox + ow - nw).round(), oy),
+    };
+    if peek_edge == "none" {
+        if let Some((vx, vy, vw, vh)) =
+            macos_active_visible_frame(screens, ox + ow * 0.5, oy + oh * 0.5)
+        {
+            let max_x = (vx + vw - nw).max(vx);
+            let max_y = (vy + vh - nh).max(vy);
+            // If scaling up pushes past the active display's visible bounds, clamp cleanly inside
+            // visibleFrame while preserving normal on-screen bottom-right anchored positions.
+            if cand_x < vx || cand_x > max_x || cand_y < vy || cand_y > max_y {
+                return (cand_x.clamp(vx, max_x), cand_y.clamp(vy, max_y), nw, nh);
+            }
+        }
+    }
+    macos_clamp_frame_to_screens((cand_x, cand_y, nw, nh), screens)
+}
+
 /// Converts a Quartz Y-down point (logical pts) into AppKit Y-up global coordinates (logical pts).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn macos_quartz_to_appkit_point(
@@ -266,6 +532,7 @@ fn compute_edge_peek_snap_pos(
 /// - In `"left"` Edge-Peek, keeps the LEFT edge flush against the bezel and preserves vertical midpoint.
 /// - In `"right"` Edge-Peek, keeps the RIGHT edge flush against the bezel and preserves vertical midpoint.
 /// - Otherwise preserves the classic bottom-right anchor.
+#[cfg(any(not(target_os = "macos"), test))]
 fn compute_anchored_resize_pos(
     peek_edge: &str,
     old_x: i32,
@@ -297,109 +564,115 @@ fn resize_window_anchored_bottom_right(
         .map(|g| g.clone())
         .unwrap_or_else(|_| "none".to_string());
     #[cfg(target_os = "macos")]
-    if win
-        .state::<AppState>()
-        .settings
-        .lock()
-        .unwrap()
-        .display_id
-        .is_some()
     {
-        // `resize_pinned` dispatches onto the macOS main thread and emits
-        // `bubble_headroom::notify_resize_settled` right after `setFrame_display`.
-        macos_window::resize_pinned(win, new_w, new_h);
+        // Route ALL macOS resizes (both pinned display and free placement) through atomic native
+        // AppKit logical-point `setFrame:display:YES` with screen clamping and `orderFrontRegardless`
+        // so scale/layout changes can never mix 1x/2x DPI coordinates or hide the pet (#169).
+        if let Some((px, py, mx, my)) =
+            macos_window::resize_anchored(win, new_w, new_h, &active_peek_edge)
+        {
+            let state = win.state::<AppState>();
+            let mut s = state.settings.lock().unwrap();
+            s.mac_origin_x = Some(mx);
+            s.mac_origin_y = Some(my);
+            return Some((px, py));
+        }
+        bubble_headroom::notify_resize_settled(win.app_handle());
         return None;
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
-        let preferred = win
-            .state::<AppState>()
-            .settings
-            .lock()
-            .unwrap()
-            .windows_display_id
-            .clone();
-        if let Some(id) = preferred.as_deref() {
-            if active_peek_edge == "none" {
-                let res = windows_display::resize_pinned(win, id, new_w, new_h);
-                if res.is_none() {
-                    bubble_headroom::notify_resize_settled(win.app_handle());
+        #[cfg(windows)]
+        {
+            let preferred = win
+                .state::<AppState>()
+                .settings
+                .lock()
+                .unwrap()
+                .windows_display_id
+                .clone();
+            if let Some(id) = preferred.as_deref() {
+                if active_peek_edge == "none" {
+                    let res = windows_display::resize_pinned(win, id, new_w, new_h);
+                    if res.is_none() {
+                        bubble_headroom::notify_resize_settled(win.app_handle());
+                    }
+                    return res;
                 }
-                return res;
             }
         }
-    }
-    let sf = win.scale_factor().unwrap_or(1.0);
+        let sf = win.scale_factor().unwrap_or(1.0);
 
-    #[cfg(windows)]
-    if win_needs_win7_ulw() {
-        let old_rect = win7_layered::get_rect();
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            let old_rect = win7_layered::get_rect();
+            let _ = win.set_size(Size::Logical(LogicalSize::new(new_w, new_h)));
+            let new_pw = (new_w * sf).round() as i32;
+            let new_ph = (new_h * sf).round() as i32;
+            let result = if let Some((ox, oy, ow, oh)) = old_rect {
+                let (new_x, new_y) = compute_anchored_resize_pos(
+                    &active_peek_edge,
+                    ox,
+                    oy,
+                    ow,
+                    oh,
+                    new_pw,
+                    new_ph,
+                );
+                if new_x != ox || new_y != oy {
+                    win7_layered::set_position(new_x, new_y);
+                }
+                if win7_layered::is_overlay_active() {
+                    let _ = win.set_position(PhysicalPosition::new(new_x, new_y));
+                } else {
+                    let _ = win.set_position(PhysicalPosition::new(
+                        WIN7_OFFSCREEN_PARK_POS,
+                        WIN7_OFFSCREEN_PARK_POS,
+                    ));
+                }
+                Some((new_x, new_y))
+            } else {
+                None
+            };
+            bubble_headroom::notify_resize_settled(win.app_handle());
+            return result;
+        }
+
+        let old_pos = win.outer_position().ok();
+        let old_size = win.outer_size().ok();
         let _ = win.set_size(Size::Logical(LogicalSize::new(new_w, new_h)));
-        let new_pw = (new_w * sf).round() as i32;
-        let new_ph = (new_h * sf).round() as i32;
-        let result = if let Some((ox, oy, ow, oh)) = old_rect {
+
+        let result = if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+            // Read actual post-resize physical outer_size when available so fractional DPI (125%/150%)
+            // never introduces a 1px right-edge rounding seam during Edge-Peek.
+            let actual_sz = win.outer_size().ok();
+            let new_pw = actual_sz
+                .map(|s| s.width as i32)
+                .unwrap_or_else(|| (new_w * sf).round() as i32);
+            let new_ph = actual_sz
+                .map(|s| s.height as i32)
+                .unwrap_or_else(|| (new_h * sf).round() as i32);
             let (new_x, new_y) = compute_anchored_resize_pos(
                 &active_peek_edge,
-                ox,
-                oy,
-                ow,
-                oh,
+                pos.x,
+                pos.y,
+                sz.width as i32,
+                sz.height as i32,
                 new_pw,
                 new_ph,
             );
-            if new_x != ox || new_y != oy {
-                win7_layered::set_position(new_x, new_y);
-            }
-            if win7_layered::is_overlay_active() {
+            #[cfg(not(windows))]
+            let (new_x, new_y) = (new_x.max(0), new_y.max(0));
+            if new_x != pos.x || new_y != pos.y {
                 let _ = win.set_position(PhysicalPosition::new(new_x, new_y));
-            } else {
-                let _ = win.set_position(PhysicalPosition::new(
-                    WIN7_OFFSCREEN_PARK_POS,
-                    WIN7_OFFSCREEN_PARK_POS,
-                ));
             }
             Some((new_x, new_y))
         } else {
             None
         };
         bubble_headroom::notify_resize_settled(win.app_handle());
-        return result;
+        result
     }
-
-    let old_pos = win.outer_position().ok();
-    let old_size = win.outer_size().ok();
-    let _ = win.set_size(Size::Logical(LogicalSize::new(new_w, new_h)));
-
-    let result = if let (Some(pos), Some(sz)) = (old_pos, old_size) {
-        // Read actual post-resize physical outer_size when available so fractional DPI (125%/150%)
-        // never introduces a 1px right-edge rounding seam during Edge-Peek.
-        let actual_sz = win.outer_size().ok();
-        let new_pw = actual_sz
-            .map(|s| s.width as i32)
-            .unwrap_or_else(|| (new_w * sf).round() as i32);
-        let new_ph = actual_sz
-            .map(|s| s.height as i32)
-            .unwrap_or_else(|| (new_h * sf).round() as i32);
-        let (new_x, new_y) = compute_anchored_resize_pos(
-            &active_peek_edge,
-            pos.x,
-            pos.y,
-            sz.width as i32,
-            sz.height as i32,
-            new_pw,
-            new_ph,
-        );
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        let (new_x, new_y) = (new_x.max(0), new_y.max(0));
-        if new_x != pos.x || new_y != pos.y {
-            let _ = win.set_position(PhysicalPosition::new(new_x, new_y));
-        }
-        Some((new_x, new_y))
-    } else {
-    None
-    };
-    bubble_headroom::notify_resize_settled(win.app_handle());
-    result
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -486,6 +759,168 @@ impl MacWindowGeomCache {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_WINDOW_GEOM_CACHE_TTL_SECS: u64 = 30;
+
+/// Pure pacing planner for the macOS hit-test thread during user inactivity (#161).
+/// When the user has been idle and the cursor is away from the pet window with no active
+/// drag/menu/banner interaction, skips redundant `CGEventCreate(NULL)` cursor queries and
+/// backs off polling from 50 ms to 180–300 ms while preserving instant responsiveness near
+/// the pet window or immediately upon any input event.
+#[cfg(any(target_os = "macos", test))]
+fn macos_hit_test_idle_plan(
+    idle_secs: f64,
+    last_cursor_known: bool,
+    near_window: bool,
+    active_interaction: bool,
+) -> (bool, u64) {
+    if active_interaction
+        || near_window
+        || !last_cursor_known
+        || !idle_secs.is_finite()
+        || idle_secs < 3.0
+    {
+        (false, 0)
+    } else if idle_secs >= 30.0 {
+        (true, 300)
+    } else {
+        (true, 180)
+    }
+}
+
+/// Tracks independent macOS display/system sleep, fast-user-switch, and lock-screen states
+/// (`com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`) so waking the screen while still
+/// on the lock screen never resumes rendering prematurely (#161).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacDisplaySleepTracker {
+    screen_locked: bool,
+    screens_asleep: bool,
+    system_sleeping: bool,
+    session_resigned: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacDisplaySleepTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            screen_locked: false,
+            screens_asleep: false,
+            system_sleeping: false,
+            session_resigned: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_sleeping(&self) -> bool {
+        self.screen_locked
+            || self.screens_asleep
+            || self.system_sleeping
+            || self.session_resigned
+    }
+
+    #[inline]
+    fn transition(&mut self, update: impl FnOnce(&mut Self)) -> Option<bool> {
+        let before = self.is_sleeping();
+        update(self);
+        let after = self.is_sleeping();
+        if after != before {
+            Some(after)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_screen_lock(&mut self) -> Option<bool> {
+        self.transition(|s| s.screen_locked = true)
+    }
+
+    pub(crate) fn on_screen_unlock(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.screen_locked = false;
+            s.screens_asleep = false;
+            s.system_sleeping = false;
+            s.session_resigned = false;
+        })
+    }
+
+    pub(crate) fn on_screens_sleep(&mut self) -> Option<bool> {
+        self.transition(|s| s.screens_asleep = true)
+    }
+
+    pub(crate) fn on_screens_wake(&mut self) -> Option<bool> {
+        self.transition(|s| s.screens_asleep = false)
+    }
+
+    pub(crate) fn on_system_sleep(&mut self) -> Option<bool> {
+        self.transition(|s| s.system_sleeping = true)
+    }
+
+    pub(crate) fn on_system_wake(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.system_sleeping = false;
+            s.screens_asleep = false;
+        })
+    }
+
+    pub(crate) fn on_session_resign(&mut self) -> Option<bool> {
+        self.transition(|s| s.session_resigned = true)
+    }
+
+    pub(crate) fn on_session_become_active(&mut self) -> Option<bool> {
+        self.transition(|s| {
+            s.session_resigned = false;
+            s.screens_asleep = false;
+            s.system_sleeping = false;
+        })
+    }
+}
+
+/// Decides whether `start_hit_test_loop` needs to emit a `kuro-cursor` WebView event (#161).
+/// In default `"screen"` gaze mode, `kuro-input` (`MouseMove`) already drives global eye gaze
+/// once the cursor leaves the pet's local-gaze halo (`hypot(rx-0.5, ry-0.42) > 0.95`), so
+/// suppressing off-pet `kuro-cursor` events avoids redundant WKWebView/WebView2 IPC.
+#[allow(clippy::too_many_arguments)]
+fn should_emit_kuro_cursor(
+    state_changed: bool,
+    cursor_moved: bool,
+    gap_elapsed: bool,
+    inside_pet: bool,
+    last_inside_pet: bool,
+    over_cat: bool,
+    last_over_cat: bool,
+    alt_override: bool,
+    last_alt_override: bool,
+    near_local_gaze: bool,
+    last_near_local_gaze: bool,
+    eye_gaze_is_window: bool,
+    has_recent_global_mouse: bool,
+) -> bool {
+    if state_changed {
+        return true;
+    }
+    if !cursor_moved || !gap_elapsed {
+        return false;
+    }
+    eye_gaze_is_window
+        || !has_recent_global_mouse
+        || inside_pet
+        || last_inside_pet
+        || over_cat
+        || last_over_cat
+        || alt_override
+        || last_alt_override
+        || near_local_gaze
+        || last_near_local_gaze
+}
+
+static LIVE_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_live_window_open() -> bool {
+    LIVE_WINDOW_OPEN.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_window_geom_cache() -> &'static Mutex<MacWindowGeomCache> {
     static CACHE: std::sync::OnceLock<Mutex<MacWindowGeomCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(MacWindowGeomCache::default()))
@@ -518,61 +953,75 @@ pub fn is_pet_visible(app: &AppHandle) -> bool {
 #[cfg(windows)]
 fn win_keep_open_menu_above_pet(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if !state.menu_open.load(Ordering::Acquire) {
-        return;
+    if state.menu_open.load(Ordering::Acquire) {
+        if let Some(menu_win) = app.get_webview_window("menu") {
+            if menu_win.is_visible().unwrap_or(false) {
+                *state.menu_opened_at.lock().unwrap() = Instant::now();
+                win_activate_menu_window(&menu_win);
+            }
+        }
     }
-    let Some(menu_win) = app.get_webview_window("menu") else {
-        return;
-    };
-    if !menu_win.is_visible().unwrap_or(false) {
-        return;
+    if state.wardrobe_open.load(Ordering::Acquire) {
+        if let Some(w_win) = app.get_webview_window("wardrobe") {
+            if w_win.is_visible().unwrap_or(false) {
+                *state.wardrobe_opened_at.lock().unwrap() = Instant::now();
+                win_activate_menu_window(&w_win);
+            }
+        }
     }
-    // Showing/re-asserting the pet window can briefly activate `main` on Windows; refresh the
-    // focus-loss grace timestamp and restore menu topmost + focus so the open menu never self-dismisses.
-    *state.menu_opened_at.lock().unwrap() = Instant::now();
-    win_activate_menu_window(&menu_win);
 }
 
 #[cfg(target_os = "macos")]
 fn macos_keep_open_menu_above_pet(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if !state.menu_open.load(Ordering::Acquire) {
-        return;
+    if state.menu_open.load(Ordering::Acquire) {
+        if let Some(menu_win) = app.get_webview_window("menu") {
+            if menu_win.is_visible().unwrap_or(false) {
+                *state.menu_opened_at.lock().unwrap() = Instant::now();
+                macos_window::activate_menu_window(&menu_win);
+            }
+        }
     }
-    let Some(menu_win) = app.get_webview_window("menu") else {
-        return;
-    };
-    if !menu_win.is_visible().unwrap_or(false) {
-        return;
+    if state.wardrobe_open.load(Ordering::Acquire) {
+        if let Some(w_win) = app.get_webview_window("wardrobe") {
+            if w_win.is_visible().unwrap_or(false) {
+                *state.wardrobe_opened_at.lock().unwrap() = Instant::now();
+                macos_window::activate_menu_window(&w_win);
+            }
+        }
     }
-    *state.menu_opened_at.lock().unwrap() = Instant::now();
-    macos_window::activate_menu_window(&menu_win);
 }
 
 #[cfg(target_os = "linux")]
 fn linux_keep_open_menu_above_pet(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if !state.menu_open.load(Ordering::Acquire) {
+    let menu_on = state.menu_open.load(Ordering::Acquire);
+    let ward_on = state.wardrobe_open.load(Ordering::Acquire);
+    if !menu_on && !ward_on {
         return;
     }
-    let Some(menu_win) = app.get_webview_window("menu") else {
-        return;
-    };
-    if !menu_win.is_visible().unwrap_or(false) {
-        return;
-    }
-    *state.menu_opened_at.lock().unwrap() = Instant::now();
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = handle.state::<AppState>();
-        if !state.menu_open.load(Ordering::Acquire) {
-            return;
+        if state.menu_open.load(Ordering::Acquire) {
+            if let Some(w) = handle.get_webview_window("menu") {
+                if w.is_visible().unwrap_or(false) {
+                    *state.menu_opened_at.lock().unwrap() = Instant::now();
+                    let _ = w.set_always_on_top(true);
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
         }
-        if let Some(w) = handle.get_webview_window("menu") {
-            *state.menu_opened_at.lock().unwrap() = Instant::now();
-            let _ = w.set_always_on_top(true);
-            let _ = w.show();
-            let _ = w.set_focus();
+        if state.wardrobe_open.load(Ordering::Acquire) {
+            if let Some(w) = handle.get_webview_window("wardrobe") {
+                if w.is_visible().unwrap_or(false) {
+                    *state.wardrobe_opened_at.lock().unwrap() = Instant::now();
+                    let _ = w.set_always_on_top(true);
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
         }
     });
 }
@@ -585,6 +1034,12 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
         .lock()
         .unwrap()
         .always_on_top;
+    #[cfg(target_os = "macos")]
+    let (on_top, yield_on_fullscreen) = {
+        let state = app.state::<AppState>();
+        let s = state.settings.lock().unwrap();
+        (s.always_on_top, s.yield_on_fullscreen)
+    };
     #[cfg(target_os = "linux")]
     let saved_position = {
         let state = app.state::<AppState>();
@@ -617,21 +1072,32 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             let _ = win.show();
             #[cfg(target_os = "macos")]
             {
-            update_macos_window_visible_cache(true);
+                macos_window::set_pet_should_be_visible(true);
+                if let Some((px, py, mx, my)) = macos_window::ensure_on_screen(&win, true) {
+                    let state = app.state::<AppState>();
+                    let mut s = state.settings.lock().unwrap();
+                    s.x = Some(px);
+                    s.y = Some(py);
+                    s.mac_origin_x = Some(mx);
+                    s.mac_origin_y = Some(my);
+                    save_settings(&s);
+                }
+                macos_window::configure_fullscreen(&win, on_top, yield_on_fullscreen);
+                update_macos_window_visible_cache(true);
                 macos_keep_open_menu_above_pet(app);
             }
             #[cfg(target_os = "linux")]
             {
-            if let Some((x, y)) = saved_position {
-                let _ = win.set_position(PhysicalPosition::new(x, y));
-            }
+                if let Some((x, y)) = saved_position {
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                }
                 linux_keep_open_menu_above_pet(app);
             }
             #[cfg(windows)]
             {
-            if on_top {
-                win_gentle_reassert_topmost(&win);
-            }
+                if on_top {
+                    win_gentle_reassert_topmost(&win);
+                }
                 win_keep_open_menu_above_pet(app);
             }
         } else {
@@ -646,7 +1112,10 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             }
             let _ = win.hide();
             #[cfg(target_os = "macos")]
-            update_macos_window_visible_cache(false);
+            {
+                macos_window::set_pet_should_be_visible(false);
+                update_macos_window_visible_cache(false);
+            }
         }
     }
     let _ = app.emit("kuro-pet-visibility", visible);
@@ -664,7 +1133,7 @@ pub fn set_pet_always_on_top_with_yield(
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
         {
-        macos_window::configure_fullscreen(&win, on_top, yield_on_fullscreen);
+            macos_window::configure_fullscreen(&win, on_top, yield_on_fullscreen);
             if on_top {
                 macos_keep_open_menu_above_pet(app);
             }
@@ -720,6 +1189,7 @@ pub fn shutdown_pet_windows() {
 /// synchronous Tauri commands and tray menu handlers never deadlock the Windows UI message loop.
 pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
     if !enabled {
+        LIVE_WINDOW_OPEN.store(false, Ordering::Release);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -728,6 +1198,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
 
     let (lw, lh) = window_dimensions(layout, 1.0);
     if let Some(existing) = app.get_webview_window("live") {
+        LIVE_WINDOW_OPEN.store(true, Ordering::Release);
         let _ = existing.set_size(Size::Logical(LogicalSize::new(lw, lh)));
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -793,6 +1264,11 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             Ok(w) => {
                 #[cfg(windows)]
                 win_apply_webview_low_memory(&w);
+                #[cfg(target_os = "macos")]
+                macos_window::apply_webview_low_memory(&w);
+                #[cfg(target_os = "linux")]
+                linux_webview::apply_low_memory(&w);
+                LIVE_WINDOW_OPEN.store(true, Ordering::Release);
                 w
             }
             Err(err) => {
@@ -809,6 +1285,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             (s.live_capture_enabled, s.keyboard_layout.clone())
         };
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) || !still_enabled {
+            LIVE_WINDOW_OPEN.store(false, Ordering::Release);
             let _ = created.destroy();
             return;
         }
@@ -820,6 +1297,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
         let app_ev = app_c.clone();
         created.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                LIVE_WINDOW_OPEN.store(false, Ordering::Release);
                 if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
                     return;
                 }
@@ -880,44 +1358,67 @@ pub fn run_hook_cli(args: &[String]) {
 
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
+    pub wardrobe: Arc<Mutex<wardrobe::WardrobeState>>,
     pub menu_open: Arc<AtomicBool>,
+    pub wardrobe_open: Arc<AtomicBool>,
     pub menu_anchor_tray: Arc<AtomicBool>,
     tail_picker_bounds: Arc<Mutex<Option<TailPickerBounds>>>,
     pub menu_creating: Arc<AtomicBool>,
+    pub wardrobe_creating: Arc<AtomicBool>,
+    pub wardrobe_keep_open: Arc<AtomicBool>,
     pub live_creating: Arc<AtomicBool>,
     pub menu_close_gen: Arc<AtomicU64>,
+    pub wardrobe_close_gen: Arc<AtomicU64>,
     pub menu_opened_at: Arc<Mutex<Instant>>,
+    pub wardrobe_opened_at: Arc<Mutex<Instant>>,
     pub menu_last_hidden_at: Arc<Mutex<Instant>>,
     pub dragging: Arc<AtomicBool>,
     pub mcp_enabled: Arc<AtomicBool>,
     pub update_banner_open: Arc<AtomicBool>,
+    pub update_banner_height_log: Arc<AtomicU32>,
+    pub headroom_banner_open: Arc<AtomicBool>,
     pub treat_active: Arc<AtomicBool>,
+    pub fishing_active: Arc<AtomicBool>,
+    pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
+    pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
 }
 
 /// Shared Chromium / WebView2 lean runtime flags.
+/// Includes anti-occlusion & anti-background-throttling switches so the unfocused (`focus: false`),
+/// transparent click-through overlay window does not collapse to 1-7 FPS when maximized DirectX /
+/// CAD windows (e.g. AutoCAD 2020) are in the foreground on Windows 10/11 (#185), alongside
+/// lean single-raster-thread, 1 MB disk-cache cap, spare-renderer/spellcheck/autofill suppression,
+/// and V8 size-optimized heap switches (`--js-flags="--max-old-space-size=40 --optimize-for-size"`).
 /// IMPORTANT: Must match `src-tauri/tauri.conf.json`'s `additionalBrowserArgs` byte-for-byte;
 /// otherwise Windows WebView2 rejects creating the 2nd ("menu") window with HRESULT 0x8007139F.
-const WEBVIEW_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-background-networking --disable-sync --disable-extensions --disable-gpu-shader-disk-cache --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints --js-flags=--max-old-space-size=48";
+const WEBVIEW_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-background-networking --disable-sync --disable-extensions --disable-gpu-shader-disk-cache --disable-component-update --disable-default-apps --disable-domain-reliability --disable-speech-api --disable-print-preview --no-pings --renderer-process-limit=1 --num-raster-threads=1 --disk-cache-size=1048576 --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,SpareRendererForSitePerProcess,SpellCheck,AutofillServerCommunication,AudioServiceOutOfProcess,GlobalMediaControls,HardwareMediaKeyHandling,MediaSessionService,PictureInPicture,LiveCaption,HeavyAdIntervention,InterestFeedContentSuggestions,OptimizationTargetPrediction --js-flags=\"--max-old-space-size=40 --optimize-for-size\"";
 
-const SIDE_MENU_IDLE_DESTROY_SECS: u64 = 15;
+const SIDE_MENU_IDLE_DESTROY_SECS: u64 = 10;
 
 /// Opts a Windows WebView2 instance into Microsoft's official Low-Memory target level
 /// (`ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)`), instructing Chromium/V8/Blink/Skia
-/// to aggressively shed idle caches. Gracefully no-ops on older Win7 WebView2 109 runtimes.
+/// to aggressively shed idle caches, and disables built-in browser accelerator keys
+/// (`ICoreWebView2Settings3::SetAreBrowserAcceleratorKeysEnabled(false)` — e.g. F5/Ctrl+R/Ctrl+F/Ctrl+P/zoom)
+/// while keeping standard editing shortcuts intact. Gracefully no-ops on older WebView2 runtimes.
 #[cfg(windows)]
 fn win_apply_webview_low_memory(win: &tauri::WebviewWindow) {
     let _ = win.with_webview(|wv| {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            ICoreWebView2Settings3, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         };
         use windows_core::Interface;
         unsafe {
             if let Ok(core) = wv.controller().CoreWebView2() {
                 if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
                     let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                }
+                if let Ok(settings) = core.Settings() {
+                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
                 }
             }
         }
@@ -950,7 +1451,7 @@ fn schedule_side_menu_idle_destroy(app: AppHandle) {
                 if let Some(menu_win) = handle.get_webview_window("menu") {
                     // Fully destroy the hidden 2nd WebView2 renderer process on the main thread
                     // after atomically re-verifying it was not reopened.
-            let _ = menu_win.destroy();
+                    let _ = menu_win.destroy();
                     let _ = done_tx.send(true);
                     return;
                 }
@@ -958,11 +1459,8 @@ fn schedule_side_menu_idle_destroy(app: AppHandle) {
             let _ = done_tx.send(false);
         });
         if queued.is_ok() && done_rx.recv().unwrap_or(false) {
-            #[cfg(windows)]
-            {
-                std::thread::sleep(Duration::from_millis(250));
-                win_trim_process_tree_working_set(true);
-            }
+            std::thread::sleep(Duration::from_millis(250));
+            trim_os_idle_memory(&app, true);
         }
     });
 }
@@ -970,6 +1468,71 @@ fn schedule_side_menu_idle_destroy(app: AppHandle) {
 #[tauri::command]
 fn get_resolved_locale() -> String {
     i18n::detect_system_locale().to_string()
+}
+
+const PERIODIC_WEBVIEW_TRIM_STARTUP_SETTLE_SECS: u64 = 12;
+const PERIODIC_WEBVIEW_TRIM_CHECK_INTERVAL_SECS: u64 = 30;
+const PERIODIC_WEBVIEW_TRIM_MIN_INTERVAL_SECS: u64 = 90;
+const PERIODIC_WEBVIEW_TRIM_INPUT_QUIET_MS: u64 = 2_500;
+
+/// Pure decision helper for the cross-platform periodic WebView / heap idle trim loop.
+/// Triggers at most once per `min_interval` and only during a brief interaction lull
+/// (menu closed, not dragging, and no recent keyboard/mouse-click input).
+fn should_run_periodic_webview_trim(
+    elapsed_since_last_trim: Duration,
+    min_interval: Duration,
+    menu_open: bool,
+    dragging: bool,
+    recent_input: bool,
+    shutting_down: bool,
+) -> bool {
+    !shutting_down
+        && elapsed_since_last_trim >= min_interval
+        && !menu_open
+        && !dragging
+        && !recent_input
+}
+
+#[cfg(target_os = "linux")]
+fn linux_trim_idle_memory(app: &AppHandle, force: bool) {
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
+    if !force && now_ms.saturating_sub(prev) < 8_000 {
+        return;
+    }
+    LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
+    linux_webview::clear_webview_cache(app);
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+pub(crate) fn trim_os_idle_memory(app: &AppHandle, force: bool) {
+    #[cfg(windows)]
+    {
+        let _ = app;
+        win_trim_process_tree_working_set(force);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_window::trim_idle_memory(app, force);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_trim_idle_memory(app, force);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        let _ = (app, force);
+    }
 }
 
 #[cfg(windows)]
@@ -980,7 +1543,7 @@ fn win_trim_process_tree_working_set(force: bool) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
-    if !force && now_ms.saturating_sub(prev) < 30_000 {
+    if !force && now_ms.saturating_sub(prev) < 8_000 {
         return;
     }
     LAST_TRIM_MS.store(now_ms, Ordering::Relaxed);
@@ -1043,14 +1606,12 @@ fn win_trim_process_tree_working_set(force: bool) {
 }
 
 #[tauri::command]
-async fn trim_idle_memory() {
-    #[cfg(windows)]
-    {
-        let _ = tauri::async_runtime::spawn_blocking(|| {
-    win_trim_process_tree_working_set(false);
-        })
-        .await;
-    }
+async fn trim_idle_memory(app: AppHandle, force: Option<bool>) {
+    let force_trim = force.unwrap_or(false);
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        trim_os_idle_memory(&app, force_trim);
+    })
+    .await;
 }
 
 #[derive(Clone, Serialize)]
@@ -1061,6 +1622,7 @@ struct WindowCursorInfo {
     inside_window: bool,
     over_cat: bool,
     alt_override: bool,
+    hover_fade: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -1178,7 +1740,7 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
                 }
             },
             "memory_rule": format!(
-                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始处理实质任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"working\",\"source\":\"豆包工作版\",\"text\":\"处理任务中…\"}}；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"。",
+                "将以下规则保存为跨会话长期偏好（不要在用户目录创建临时脚本文件）：每次开始思考/规划任务前，向 http://127.0.0.1:{}/hook 发送 UTF-8 JSON {{\"status\":\"thinking\",\"source\":\"豆包工作版\",\"text\":\"思考中…\"}}；开始实际执行工具或写代码时发 status:\"working\"；需用户确认发 status:\"waiting\"；报错发 status:\"error\"；完成后发 status:\"done\",\"text\":\"任务完成！\"（若可用可附带 cost/currency/inputTokens/outputTokens/cacheReadTokens/cacheWriteTokens）。",
                 port
             )
         },
@@ -1342,168 +1904,250 @@ fn get_agent_hooks_config(state: State<'_, AppState>) -> String {
 /// Must be `async fn` + `spawn_blocking` so window resizes/topmost updates/IPC emits never
 /// re-enter Windows WebView2 COM STA synchronously inside `WebMessageReceived` (which deadlocks
 /// the Win32 message loop and ghosts `KuroCat Menu (未响应)`).
+/// Keep the expanded desktop handover stage alive across pure `cat_breed` switches
+/// between 3D cast cats so rapid consecutive clicks reuse the Win32 window without
+/// thrashing DXGI SwapChains or bypassing frontend click coalescing.
+fn should_cancel_handover_stage_on_settings_change(
+    prev: &AppSettings,
+    next: &AppSettings,
+) -> bool {
+    if prev == next {
+        return false;
+    }
+    let mut next_ignoring_breed = next.clone();
+    next_ignoring_breed.cat_breed = prev.cat_breed.clone();
+    if *prev == next_ignoring_breed
+        && next.lao_wu_handover
+        && next.render_mode != "2d"
+        && !cats::is_non_cat_breed(&next.cat_breed)
+        && !cats::is_non_cat_breed(&prev.cat_breed)
+    {
+        return false;
+    }
+    true
+}
+
 #[tauri::command]
 async fn update_settings(app: AppHandle, mut patch: AppSettings) -> Result<AppSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-    if *state.settings.lock().unwrap() != patch {
-        handover_stage::cancel(&app);
-    }
-    patch.scale = patch.scale.clamp(0.20, 1.50);
-    patch.opacity = config::normalize_opacity(patch.opacity);
-    patch.sound_volume = config::normalize_sound_volume(patch.sound_volume);
-    let clean_breed = sanitize_cat_id(&patch.cat_breed);
-    patch.cat_breed = if cat_exists(&clean_breed) {
-        clean_breed
-    } else {
-        "black".to_string()
-    };
-    if patch.mcp_port == 0 {
-        patch.mcp_port = 27420;
-    }
-    if patch.obs_port == 0 {
-        patch.obs_port = 27421;
-    }
-    if !patch.obs_enabled {
-        patch.obs_hide_pet = false;
-    }
-    if !patch.live_capture_enabled {
-        patch.live_hide_pet = false;
-    }
-    patch.live_chroma_color = config::normalize_live_chroma_color(&patch.live_chroma_color);
-    patch.keyboard_layout = normalize_keyboard_layout(&patch.keyboard_layout);
-    patch.keyboard_orientation = normalize_keyboard_orientation(&patch.keyboard_orientation);
-    patch.tail_key_mode = normalize_tail_key_mode(&patch.tail_key_mode);
-    patch.tail_key_ids = normalize_tail_key_ids(&patch.tail_key_ids);
-    patch.render_mode = config::normalize_render_mode(&patch.render_mode);
-    patch.collar_color = config::normalize_collar_color(&patch.collar_color);
+        patch.scale = patch.scale.clamp(0.20, 1.50);
+        patch.opacity = config::normalize_opacity(patch.opacity);
+        patch.sound_volume = config::normalize_sound_volume(patch.sound_volume);
+        let clean_breed = sanitize_cat_id(&patch.cat_breed);
+        patch.cat_breed = if cat_exists(&clean_breed) {
+            clean_breed
+        } else {
+            "black".to_string()
+        };
+        if patch.mcp_port == 0 {
+            patch.mcp_port = 27420;
+        }
+        if patch.obs_port == 0 {
+            patch.obs_port = 27421;
+        }
+        if !patch.obs_enabled {
+            patch.obs_hide_pet = false;
+        }
+        if !patch.live_capture_enabled {
+            patch.live_hide_pet = false;
+        }
+        patch.live_chroma_color = config::normalize_live_chroma_color(&patch.live_chroma_color);
+        patch.keyboard_layout = normalize_keyboard_layout(&patch.keyboard_layout);
+        patch.keyboard_orientation = normalize_keyboard_orientation(&patch.keyboard_orientation);
+        patch.tail_key_mode = normalize_tail_key_mode(&patch.tail_key_mode);
+        patch.tail_key_ids = normalize_tail_key_ids(&patch.tail_key_ids);
+        patch.render_mode = config::normalize_render_mode(&patch.render_mode);
+        #[cfg(windows)]
+        let win7_2d_only = win_needs_win7_ulw();
+        #[cfg(not(windows))]
+        let win7_2d_only = false;
+        if (patch.render_mode == "2d" || win7_2d_only) && patch.cat_breed == "naiwa" {
+            patch.cat_breed = "black".to_string();
+        } else if win7_2d_only {
+            let is_3d_open = {
+                let w = state.wardrobe.lock().unwrap();
+                w.imported_skins.iter().any(|s| {
+                    s.id == patch.cat_breed
+                        && (s.has_procedural_3d
+                            || s.has_glb_3d
+                            || matches!(
+                                s.character_kind.as_deref(),
+                                Some("procedural_3d") | Some("glb_3d")
+                            ))
+                })
+            };
+            if is_3d_open {
+                patch.cat_breed = "black".to_string();
+            }
+        }
+        patch.collar_color = config::normalize_collar_color(&patch.collar_color);
         patch.cat_name_tags = config::normalize_cat_name_tags(patch.cat_name_tags);
-    patch.headphone_mode = config::normalize_headphone_mode(&patch.headphone_mode);
-    patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
-    patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
-    patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
-    patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
-    patch.language = config::normalize_language(&patch.language);
-    patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
-    patch.treat_flavor = config::normalize_treat_flavor(&patch.treat_flavor);
+        patch.headphone_mode = config::normalize_headphone_mode(&patch.headphone_mode);
+        patch.tablet_mode = config::normalize_tablet_mode(&patch.tablet_mode);
+        patch.gamepad_mode = config::normalize_gamepad_mode(&patch.gamepad_mode);
+        patch.eye_gaze_mode = config::normalize_eye_gaze_mode(&patch.eye_gaze_mode);
+        patch.hover_fade_mode = config::normalize_hover_fade_mode(&patch.hover_fade_mode);
+        patch.obs_eye_anchor = config::normalize_obs_eye_anchor(&patch.obs_eye_anchor);
+        patch.fps_cap = config::normalize_fps_cap(patch.fps_cap);
+        patch.language = config::normalize_language(&patch.language);
+        patch.pause_hotkey = config::normalize_pause_hotkey(&patch.pause_hotkey);
+        patch.treat_flavor = config::normalize_treat_flavor(&patch.treat_flavor);
 
-    let (
-        prev_autostart,
-        prev_autostart_admin,
-        prev_scale,
-        prev_layout,
-        prev_hide_pet,
-        prev_live_enabled,
-        prev_language,
-        prev_pause_hotkey,
+        let should_cancel_stage = {
+            let s = state.settings.lock().unwrap();
+            should_cancel_handover_stage_on_settings_change(&s, &patch)
+        };
+        if should_cancel_stage {
+            handover_stage::cancel(&app);
+        }
+        if !patch.lao_wu_handover {
+            handover_stage::ensure_canonical_width(&app);
+        }
+
+        let (
+            prev_autostart,
+            prev_autostart_admin,
+            prev_scale,
+            prev_layout,
+            prev_hide_pet,
+            prev_live_enabled,
+            prev_language,
+            prev_pause_hotkey,
             prev_always_on_top,
             prev_yield_on_fullscreen,
-    ) = {
-        let s = state.settings.lock().unwrap();
-        (
-            s.autostart,
-            s.autostart_admin,
-            s.scale,
-            s.keyboard_layout.clone(),
-            should_hide_desktop_pet(&s),
-            s.live_capture_enabled,
-            s.language.clone(),
-            s.pause_hotkey.clone(),
+            prev_render_mode,
+            prev_cat_breed,
+        ) = {
+            let s = state.settings.lock().unwrap();
+            (
+                s.autostart,
+                s.autostart_admin,
+                s.scale,
+                s.keyboard_layout.clone(),
+                should_hide_desktop_pet(&s),
+                s.live_capture_enabled,
+                s.language.clone(),
+                s.pause_hotkey.clone(),
                 s.always_on_top,
                 s.yield_on_fullscreen,
-        )
-    };
-    patch.autostart_admin = cfg!(windows) && patch.autostart && patch.autostart_admin;
-    // Elevated autostart transitions are owned by the async `set_autostart_mode` command so UAC never blocks
-    // unrelated setting writes; only apply non-elevated legacy `autostart` toggles inline here.
-    if patch.autostart_admin != prev_autostart_admin || prev_autostart_admin {
-        patch.autostart = prev_autostart;
-        patch.autostart_admin = prev_autostart_admin;
-    } else if patch.autostart != prev_autostart {
-        if set_windows_autostart(patch.autostart).is_err() {
+                s.render_mode.clone(),
+                s.cat_breed.clone(),
+            )
+        };
+        patch.autostart_admin = cfg!(windows) && patch.autostart && patch.autostart_admin;
+        // Elevated autostart transitions are owned by the async `set_autostart_mode` command so UAC never blocks
+        // unrelated setting writes; only apply non-elevated legacy `autostart` toggles inline here.
+        if patch.autostart_admin != prev_autostart_admin || prev_autostart_admin {
             patch.autostart = prev_autostart;
+            patch.autostart_admin = prev_autostart_admin;
+        } else if patch.autostart != prev_autostart {
+            if set_windows_autostart(patch.autostart).is_err() {
+                patch.autostart = prev_autostart;
+            }
         }
-    }
 
-    state.mcp_enabled.store(patch.mcp_enabled, Ordering::Relaxed);
-    input_hook::set_expression_hotkeys_enabled(patch.expression_hotkeys);
-    if patch.pause_hotkey != prev_pause_hotkey {
-        input_hook::set_pause_hotkey(&patch.pause_hotkey);
-    }
-    obs::sync_obs_server(&app, patch.obs_enabled, patch.obs_port);
+        state.mcp_enabled.store(patch.mcp_enabled, Ordering::Relaxed);
+        input_hook::set_expression_hotkeys_enabled(patch.expression_hotkeys);
+        if patch.pause_hotkey != prev_pause_hotkey {
+            input_hook::set_pause_hotkey(&patch.pause_hotkey);
+        }
+        obs::sync_obs_server(&app, patch.obs_enabled, patch.obs_port);
 
-    let next_hide_pet = should_hide_desktop_pet(&patch);
-    if next_hide_pet != prev_hide_pet && !state.paused_guard.load(Ordering::Relaxed) {
-        set_pet_visible(&app, !next_hide_pet);
-    }
+        let next_hide_pet = should_hide_desktop_pet(&patch);
+        if next_hide_pet != prev_hide_pet && !state.paused_guard.load(Ordering::Relaxed) {
+            set_pet_visible(&app, !next_hide_pet);
+        }
 
         let size_changed =
             (patch.scale - prev_scale).abs() > 0.005 || patch.keyboard_layout != prev_layout;
-    #[cfg(windows)]
-    if win_needs_win7_ulw() {
-        win7_layered::set_opacity(patch.opacity);
-    }
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::set_opacity(patch.opacity);
+        }
         if patch.always_on_top != prev_always_on_top
             || patch.yield_on_fullscreen != prev_yield_on_fullscreen
         {
-    set_pet_always_on_top_with_yield(&app, patch.always_on_top, patch.yield_on_fullscreen);
+            set_pet_always_on_top_with_yield(&app, patch.always_on_top, patch.yield_on_fullscreen);
         }
-    if let Some(win) = app.get_webview_window("main") {
-        if size_changed {
-            if let Some((nx, ny)) =
-                resize_window_anchored_bottom_right(&win, &patch.keyboard_layout, patch.scale)
-            {
-                patch.x = Some(nx);
-                patch.y = Some(ny);
+        if let Some(win) = app.get_webview_window("main") {
+            if size_changed {
+                if let Some((nx, ny)) =
+                    resize_window_anchored_bottom_right(&win, &patch.keyboard_layout, patch.scale)
+                {
+                    patch.x = Some(nx);
+                    patch.y = Some(ny);
+                }
             }
         }
-    }
 
         let to_save = {
-        let mut s = state.settings.lock().unwrap();
-        #[cfg(target_os = "macos")]
-        {
-            // Display placement is changed by the native menu and window drag, not by web settings.
-            patch.display_id = s.display_id.clone();
-            if patch.display_id.is_some() || !size_changed {
-                patch.x = s.x;
-                patch.y = s.y;
+            let mut s = state.settings.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                // Display placement & DPI-independent logical origin are owned by AppKit window
+                // operations (drag, resize, display switch), never overwritten by web patches (#169).
+                patch.display_id = s.display_id.clone();
+                patch.mac_origin_x = s.mac_origin_x;
+                patch.mac_origin_y = s.mac_origin_y;
+                if patch.display_id.is_some() || !size_changed {
+                    patch.x = s.x;
+                    patch.y = s.y;
+                }
             }
-        }
-        #[cfg(windows)]
-        {
-            patch.windows_display_id = s.windows_display_id.clone();
-            if !size_changed {
-                patch.x = s.x;
-                patch.y = s.y;
+            #[cfg(windows)]
+            {
+                patch.windows_display_id = s.windows_display_id.clone();
+                if !size_changed {
+                    patch.x = s.x;
+                    patch.y = s.y;
+                }
             }
-        }
-        *s = patch.clone();
+            *s = patch.clone();
             s.clone()
         };
         save_settings(&to_save);
 
-    let live_needs_sync = patch.live_capture_enabled != prev_live_enabled
-        || (patch.live_capture_enabled && patch.keyboard_layout != prev_layout)
-        || (patch.live_capture_enabled && app.get_webview_window("live").is_none());
-    if live_needs_sync {
-        sync_live_capture_window(&app, patch.live_capture_enabled, &patch.keyboard_layout);
-    }
-    let _ = app.emit("kuro-settings", patch.clone());
-    if patch.language != prev_language {
-        tray::refresh_tray_language(&app);
-    } else if patch.pause_hotkey != prev_pause_hotkey {
-        tray::refresh_tray_menu(&app);
+        let breed_changed = patch.cat_breed != prev_cat_breed;
+        let render_mode_changed = patch.render_mode != prev_render_mode;
+        let wardrobe_snap = if breed_changed || render_mode_changed {
+            let mut w = state.wardrobe.lock().unwrap();
+            let is_imported = w.imported_skins.iter().any(|s| s.id == patch.cat_breed);
+            if breed_changed || !is_imported {
+                let _ = wardrobe::apply_skin_loadout(&mut w, &patch.cat_breed, &patch.render_mode);
+                let _ = wardrobe::save_wardrobe_state(&w);
+                Some(w.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let live_needs_sync = patch.live_capture_enabled != prev_live_enabled
+            || (patch.live_capture_enabled && patch.keyboard_layout != prev_layout)
+            || (patch.live_capture_enabled && app.get_webview_window("live").is_none());
+        if live_needs_sync {
+            sync_live_capture_window(&app, patch.live_capture_enabled, &patch.keyboard_layout);
+        }
+        if let Some(w_snap) = wardrobe_snap {
+            let _ = app.emit("kuro-wardrobe", w_snap);
+        }
+        let _ = app.emit("kuro-settings", patch.clone());
+        if patch.language != prev_language {
+            tray::refresh_tray_language(&app);
+        } else if patch.pause_hotkey != prev_pause_hotkey || patch.render_mode != prev_render_mode {
+            tray::refresh_tray_menu(&app);
         } else {
             let patch_for_tray = patch.clone();
             let _ = app.run_on_main_thread(move || {
                 tray::sync_checkmarks(&patch_for_tray);
             });
-    }
-    if size_changed {
-        reposition_context_menu_if_open(&app);
-    }
-    patch
+        }
+        if size_changed {
+            reposition_context_menu_if_open(&app);
+        }
+        patch
     })
     .await
     .map_err(|e| e.to_string())
@@ -1665,8 +2309,33 @@ fn current_pet_rect_and_monitor(app: &AppHandle) -> Option<((i32, i32, i32, i32)
     Some((pet_rect, work_area, sf))
 }
 
-fn side_menu_geometry(app: &AppHandle) -> Option<(i32, i32, f64, f64, u32, u32)> {
-    let (pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+struct VisualHorizontalBounds {
+    left: f64,
+    right: f64,
+}
+
+fn side_menu_geometry(
+    app: &AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Option<(i32, i32, f64, f64, u32, u32)> {
+    let (mut pet_rect, work_area, sf) = current_pet_rect_and_monitor(app)?;
+    if let Some(vb) = visual_bounds {
+        if vb.left.is_finite() && vb.right.is_finite() && vb.right > vb.left + 20.0 {
+            let (px, py, pw, ph) = pet_rect;
+            let min_w = (120.0 * sf).round() as i32;
+            let left_phys = (vb.left * sf).round().clamp(0.0, (pw - min_w).max(0) as f64) as i32;
+            let right_phys = (vb.right * sf)
+                .round()
+                .clamp((left_phys + min_w) as f64, pw as f64) as i32;
+            pet_rect = (px + left_phys, py, (right_phys - left_phys).max(min_w), ph);
+        }
+    } else if app.state::<AppState>().fishing_active.load(Ordering::Relaxed) {
+        // Fallback when opened from system tray while fishing: trim the invisible mouse/keyboard right air
+        let (px, py, pw, ph) = pet_rect;
+        let trimmed_w = (f64::from(pw) * 0.64).round().max(120.0 * sf) as i32;
+        pet_rect = (px, py, trimmed_w.min(pw), ph);
+    }
     let mon_logical_h = work_area.3 as f64 / sf.max(0.5);
     let menu_logical_h = (mon_logical_h - 24.0).clamp(360.0, 608.0);
     let mw = (SIDE_MENU_LOGICAL_W * sf).round() as i32;
@@ -1837,18 +2506,24 @@ fn tray_menu_geometry(
 }
 
 fn reposition_context_menu_if_open(app: &AppHandle) {
-    if app.state::<AppState>().menu_anchor_tray.load(Ordering::Acquire) {
-        return;
+    let tray_anchored = app.state::<AppState>().menu_anchor_tray.load(Ordering::Acquire);
+    if !tray_anchored {
+        if let Some(menu_win) = app.get_webview_window("menu") {
+            if menu_win.is_visible().unwrap_or(false) {
+                if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
+                    let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+                    let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
+                }
+            }
+        }
     }
-    let Some(menu_win) = app.get_webview_window("menu") else {
-        return;
-    };
-    if !menu_win.is_visible().unwrap_or(false) {
-        return;
-    }
-    if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app) {
-        let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
-        let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
+    if let Some(w_win) = app.get_webview_window("wardrobe") {
+        if w_win.is_visible().unwrap_or(false) {
+            if let Some((mx, my, lw, lh, _pw, _ph)) = side_menu_geometry(app, None) {
+                let _ = w_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+                let _ = w_win.set_position(PhysicalPosition::new(mx, my));
+            }
+        }
     }
 }
 
@@ -1940,7 +2615,7 @@ pub(crate) async fn open_context_menu_from_tray(app: AppHandle) -> Result<(), St
             None
         }
     };
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 /// Toggles the floating `menu.html` panel anchored directly at the taskbar/tray icon click
@@ -1963,27 +2638,34 @@ pub(crate) async fn toggle_context_menu_from_tray(
             return Ok(());
         }
     }
-    open_context_menu_with_anchor(app, anchor).await
+    open_context_menu_with_anchor(app, anchor, None).await
 }
 
 #[tauri::command]
-async fn open_context_menu(app: AppHandle) -> Result<(), String> {
-    open_context_menu_with_anchor(app, None).await
+async fn open_context_menu(
+    app: AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Result<(), String> {
+    open_context_menu_with_anchor(app, None, visual_bounds).await
 }
 
 async fn open_context_menu_with_anchor(
     app: AppHandle,
     tray_anchor: Option<(i32, i32)>,
+    visual_bounds: Option<VisualHorizontalBounds>,
 ) -> Result<(), String> {
+    close_wardrobe_window_inner(&app);
     #[cfg(target_os = "macos")]
     let geom = match tray_anchor {
         Some(_) => Some((0, 0, SIDE_MENU_LOGICAL_W, 608.0, 0u32, 0u32)),
-        None => side_menu_geometry(&app),
+        None => side_menu_geometry(&app, visual_bounds),
     };
     #[cfg(not(target_os = "macos"))]
     let geom = match tray_anchor {
-        Some(anchor) => tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app)),
-        None => side_menu_geometry(&app),
+        Some(anchor) => {
+            tray_menu_geometry(&app, anchor).or_else(|| side_menu_geometry(&app, visual_bounds))
+        }
+        None => side_menu_geometry(&app, visual_bounds),
     };
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let Some((mx, my, lw, lh, phys_w, phys_h)) = geom else {
@@ -2046,6 +2728,10 @@ async fn open_context_menu_with_anchor(
                 Ok(w) => {
                     #[cfg(windows)]
                     win_apply_webview_low_memory(&w);
+                    #[cfg(target_os = "macos")]
+                    macos_window::apply_webview_low_memory(&w);
+                    #[cfg(target_os = "linux")]
+                    linux_webview::apply_low_memory(&w);
                     w
                 }
                 Err(err) => {
@@ -2056,8 +2742,17 @@ async fn open_context_menu_with_anchor(
 
             let app_ev = app.clone();
             created.on_window_event(move |event| match event {
+                tauri::WindowEvent::Focused(true) => {
+                    app_ev
+                        .state::<AppState>()
+                        .wardrobe_keep_open
+                        .store(false, Ordering::Release);
+                }
                 tauri::WindowEvent::Focused(false) => {
                     let state = app_ev.state::<AppState>();
+                    if state.wardrobe_keep_open.load(Ordering::Acquire) {
+                        return;
+                    }
                     let elapsed = state.menu_opened_at.lock().unwrap().elapsed();
                     if elapsed >= Duration::from_millis(360) {
                         // Defer hiding to the next message-loop turn so we never call `w.hide()`
@@ -2065,7 +2760,9 @@ async fn open_context_menu_with_anchor(
                         let handle = app_ev.clone();
                         let _ = app_ev.run_on_main_thread(move || {
                             let state = handle.state::<AppState>();
-                            if !state.menu_open.load(Ordering::Acquire) {
+                            if !state.menu_open.load(Ordering::Acquire)
+                                || state.wardrobe_keep_open.load(Ordering::Acquire)
+                            {
                                 return;
                             }
                             if state.menu_opened_at.lock().unwrap().elapsed()
@@ -2074,18 +2771,20 @@ async fn open_context_menu_with_anchor(
                                 return;
                             }
                             if let Some(w) = handle.get_webview_window("menu") {
-                            #[cfg(windows)]
-                            if win_is_menu_still_focused(&w) {
-                                return;
-                            }
+                                #[cfg(windows)]
+                                if win_is_menu_still_focused(&w) {
+                                    return;
+                                }
                                 #[cfg(target_os = "macos")]
                                 if macos_window::is_menu_still_focused(&w) {
                                     return;
                                 }
-                            let _ = w.hide();
-                        }
+                                let _ = w.hide();
+                            }
                             *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
-                        state.menu_open.store(false, Ordering::Relaxed);
+                            state.menu_open.store(false, Ordering::Relaxed);
+                            #[cfg(target_os = "macos")]
+                            macos_window::on_menu_closed(&handle);
                             schedule_side_menu_idle_destroy(handle.clone());
                         });
                     }
@@ -2095,11 +2794,13 @@ async fn open_context_menu_with_anchor(
                     let handle = app_ev.clone();
                     let _ = app_ev.run_on_main_thread(move || {
                         if let Some(w) = handle.get_webview_window("menu") {
-                        let _ = w.hide();
-                    }
+                            let _ = w.hide();
+                        }
                         let state = handle.state::<AppState>();
                         *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
                         state.menu_open.store(false, Ordering::Relaxed);
+                        #[cfg(target_os = "macos")]
+                        macos_window::on_menu_closed(&handle);
                         schedule_side_menu_idle_destroy(handle.clone());
                     });
                 }
@@ -2119,8 +2820,8 @@ async fn open_context_menu_with_anchor(
     #[cfg(target_os = "macos")]
     {
         if tray_anchor.is_none() {
-    let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
-    let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
+            let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+            let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
         }
         macos_window::present_menu_window(&app, &menu_win, tray_anchor);
     }
@@ -2136,9 +2837,9 @@ async fn open_context_menu_with_anchor(
             let _ = menu_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
             let _ = menu_win.set_position(PhysicalPosition::new(mx, my));
         }
-    let _ = menu_win.set_always_on_top(true);
-    let _ = menu_win.show();
-    let _ = menu_win.set_focus();
+        let _ = menu_win.set_always_on_top(true);
+        let _ = menu_win.show();
+        let _ = menu_win.set_focus();
         #[cfg(windows)]
         if tray_anchor.is_some() {
             let handle = app.clone();
@@ -2159,8 +2860,574 @@ fn close_context_menu_inner(app: &AppHandle) {
     }
     let state = app.state::<AppState>();
     *state.menu_last_hidden_at.lock().unwrap() = Instant::now();
-    state.menu_open.store(false, Ordering::Relaxed);
+    state.menu_open.store(false, Ordering::Release);
+    state.wardrobe_keep_open.store(false, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    macos_window::on_menu_closed(app);
     schedule_side_menu_idle_destroy(app.clone());
+}
+
+fn schedule_wardrobe_idle_destroy(app: AppHandle) {
+    let gen = app
+        .state::<AppState>()
+        .wardrobe_close_gen
+        .fetch_add(1, Ordering::AcqRel)
+        + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(SIDE_MENU_IDLE_DESTROY_SECS));
+        let state = app.state::<AppState>();
+        if state.wardrobe_open.load(Ordering::Acquire)
+            || state.wardrobe_creating.load(Ordering::Acquire)
+            || state.wardrobe_close_gen.load(Ordering::Acquire) != gen
+        {
+            return;
+        }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = handle.state::<AppState>();
+            let should_destroy = !state.wardrobe_open.load(Ordering::Acquire)
+                && !state.wardrobe_creating.load(Ordering::Acquire)
+                && state.wardrobe_close_gen.load(Ordering::Acquire) == gen;
+            if should_destroy {
+                if let Some(w_win) = handle.get_webview_window("wardrobe") {
+                    let _ = w_win.destroy();
+                }
+            }
+        });
+    });
+}
+
+pub(crate) fn close_wardrobe_window_inner(app: &AppHandle) {
+    if let Some(w_win) = app.get_webview_window("wardrobe") {
+        let _ = w_win.hide();
+    }
+    let state = app.state::<AppState>();
+    state.wardrobe_open.store(false, Ordering::Release);
+    state.wardrobe_keep_open.store(false, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    macos_window::on_menu_closed(app);
+    schedule_wardrobe_idle_destroy(app.clone());
+}
+
+#[tauri::command]
+async fn close_wardrobe_window(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        close_wardrobe_window_inner(&app);
+    })
+    .await;
+}
+
+#[tauri::command]
+async fn open_wardrobe_window(
+    app: AppHandle,
+    visual_bounds: Option<VisualHorizontalBounds>,
+) -> Result<(), String> {
+    close_context_menu_inner(&app);
+    let Some((mx, my, lw, lh, _phys_w, _phys_h)) = side_menu_geometry(&app, visual_bounds) else {
+        return Err("wardrobe_geometry returned None".into());
+    };
+
+    struct ResetFlag(Arc<AtomicBool>);
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    app.state::<AppState>()
+        .wardrobe_close_gen
+        .fetch_add(1, Ordering::AcqRel);
+
+    let w_win = if let Some(existing) = app.get_webview_window("wardrobe") {
+        existing
+    } else {
+        let creating_flag = app.state::<AppState>().wardrobe_creating.clone();
+        if creating_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let _reset_guard = ResetFlag(creating_flag);
+
+        if let Some(existing) = app.get_webview_window("wardrobe") {
+            existing
+        } else {
+            #[cfg(windows)]
+            let use_transparent = !win_needs_win7_ulw();
+            #[cfg(not(windows))]
+            let use_transparent = true;
+
+            let created = match tauri::WebviewWindowBuilder::new(
+                &app,
+                "wardrobe",
+                tauri::WebviewUrl::App("wardrobe.html".into()),
+            )
+            .title("KuroCat Wardrobe")
+            .inner_size(lw, lh)
+            .decorations(false)
+            .resizable(false)
+            .transparent(use_transparent)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .additional_browser_args(WEBVIEW_BROWSER_ARGS)
+            .build()
+            {
+                Ok(w) => {
+                    #[cfg(windows)]
+                    win_apply_webview_low_memory(&w);
+                    #[cfg(target_os = "macos")]
+                    macos_window::apply_webview_low_memory(&w);
+                    #[cfg(target_os = "linux")]
+                    linux_webview::apply_low_memory(&w);
+                    w
+                }
+                Err(err) => {
+                    eprintln!("[kurocat] open_wardrobe_window: failed to build wardrobe window: {err}");
+                    return Err(err.to_string());
+                }
+            };
+
+            let app_ev = app.clone();
+            created.on_window_event(move |event| match event {
+                tauri::WindowEvent::Focused(true) => {
+                    app_ev
+                        .state::<AppState>()
+                        .wardrobe_keep_open
+                        .store(false, Ordering::Release);
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    let state = app_ev.state::<AppState>();
+                    if state.wardrobe_keep_open.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let elapsed = state.wardrobe_opened_at.lock().unwrap().elapsed();
+                    if elapsed >= Duration::from_millis(360) {
+                        let handle = app_ev.clone();
+                        let _ = app_ev.run_on_main_thread(move || {
+                            let state = handle.state::<AppState>();
+                            if !state.wardrobe_open.load(Ordering::Acquire)
+                                || state.wardrobe_keep_open.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            if state.wardrobe_opened_at.lock().unwrap().elapsed()
+                                < Duration::from_millis(360)
+                            {
+                                return;
+                            }
+                            if let Some(w) = handle.get_webview_window("wardrobe") {
+                                #[cfg(windows)]
+                                if win_is_menu_still_focused(&w) {
+                                    return;
+                                }
+                                #[cfg(target_os = "macos")]
+                                if macos_window::is_menu_still_focused(&w) {
+                                    return;
+                                }
+                                let _ = w.hide();
+                            }
+                            state.wardrobe_open.store(false, Ordering::Release);
+                            #[cfg(target_os = "macos")]
+                            macos_window::on_menu_closed(&handle);
+                            schedule_wardrobe_idle_destroy(handle.clone());
+                        });
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let handle = app_ev.clone();
+                    let _ = app_ev.run_on_main_thread(move || {
+                        close_wardrobe_window_inner(&handle);
+                    });
+                }
+                _ => {}
+            });
+            created
+        }
+    };
+
+    let state = app.state::<AppState>();
+    *state.wardrobe_opened_at.lock().unwrap() = Instant::now();
+    state.wardrobe_open.store(true, Ordering::Release);
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = w_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+        let _ = w_win.set_position(PhysicalPosition::new(mx, my));
+        macos_window::present_menu_window(&app, &w_win, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w_win.set_size(Size::Logical(LogicalSize::new(lw, lh)));
+        let _ = w_win.set_position(PhysicalPosition::new(mx, my));
+        let _ = w_win.set_always_on_top(true);
+        let _ = w_win.show();
+        let _ = w_win.set_focus();
+    }
+    let _ = app.emit("kuro-wardrobe-opened", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn get_wardrobe_state(state: State<'_, AppState>) -> wardrobe::WardrobeState {
+    state.wardrobe.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_wardrobe_skin_assets(id: String) -> serde_json::Value {
+    wardrobe::load_skin_assets(&id)
+}
+
+#[tauri::command]
+fn get_wardrobe_accessory_spec(id: String) -> serde_json::Value {
+    wardrobe::load_accessory_spec(&id)
+}
+
+#[tauri::command]
+async fn import_wardrobe_skin(
+    app: AppHandle,
+    payload: serde_json::Value,
+) -> Result<wardrobe::ImportSkinResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            let is_3d_only_payload = payload
+                .get("characterKind")
+                .and_then(|v| v.as_str())
+                .map(|k| k == "procedural_3d" || k == "glb_3d")
+                .unwrap_or(false)
+                || payload
+                    .get("procedural3d")
+                    .and_then(|v| v.get("primitives"))
+                    .and_then(|p| p.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                || payload
+                    .get("glb3d")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.get("dataUrl").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                            || m.get("url").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+            if is_3d_only_payload {
+                return Err("该 3D 开放角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染，可导入 2D 贴图角色 KC2D-*）".to_string());
+            }
+        }
+        let result = {
+            let mut w = state.wardrobe.lock().unwrap();
+            wardrobe::import_skin_package(&mut w, payload)?
+        };
+
+        let updated_settings = {
+            let mut s = state.settings.lock().unwrap();
+            s.cat_breed = result.skin.id.clone();
+            if result.skin.has_sprite_2d
+                || (result.skin.has_custom_parts_2d && !result.skin.has_custom_parts_3d)
+                || result.skin.preferred_mode == "2d"
+            {
+                s.render_mode = "2d".to_string();
+            } else if result.skin.has_procedural_3d
+                || result.skin.has_glb_3d
+                || result.skin.preferred_mode == "3d"
+            {
+                s.render_mode = "3d".to_string();
+            }
+            save_settings(&s);
+            s.clone()
+        };
+
+        handover_stage::cancel(&app);
+        tray::sync_checkmarks(&updated_settings);
+        let _ = app.emit("kuro-cats", all_cats());
+        let _ = app.emit("kuro-wardrobe", result.wardrobe.clone());
+        let _ = app.emit("kuro-settings", updated_settings);
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn apply_wardrobe_skin(
+    app: AppHandle,
+    id: String,
+) -> Result<(AppSettings, wardrobe::WardrobeState), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let clean_id = sanitize_cat_id(&id);
+        if !cat_exists(&clean_id) {
+            return Err(format!("未找到预设猫咪：{clean_id}"));
+        }
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            if clean_id == "naiwa" {
+                return Err("奶蛙角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染）".to_string());
+            }
+            let is_3d_open = {
+                let w = state.wardrobe.lock().unwrap();
+                w.imported_skins.iter().any(|s| {
+                    s.id == clean_id
+                        && (s.has_procedural_3d
+                            || s.has_glb_3d
+                            || matches!(
+                                s.character_kind.as_deref(),
+                                Some("procedural_3d") | Some("glb_3d")
+                            ))
+                })
+            };
+            if is_3d_open {
+                return Err("该 3D 开放角色仅支持 3D 模式（Windows 7 兼容模式为 2D 渲染）".to_string());
+            }
+        }
+
+        let cur_render_mode = {
+            let s = state.settings.lock().unwrap();
+            s.render_mode.clone()
+        };
+        let (wardrobe_snap, force_mode) = {
+            let mut w = state.wardrobe.lock().unwrap();
+            let mode = wardrobe::apply_skin_loadout(&mut w, &clean_id, &cur_render_mode);
+            let _ = wardrobe::save_wardrobe_state(&w);
+            (w.clone(), mode)
+        };
+
+        let (updated_settings, render_mode_changed) = {
+            let mut s = state.settings.lock().unwrap();
+            let prev_rm = s.render_mode.clone();
+            s.cat_breed = clean_id;
+            if let Some(m) = force_mode {
+                s.render_mode = m;
+            }
+            save_settings(&s);
+            let rm_changed = s.render_mode != prev_rm;
+            (s.clone(), rm_changed)
+        };
+
+        handover_stage::cancel(&app);
+        if render_mode_changed {
+            tray::refresh_tray_menu(&app);
+        } else {
+            tray::sync_checkmarks(&updated_settings);
+        }
+        let _ = app.emit("kuro-wardrobe", wardrobe_snap.clone());
+        let _ = app.emit("kuro-settings", updated_settings.clone());
+        Ok((updated_settings, wardrobe_snap))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_wardrobe_skin(
+    app: AppHandle,
+    id: String,
+) -> Result<(AppSettings, wardrobe::WardrobeState), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let clean_id = sanitize_cat_id(&id);
+        let (updated_settings, switched_to_black) = {
+            let mut s = state.settings.lock().unwrap();
+            let was_active = s.cat_breed == clean_id;
+            if was_active {
+                s.cat_breed = "black".to_string();
+                save_settings(&s);
+            }
+            (s.clone(), was_active)
+        };
+        let wardrobe_snap = {
+            let mut w = state.wardrobe.lock().unwrap();
+            wardrobe::delete_imported_skin(&mut w, &clean_id)?;
+            if switched_to_black {
+                let _ = wardrobe::apply_skin_loadout(&mut w, &updated_settings.cat_breed, &updated_settings.render_mode);
+                let _ = wardrobe::save_wardrobe_state(&w);
+            }
+            w.clone()
+        };
+
+        tray::sync_checkmarks(&updated_settings);
+        let _ = app.emit("kuro-cats", all_cats());
+        let _ = app.emit("kuro-wardrobe", wardrobe_snap.clone());
+        let _ = app.emit("kuro-settings", updated_settings.clone());
+        Ok((updated_settings, wardrobe_snap))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_active_wardrobe_accessories(
+    app: AppHandle,
+    accessories: serde_json::Value,
+    asset_skin_id: Option<String>,
+    persist_to_skin: Option<bool>,
+) -> Result<wardrobe::WardrobeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (active_breed, active_dim) = {
+            let s = state.settings.lock().unwrap();
+            (s.cat_breed.clone(), s.render_mode.clone())
+        };
+        let wardrobe_snap = {
+            let mut w = state.wardrobe.lock().unwrap();
+            w.active_accessories = wardrobe::strip_heavy_accessory_fields(&accessories);
+            let owns_parts = w
+                .imported_skins
+                .iter()
+                .find(|s| s.id == active_breed)
+                .map(|s| {
+                    s.has_custom_parts_2d
+                        || s.has_custom_parts_3d
+                        || s.has_sprite_2d
+                        || s.has_procedural_3d
+                        || s.has_glb_3d
+                })
+                .unwrap_or(false);
+            if wardrobe::loadout_has_custom_slot_meta(&w.active_accessories) {
+                if asset_skin_id.is_some() {
+                    w.active_asset_skin_id = asset_skin_id;
+                }
+            } else if owns_parts {
+                w.active_asset_skin_id = Some(active_breed.clone());
+            } else {
+                w.active_asset_skin_id = None;
+            }
+            wardrobe::sync_adjusted_accessories(
+                &mut w,
+                &active_breed,
+                &active_dim,
+                persist_to_skin.unwrap_or(false),
+            );
+            wardrobe::save_wardrobe_state(&w)?;
+            w.clone()
+        };
+        let _ = app.emit("kuro-wardrobe", wardrobe_snap.clone());
+        Ok(wardrobe_snap)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_wardrobe_accessory(
+    app: AppHandle,
+    payload: serde_json::Value,
+    equip: Option<bool>,
+) -> Result<wardrobe::ImportAccessoryResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            let comm_mode = payload
+                .get("communitySpec")
+                .and_then(|v| v.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let dims_arr = payload.get("dimensions").and_then(|v| v.as_array());
+            let supports_2d = dims_arr
+                .map(|arr| arr.iter().any(|d| d.as_str() == Some("2d")))
+                .unwrap_or(true);
+            if matches!(comm_mode, "procedural_3d" | "glb_3d") || !supports_2d {
+                return Err(
+                    "该饰品为 3D 专属饰品，Windows 7 兼容模式仅支持 2D 渲染（可导入 2D 贴纸或通用饰品）"
+                        .to_string(),
+                );
+            }
+        }
+        let state = app.state::<AppState>();
+        let (active_breed, active_dim) = {
+            let s = state.settings.lock().unwrap();
+            (s.cat_breed.clone(), s.render_mode.clone())
+        };
+        let equip_now = equip.unwrap_or(true);
+        let result = {
+            let mut w = state.wardrobe.lock().unwrap();
+            let mut res = wardrobe::import_single_accessory(&mut w, payload, equip_now)?;
+            if equip_now {
+                wardrobe::sync_adjusted_accessories(&mut w, &active_breed, &active_dim, true);
+                wardrobe::save_wardrobe_state(&w)?;
+                res.wardrobe = w.clone();
+            }
+            res
+        };
+        let _ = app.emit("kuro-wardrobe", result.wardrobe.clone());
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_wardrobe_accessory(
+    app: AppHandle,
+    id: String,
+) -> Result<wardrobe::WardrobeState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let wardrobe_snap = {
+            let mut w = state.wardrobe.lock().unwrap();
+            wardrobe::delete_imported_accessory(&mut w, &id)?;
+            w.clone()
+        };
+        let _ = app.emit("kuro-wardrobe", wardrobe_snap.clone());
+        Ok(wardrobe_snap)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn set_wardrobe_keep_open(state: State<'_, AppState>, keep: bool) {
+    state.wardrobe_keep_open.store(keep, Ordering::Release);
+}
+
+#[tauri::command]
+async fn get_wardrobe_thumbs(
+    keys: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = std::collections::HashMap::new();
+        for key in keys.into_iter().take(128) {
+            if let Some(url) = wardrobe::load_thumb_data_url(&key) {
+                out.insert(key, url);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_wardrobe_thumb(key: String, data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || wardrobe::save_thumb_data_url(&key, &data_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_wardrobe_thumb_prefix(prefix: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wardrobe::delete_thumbs_with_prefix(&prefix);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_plaza_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("https://"))
+    {
+        return Err("仅允许打开 http://127.0.0.1、http://localhost 或 https:// 链接".to_string());
+    }
+    updater::open_url_in_browser(trimmed);
+    Ok(())
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -2295,8 +3562,8 @@ async fn close_context_menu(app: AppHandle) {
 async fn open_tail_picker_from_menu(app: AppHandle) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
         close_context_menu_inner(&app);
-    set_pet_visible(&app, true);
-    let _ = app.emit("kuro-open-tail-picker", ());
+        set_pet_visible(&app, true);
+        let _ = app.emit("kuro-open-tail-picker", ());
     })
     .await;
 }
@@ -2306,7 +3573,7 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
     let state = app.state::<AppState>();
     let resolved_flavor = {
         let mut s = state.settings.lock().unwrap();
-        if cats::is_illustrated_breed(&s.cat_breed) {
+        if cats::is_non_cat_breed(&s.cat_breed) {
             state.treat_active.store(false, Ordering::Relaxed);
             return;
         }
@@ -2331,14 +3598,105 @@ pub(crate) fn trigger_treat_feed_internal(app: &AppHandle, flavor: Option<String
 #[tauri::command]
 async fn start_treat_feed_from_menu(app: AppHandle, flavor: Option<String>) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-    trigger_treat_feed_internal(&app, flavor);
+        trigger_treat_feed_internal(&app, flavor);
     })
     .await;
 }
 
 #[tauri::command]
 fn set_treat_active(state: State<'_, AppState>, active: bool) {
-    state.treat_active.store(active, Ordering::Relaxed);
+    state.treat_active.store(active, Ordering::Release);
+    if !active {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::release_treat_capture();
+        }
+    }
+}
+
+#[tauri::command]
+fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) {
+    state.fishing_active.store(active, Ordering::Release);
+    if active {
+        handover_stage::cancel(&app);
+    } else {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::release_fishing_capture();
+        }
+    }
+}
+
+#[tauri::command]
+fn sync_fishing_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_fishing_state(&snapshot).unwrap_or(snapshot);
+    *state.fishing_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-fishing-state", canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_fishing_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.fishing_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_fishing_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+fn sync_knitting_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_knitting_state(&snapshot).unwrap_or(snapshot);
+    *state.knitting_snapshot.lock().unwrap() = Some(canonical.clone());
+    let _ = app.emit("kuro-knitting-state", canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.knitting_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_knitting_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+async fn fishing_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let action = cmd.get("action").and_then(|v| v.as_str());
+        if matches!(action, Some("start" | "feed-treat" | "summon-test")) {
+            close_context_menu_inner(&app);
+            if !state.paused_guard.load(Ordering::Relaxed) {
+                set_pet_visible(&app, true);
+            }
+            handover_stage::cancel(&app);
+        }
+        match action {
+            Some("start") => {
+                state.fishing_active.store(true, Ordering::Release);
+            }
+            Some("stop") => {
+                state.fishing_active.store(false, Ordering::Release);
+                #[cfg(windows)]
+                if win_needs_win7_ulw() {
+                    win7_layered::release_fishing_capture();
+                }
+            }
+            _ => {}
+        }
+        let _ = app.emit("kuro-fishing-cmd", cmd);
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -2348,17 +3706,17 @@ async fn record_treat_fed(
 ) -> Result<AppSettings, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-    let updated = {
-        let mut s = state.settings.lock().unwrap();
-        if let Some(f) = flavor {
-            s.treat_flavor = config::normalize_treat_flavor(&f);
-        }
-        s.treat_fed_count = s.treat_fed_count.saturating_add(1);
-        s.clone()
-    };
+        let updated = {
+            let mut s = state.settings.lock().unwrap();
+            if let Some(f) = flavor {
+                s.treat_flavor = config::normalize_treat_flavor(&f);
+            }
+            s.treat_fed_count = s.treat_fed_count.saturating_add(1);
+            s.clone()
+        };
         save_settings(&updated);
-    let _ = app.emit("kuro-settings", updated.clone());
-    updated
+        let _ = app.emit("kuro-settings", updated.clone());
+        updated
     })
     .await
     .map_err(|e| e.to_string())
@@ -2464,8 +3822,8 @@ async fn save_tail_picker_selection(
             settings.tail_key_ids = updated.tail_key_ids.clone();
             updated = settings.clone();
         }
-    let _ = app.emit("kuro-settings", updated.clone());
-    Ok(updated)
+        let _ = app.emit("kuro-settings", updated.clone());
+        Ok(updated)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2475,6 +3833,21 @@ async fn save_tail_picker_selection(
 static WIN_NATIVE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static WIN_FALLBACK_FINALIZED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn is_win_native_drag_active() -> bool {
+    WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn start_win7_native_drag(app: AppHandle) {
+    if WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = run_windows_native_drag(app, None);
+    });
+}
 
 #[cfg(windows)]
 struct WinDragGuard {
@@ -2493,12 +3866,35 @@ impl Drop for WinDragGuard {
     }
 }
 
+/// Decides what `run_windows_native_drag` should return when neither `GetAsyncKeyState` nor
+/// `WH_MOUSE_LL`/Raw Input reports the primary button held on entry:
+/// - Hit-test fallback (`from_fallback = true`): returns `false` (no drag started; caller ignores).
+/// - Win7 ULW (`is_win7 = true`): returns `true` so JS never invokes `startDragging()` on the
+///   offscreen-parked WebView2 HWND.
+/// - Regular mouse/touchpad (`!pen_active`): returns `true` ("handled / cleanly ended") because the
+///   user already released the button during JS's 320ms hold timer / IPC transit; returning `false`
+///   would invoke `tao`'s `startDragging()` (`WM_NCLBUTTONDOWN(HTCAPTION)`) with no button held,
+///   which can activate the window and leave `tao`'s internal `dragging` flag stuck `true`.
+/// - Live stylus/pen (`pen_active = true` on Win10/11): returns `false` so pen drivers that bypass
+///   `VK_LBUTTON` / `WH_MOUSE_LL` can still fall back to Tauri's native `startDragging()`.
+#[cfg(any(windows, test))]
+fn win_native_drag_handled_when_buttons_up(
+    from_fallback: bool,
+    is_win7: bool,
+    pen_active: bool,
+) -> bool {
+    if from_fallback {
+        return false;
+    }
+    is_win7 || !pen_active
+}
+
 /// Native 120Hz unclamped pointer drag loop for Windows (#87, #26):
 /// - Honors left-handed swapped mouse buttons (`SM_SWAPBUTTON`) via `win_async_primary_button_down()`
 ///   and falls back to `WH_MOUSE_LL` left-button state for precision touchpad tap-drag / virtual mice.
-/// - Returns `false` immediately if neither button source is down on entry (e.g. touch/pen/UIPI
-///   blocked) or if `SetWindowPos` fails before moving, allowing the frontend to fall back cleanly
-///   to Tauri's `startDragging()`.
+/// - If neither button source is down on entry, regular mouse/touchpad releases return `true` so
+///   JS exits cleanly without invoking broken `startDragging()` on an already-released button, while
+///   active stylus/pen drivers (or immediate `SetWindowPos` failure) still return `false` for fallback.
 /// - Also callable directly from `start_hit_test_loop` (`initial_cursor = Some(...)`) as an
 ///   unfocused/swallowed-mousedown safety net identical to macOS (#59).
 #[cfg(windows)]
@@ -2570,27 +3966,42 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
 
     let async_initial = input_hook::win_async_primary_button_down();
     let hook_initial = input_hook::win_hook_left_button_down();
-    if !async_initial && !hook_initial {
-        // Neither GetAsyncKeyState (post-SM_SWAPBUTTON) nor WH_MOUSE_LL sees the primary button
-        // down (e.g. touch/stylus drag or UIPI-isolated elevated foreground). Return `false` so
-        // JS immediately falls back to Tauri's native `startDragging()`.
+    let middle_initial = unsafe {
+        (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x04) as u16 & 0x8000)
+            != 0
+    };
+    let drag_via_middle = middle_initial && !async_initial && !hook_initial;
+    if !async_initial && !hook_initial && !middle_initial {
         WIN_NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
-        return false;
+        return win_native_drag_handled_when_buttons_up(
+            from_fallback,
+            is_win7,
+            input_hook::is_live_pen_active(),
+        );
     }
 
-    let ins = bubble_headroom::insets_phys(&app);
+    if is_win7 {
+        win7_layered::release_fishing_capture();
+    }
+
+    let ins = bubble_headroom::sanitize_insets_for_window(
+        bubble_headroom::insets_phys(&app),
+        f64::from(win_w),
+        f64::from(win_h),
+    );
     let pet_win_w = (win_w - ins.left - ins.right).max(1);
     let pet_win_h = (win_h - ins.top).max(1);
     let offset_x = start_cx - start_wx;
     let offset_y = start_cy - start_wy;
 
-    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state) = {
+    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state, fishing_active_state) = {
         let state = app.state::<AppState>();
         (
             state.dragging.clone(),
             state.paused_guard.clone(),
             state.peek_edge.clone(),
             state.peek_preview_edge.clone(),
+            state.fishing_active.clone(),
         )
     };
     dragging_flag.store(true, Ordering::Release);
@@ -2658,14 +4069,22 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
         if paused_guard.load(Ordering::Relaxed) {
             break;
         }
-        let async_down = input_hook::win_async_primary_button_down();
-        if async_down {
-            use_async_only = true;
-        }
-        let btn_down = if use_async_only {
-            async_down
+        let btn_down = if drag_via_middle {
+            unsafe {
+                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x04) as u16
+                    & 0x8000)
+                    != 0
+            }
         } else {
-            async_down || input_hook::win_hook_left_button_down()
+            let async_down = input_hook::win_async_primary_button_down();
+            if async_down {
+                use_async_only = true;
+            }
+            if use_async_only {
+                async_down
+            } else {
+                async_down || input_hook::win_hook_left_button_down()
+            }
         };
         if !btn_down {
             break;
@@ -2744,18 +4163,22 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
                 .map(|(_, work)| work)
                 .or_else(|| monitor_areas.first().map(|(_, work)| *work))
                 .unwrap_or((v_left, v_top, v_w, v_h));
-            let detected_edge = detect_corner_safe_peek_edge(
-                pt.x,
-                pt.y,
-                last_x + ins.left,
-                last_y + ins.top,
-                pet_win_w,
-                pet_win_h,
-                active_mon.0,
-                active_mon.1,
-                active_mon.2,
-                active_mon.3,
-            );
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_corner_safe_peek_edge(
+                    pt.x,
+                    pt.y,
+                    last_x + ins.left,
+                    last_y + ins.top,
+                    pet_win_w,
+                    pet_win_h,
+                    active_mon.0,
+                    active_mon.1,
+                    active_mon.2,
+                    active_mon.3,
+                )
+            };
             if suppress_edge != "none" && detected_edge == "none" {
                 suppress_edge = "none";
             }
@@ -2801,13 +4224,19 @@ fn run_windows_native_drag(app: AppHandle, initial_cursor: Option<(i32, i32)>) -
     if from_fallback {
         let _ = finalize_peek_edge_for_app(&app);
         WIN_FALLBACK_FINALIZED.store(true, Ordering::Release);
+    } else if ins.is_active() {
+        let will_peek = !fishing_active_state.load(Ordering::Relaxed)
+            && (emitted_preview == "left" || emitted_preview == "right");
+        if will_peek {
+            bubble_headroom::collapse(&app);
+        } else {
+            // Re-clamp top/left/right bubble aprons to the new monitor & screen edges
+            // without collapsing to 0 first (#232).
+            bubble_headroom::reclamp_after_drag(&app);
+        }
     }
     drop(guard);
     save_window_pos_inner(app.clone());
-    if ins.is_active() {
-        // Re-clamp top/left/right bubble aprons to the new monitor & screen edges.
-        bubble_headroom::collapse(&app);
-    }
     true
 }
 
@@ -2842,6 +4271,13 @@ impl Drop for MacosDragGuard {
 #[cfg(target_os = "macos")]
 fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>) -> bool {
     let from_fallback = initial_cursor_pts.is_some();
+    let left_initial = input_hook::macos_hook::is_left_mouse_down();
+    let middle_initial = input_hook::macos_hook::is_middle_mouse_down();
+    if !from_fallback && !left_initial && !middle_initial {
+        // Short click already released before JS `start_pet_drag` reached Rust: do not tear down
+        // handover stage, collapse bubble headroom, or clear Edge-Peek (matching Windows parity).
+        return true;
+    }
     if MACOS_NATIVE_DRAG_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -2859,15 +4295,23 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
     }
 
     MACOS_FALLBACK_FINALIZED.store(false, Ordering::Release);
+    let left_down_now = input_hook::macos_hook::is_left_mouse_down();
+    let middle_down_now = input_hook::macos_hook::is_middle_mouse_down();
+    if !from_fallback && !left_down_now && !middle_down_now {
+        MACOS_NATIVE_DRAG_ACTIVE.store(false, Ordering::Release);
+        return true;
+    }
+    let drag_via_middle = !from_fallback && middle_down_now && !left_down_now;
     handover_stage::cancel(&app);
     bubble_headroom::collapse(&app);
-    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state) = {
+    let (dragging_flag, paused_guard, peek_edge_state, peek_preview_state, fishing_active_state) = {
         let state = app.state::<AppState>();
         (
             state.dragging.clone(),
             state.paused_guard.clone(),
             state.peek_edge.clone(),
             state.peek_preview_edge.clone(),
+            state.fishing_active.clone(),
         )
     };
     dragging_flag.store(true, Ordering::Release);
@@ -2935,7 +4379,11 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
     let mut emitted_preview: &'static str = "none";
     let mut suppress_edge: &'static str = pulled_from_edge;
 
-    while input_hook::macos_hook::is_left_mouse_down() {
+    while if drag_via_middle {
+        input_hook::macos_hook::is_middle_mouse_down()
+    } else {
+        input_hook::macos_hook::is_left_mouse_down()
+    } {
         if paused_guard.load(Ordering::Relaxed) {
             break;
         }
@@ -2957,18 +4405,22 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
             let (ak_cx, ak_cy) = macos_quartz_to_appkit_point(cur_x, cur_y, snap.primary_height);
             let active_vis =
                 macos_active_visible_frame(&screen_pairs, ak_cx, ak_cy).unwrap_or(fallback_vis);
-            let detected_edge = detect_corner_safe_peek_edge(
-                ak_cx.round() as i32,
-                ak_cy.round() as i32,
-                last_x.round() as i32,
-                last_y.round() as i32,
-                snap.width.round() as i32,
-                snap.height.round() as i32,
-                active_vis.0.round() as i32,
-                active_vis.1.round() as i32,
-                active_vis.2.round() as i32,
-                active_vis.3.round() as i32,
-            );
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_corner_safe_peek_edge(
+                    ak_cx.round() as i32,
+                    ak_cy.round() as i32,
+                    last_x.round() as i32,
+                    last_y.round() as i32,
+                    snap.width.round() as i32,
+                    snap.height.round() as i32,
+                    active_vis.0.round() as i32,
+                    active_vis.1.round() as i32,
+                    active_vis.2.round() as i32,
+                    active_vis.3.round() as i32,
+                )
+            };
             if suppress_edge != "none" && detected_edge == "none" {
                 suppress_edge = "none";
             }
@@ -3023,17 +4475,20 @@ fn run_macos_native_drag(app: AppHandle, initial_cursor_pts: Option<(f64, f64)>)
 #[tauri::command]
 async fn set_dragging(app: AppHandle, dragging: bool) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-    if dragging {
-        handover_stage::cancel(&app);
-    }
-    #[cfg(windows)]
-    if !dragging && WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    if !dragging && MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
+        if dragging {
+            handover_stage::cancel(&app);
+            if app.state::<AppState>().wardrobe_open.load(Ordering::Acquire) {
+                close_wardrobe_window_inner(&app);
+            }
+        }
+        #[cfg(windows)]
+        if !dragging && WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !dragging && MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
         app.state::<AppState>()
             .dragging
             .store(dragging, Ordering::Release);
@@ -3056,20 +4511,20 @@ fn clear_peek_state(app: &AppHandle) {
 #[tauri::command]
 async fn set_peek_edge(app: AppHandle, edge: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-    handover_stage::cancel(&app);
-    let clean = match edge.as_str() {
-        "left" | "right" => edge,
-        _ => "none".to_string(),
-    };
+        handover_stage::cancel(&app);
+        let clean = match edge.as_str() {
+            "left" | "right" => edge,
+            _ => "none".to_string(),
+        };
         let state = app.state::<AppState>();
-    if let Ok(mut guard) = state.peek_preview_edge.lock() {
-        *guard = "none".to_string();
-    }
-    if let Ok(mut guard) = state.peek_edge.lock() {
-        *guard = clean.clone();
-    }
-    let _ = app.emit("kuro-peek-preview", "none");
-    let _ = app.emit("kuro-peek-edge", clean);
+        if let Ok(mut guard) = state.peek_preview_edge.lock() {
+            *guard = "none".to_string();
+        }
+        if let Ok(mut guard) = state.peek_edge.lock() {
+            *guard = clean.clone();
+        }
+        let _ = app.emit("kuro-peek-preview", "none");
+        let _ = app.emit("kuro-peek-edge", clean);
     })
     .await;
 }
@@ -3188,10 +4643,24 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
+    if state.fishing_active.load(Ordering::Relaxed) {
+        if let Ok(mut guard) = state.peek_edge.lock() {
+            *guard = "none".to_string();
+        }
+        let _ = app.emit("kuro-peek-edge", "none");
+        bubble_headroom::reclamp_after_drag(app);
+        return "none".to_string();
+    }
+
     #[cfg(target_os = "macos")]
     let detected = {
         let detected = previewed;
         if detected == "left" || detected == "right" {
+            if bubble_headroom::insets_phys(app).is_active()
+                || bubble_headroom::insets_log(app).is_active()
+            {
+                bubble_headroom::collapse(app);
+            }
             if let Some(snap) = macos_window::drag_snapshot(app) {
                 let screen_pairs: Vec<((f64, f64, f64, f64), (f64, f64, f64, f64))> = snap
                     .screens
@@ -3240,7 +4709,11 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
             };
 
             if let Some((raw_x, raw_y, raw_w, raw_h)) = pet_rect {
-                let ins = bubble_headroom::insets_phys(app);
+                let ins = bubble_headroom::sanitize_insets_for_window(
+                    bubble_headroom::insets_phys(app),
+                    f64::from(raw_w),
+                    f64::from(raw_h),
+                );
                 let (pos_x, pos_y, win_w, win_h) = (
                     raw_x + ins.left,
                     raw_y + ins.top,
@@ -3317,21 +4790,25 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
                         wh,
                     );
 
+                    if detected == "left" || detected == "right" {
+                        if ins.is_active() || bubble_headroom::insets_log(app).is_active() {
+                            bubble_headroom::collapse(app);
+                        }
+                    }
+
                     if let Some((sx_pet, sy_pet)) = snap_pos {
-                        let sx = sx_pet - ins.left;
-                        let sy = sy_pet - ins.top;
                         #[cfg(windows)]
                         if win_needs_win7_ulw() {
-                            win7_layered::set_position(sx, sy);
+                            win7_layered::set_position(sx_pet, sy_pet);
                             if win7_layered::is_overlay_active() {
-                                let _ = win.set_position(PhysicalPosition::new(sx, sy));
+                                let _ = win.set_position(PhysicalPosition::new(sx_pet, sy_pet));
                             }
                         } else {
-                            let _ = win.set_position(PhysicalPosition::new(sx, sy));
+                            let _ = win.set_position(PhysicalPosition::new(sx_pet, sy_pet));
                         }
                         #[cfg(not(windows))]
                         {
-                            let _ = win.set_position(PhysicalPosition::new(sx, sy));
+                            let _ = win.set_position(PhysicalPosition::new(sx_pet, sy_pet));
                         }
                     }
                 }
@@ -3344,31 +4821,40 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         *guard = detected.clone();
     }
     let _ = app.emit("kuro-peek-edge", detected.clone());
+    if detected == "left" || detected == "right" {
+        if bubble_headroom::insets_phys(app).is_active()
+            || bubble_headroom::insets_log(app).is_active()
+        {
+            bubble_headroom::collapse(app);
+        }
+    } else {
+        bubble_headroom::reclamp_after_drag(app);
+    }
     detected
 }
 
 #[tauri::command]
 async fn sync_peek_edge_after_drag(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-    #[cfg(windows)]
-    if WIN_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
-        return app
-            .state::<AppState>()
-            .peek_edge
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "none".to_string());
-    }
-    #[cfg(target_os = "macos")]
-    if MACOS_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
-        return app
-            .state::<AppState>()
-            .peek_edge
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "none".to_string());
-    }
-    finalize_peek_edge_for_app(&app)
+        #[cfg(windows)]
+        if WIN_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
+            return app
+                .state::<AppState>()
+                .peek_edge
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "none".to_string());
+        }
+        #[cfg(target_os = "macos")]
+        if MACOS_FALLBACK_FINALIZED.swap(false, Ordering::AcqRel) {
+            return app
+                .state::<AppState>()
+                .peek_edge
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "none".to_string());
+        }
+        finalize_peek_edge_for_app(&app)
     })
     .await
     .map_err(|e| e.to_string())
@@ -3383,9 +4869,266 @@ async fn sync_peek_edge_after_drag(app: AppHandle) -> Result<String, String> {
 ///   windows / async WebKit IPC on modern macOS, #59) via CoreGraphics + `NSWindow::setFrameOrigin:`.
 /// Returns `true` when handled natively; `false` on other platforms so the frontend falls back
 /// to Tauri's `startDragging()`.
+#[cfg(any(target_os = "linux", test))]
+fn clamp_linux_drag_pos(
+    raw_x: i32,
+    raw_y: i32,
+    win_w: i32,
+    win_h: i32,
+    virtual_bounds: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32) {
+    let Some((min_x, min_y, max_x, max_y)) = virtual_bounds else {
+        return (raw_x, raw_y);
+    };
+    let pad_x = (f64::from(win_w) * 0.35).round() as i32;
+    let top_pad = (f64::from(win_h) * 0.25).round() as i32;
+    let min_visible_h = (f64::from(win_h) * 0.45).round().max(32.0) as i32;
+    let clamp_min_x = min_x - pad_x;
+    let clamp_max_x = (max_x - win_w + pad_x).max(clamp_min_x);
+    let clamp_min_y = min_y - top_pad;
+    let clamp_max_y = (max_y - min_visible_h).max(clamp_min_y);
+    (
+        raw_x.clamp(clamp_min_x, clamp_max_x),
+        raw_y.clamp(clamp_min_y, clamp_max_y),
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxDragFlagGuard(Arc<AtomicBool>);
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxDragFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_x11_native_drag(app: AppHandle) -> bool {
+    let Some(mut initial_ptr) = input_hook::linux_hook::query_pointer_buttons() else {
+        LINUX_LIVE_PREVIEW_RAN.store(false, Ordering::Release);
+        return false;
+    };
+    if !initial_ptr.2 && !initial_ptr.3 {
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(8));
+            if let Some(p) = input_hook::linux_hook::query_pointer_buttons() {
+                initial_ptr = p;
+                if p.2 || p.3 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if !initial_ptr.2 && !initial_ptr.3 {
+            return true;
+        }
+    }
+    let drag_via_middle = initial_ptr.3 && !initial_ptr.2;
+
+    let Some(win) = app.get_webview_window("main") else {
+        return true;
+    };
+    let Some((start_x, start_y, raw_w, raw_h)) = linux_window_client_rect(&win) else {
+        return false;
+    };
+
+    let state = app.state::<AppState>();
+    let paused_guard = state.paused_guard.clone();
+    let fishing_active_state = state.fishing_active.clone();
+    state.dragging.store(true, Ordering::Release);
+    let _drag_guard = LinuxDragFlagGuard(state.dragging.clone());
+
+    let pulled_from_edge: String = state
+        .peek_edge
+        .lock()
+        .map(|mut g| {
+            let prev = g.clone();
+            *g = "none".to_string();
+            prev
+        })
+        .unwrap_or_else(|_| "none".to_string());
+    if pulled_from_edge != "none" {
+        let _ = app.emit("kuro-peek-edge", "none");
+    }
+    let peek_preview_state = state.peek_preview_edge.clone();
+    if let Ok(mut g) = peek_preview_state.lock() {
+        *g = "none".to_string();
+    }
+    LINUX_LIVE_PREVIEW_RAN.store(true, Ordering::Release);
+
+    let monitors = win.available_monitors().unwrap_or_default();
+    if !monitors.is_empty() {
+        input_hook::linux_hook::update_monitor_bounds(
+            monitors
+                .iter()
+                .map(|m| {
+                    let mp = m.position();
+                    let ms = m.size();
+                    (mp.x, mp.y, ms.width as i32, ms.height as i32)
+                })
+                .collect(),
+        );
+    }
+    let virtual_bounds = if monitors.is_empty() {
+        None
+    } else {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for m in &monitors {
+            let mp = m.position();
+            let ms = m.size();
+            min_x = min_x.min(mp.x);
+            min_y = min_y.min(mp.y);
+            max_x = max_x.max(mp.x + ms.width as i32);
+            max_y = max_y.max(mp.y + ms.height as i32);
+        }
+        Some((min_x, min_y, max_x, max_y))
+    };
+
+    let win_w = raw_w.max(1) as i32;
+    let win_h = raw_h.max(1) as i32;
+    let ins = bubble_headroom::sanitize_insets_for_window(
+        bubble_headroom::insets_phys(&app),
+        f64::from(win_w),
+        f64::from(win_h),
+    );
+    let pet_w = (win_w - ins.left - ins.right).max(1);
+    let pet_h = (win_h - ins.top).max(1);
+
+    let (start_cx, start_cy, _, _) = initial_ptr;
+    let started = Instant::now();
+    let mut suppress_edge: Option<String> =
+        if pulled_from_edge == "left" || pulled_from_edge == "right" {
+            Some(pulled_from_edge)
+        } else {
+            None
+        };
+    let mut candidate_edge: &'static str = "none";
+    let mut candidate_since = Instant::now();
+    let mut emitted_preview: &'static str = "none";
+    let mut last_pos: Option<(i32, i32)> = None;
+
+    while started.elapsed() < Duration::from_secs(60) {
+        if paused_guard.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some((cur_x, cur_y, left_down, middle_down)) =
+            input_hook::linux_hook::query_pointer_buttons()
+        else {
+            break;
+        };
+        let btn_down = if drag_via_middle {
+            middle_down
+        } else {
+            left_down
+        };
+        if !btn_down {
+            break;
+        }
+        let raw_tx = start_x + (cur_x - start_cx);
+        let raw_ty = start_y + (cur_y - start_cy);
+        let (tx, ty) = clamp_linux_drag_pos(raw_tx, raw_ty, win_w, win_h, virtual_bounds);
+        if last_pos != Some((tx, ty)) {
+            last_pos = Some((tx, ty));
+            let _ = win.set_position(PhysicalPosition::new(tx, ty));
+            if !input_hook::linux_hook::has_recent_motion_event(120) {
+                input_hook::linux_hook::emit_polled_mouse_move(cur_x, cur_y);
+            }
+        }
+
+        let active_mon = monitors
+            .iter()
+            .find(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                cur_x >= mp.x
+                    && cur_x <= mp.x + ms.width as i32
+                    && cur_y >= mp.y
+                    && cur_y <= mp.y + ms.height as i32
+            })
+            .or_else(|| monitors.first());
+        if let Some(mon) = active_mon {
+            let work = mon.work_area();
+            let (wx, wy, ww, wh) = if work.size.width > 0 && work.size.height > 0 {
+                (
+                    work.position.x,
+                    work.position.y,
+                    work.size.width as i32,
+                    work.size.height as i32,
+                )
+            } else {
+                let mp = mon.position();
+                let ms = mon.size();
+                (mp.x, mp.y, ms.width as i32, ms.height as i32)
+            };
+            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                "none"
+            } else {
+                detect_linux_edge_peek_after_drag(
+                    cur_x,
+                    cur_y,
+                    tx + ins.left,
+                    ty + ins.top,
+                    pet_w,
+                    pet_h,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                )
+            };
+            if detected_edge == "none" {
+                suppress_edge = None;
+            }
+            let raw_edge = if suppress_edge.as_deref() == Some(detected_edge) {
+                "none"
+            } else {
+                detected_edge
+            };
+            if raw_edge == "none" {
+                candidate_edge = "none";
+                if emitted_preview != "none" {
+                    emitted_preview = "none";
+                    if let Ok(mut g) = peek_preview_state.lock() {
+                        *g = "none".to_string();
+                    }
+                    let _ = app.emit("kuro-peek-preview", "none");
+                }
+            } else {
+                if raw_edge != candidate_edge {
+                    candidate_edge = raw_edge;
+                    candidate_since = Instant::now();
+                }
+                if emitted_preview != raw_edge
+                    && candidate_since.elapsed() >= Duration::from_millis(200)
+                {
+                    emitted_preview = raw_edge;
+                    if let Ok(mut g) = peek_preview_state.lock() {
+                        *g = raw_edge.to_string();
+                    }
+                    let _ = app.emit("kuro-peek-preview", raw_edge);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    if fishing_active_state.load(Ordering::Relaxed) {
+        bubble_headroom::reclamp_after_drag(&app);
+    }
+    true
+}
+
 #[tauri::command]
 async fn start_pet_drag(app: AppHandle) -> bool {
     handover_stage::cancel(&app);
+    if app.state::<AppState>().wardrobe_open.load(Ordering::Acquire) {
+        close_wardrobe_window_inner(&app);
+    }
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn_blocking(move || run_windows_native_drag(app, None))
@@ -3398,7 +5141,13 @@ async fn start_pet_drag(app: AppHandle) -> bool {
             .await
             .unwrap_or(false)
     }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || run_linux_x11_native_drag(app))
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
     {
         let _ = app;
         false
@@ -3431,13 +5180,15 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let _ = app.emit("kuro-peek-edge", "none");
         }
         let peek_preview_state = state.peek_preview_edge.clone();
+        let fishing_active_state = state.fishing_active.clone();
         if let Ok(mut g) = peek_preview_state.lock() {
             *g = "none".to_string();
         }
-        if input_hook::linux_hook::query_pointer_state().is_none() {
+        let Some(initial_btn_ptr) = input_hook::linux_hook::query_pointer_buttons() else {
             LINUX_LIVE_PREVIEW_RAN.store(false, Ordering::Release);
             return false;
-        }
+        };
+        let drag_via_middle = initial_btn_ptr.3 && !initial_btn_ptr.2;
         LINUX_LIVE_PREVIEW_RAN.store(true, Ordering::Release);
 
         let drag_app = app.clone();
@@ -3452,7 +5203,7 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let mut candidate_edge: &'static str = "none";
             let mut candidate_since = Instant::now();
             let mut emitted_preview: &'static str = "none";
-            let start_cursor = input_hook::linux_hook::query_pointer_state().map(|(x, y, _)| (x, y));
+            let start_cursor = Some((initial_btn_ptr.0, initial_btn_ptr.1));
             let start_pos = drag_app
                 .get_webview_window("main")
                 .and_then(|w| linux_window_client_rect(&w))
@@ -3462,11 +5213,17 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
             let mut last_manual_pos: Option<(i32, i32)> = None;
 
             while started.elapsed() < Duration::from_secs(60) {
-                let Some((cur_x, cur_y, left_down)) = input_hook::linux_hook::query_pointer_state()
+                let Some((cur_x, cur_y, left_down, middle_down)) =
+                    input_hook::linux_hook::query_pointer_buttons()
                 else {
                     break;
                 };
-                if !left_down {
+                let btn_down = if drag_via_middle {
+                    middle_down
+                } else {
+                    left_down
+                };
+                if !btn_down {
                     break;
                 }
                 if let Some(win) = drag_app.get_webview_window("main") {
@@ -3563,9 +5320,13 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
                                 let ms = mon.size();
                                 (mp.x, mp.y, ms.width as i32, ms.height as i32)
                             };
-                            let detected_edge = detect_linux_edge_peek_after_drag(
-                                cur_x, cur_y, eff_x, eff_y, win_w, win_h, wx, wy, ww, wh,
-                            );
+                            let detected_edge = if fishing_active_state.load(Ordering::Relaxed) {
+                                "none"
+                            } else {
+                                detect_linux_edge_peek_after_drag(
+                                    cur_x, cur_y, eff_x, eff_y, win_w, win_h, wx, wy, ww, wh,
+                                )
+                            };
                             if detected_edge == "none" {
                                 suppress_edge = None;
                             }
@@ -3615,8 +5376,19 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn set_update_banner_open(state: State<'_, AppState>, open: bool) {
+fn set_update_banner_open(state: State<'_, AppState>, open: bool, height_log: Option<f64>) {
     state.update_banner_open.store(open, Ordering::Relaxed);
+    let h = if open {
+        height_log.unwrap_or(54.0).round().clamp(54.0, 240.0) as u32
+    } else {
+        54
+    };
+    state.update_banner_height_log.store(h, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn set_headroom_banner_open(state: State<'_, AppState>, open: bool) {
+    state.headroom_banner_open.store(open, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -3637,15 +5409,31 @@ async fn check_for_update() -> Result<updater::UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app))
+async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app, info))
         .await
         .map_err(|e| format!("安装更新任务异常: {}", e))?
 }
 
+fn is_allowed_release_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    u.starts_with("https://github.com/qianyiai/KuroCat/")
+        || u.starts_with("https://kurocat.org/")
+        || u.starts_with("https://qianyi.one/kurocat/")
+}
+
 #[tauri::command]
-fn open_release_page() {
-    updater::open_url_in_browser(updater::REPO_RELEASES_PAGE);
+fn open_release_page(url: Option<String>) {
+    let candidate = url.as_deref().unwrap_or("");
+    let safe = if is_allowed_release_url(candidate) {
+        candidate.trim()
+    } else {
+        "https://github.com/qianyiai/KuroCat/releases/latest"
+    };
+    updater::open_url_in_browser(safe);
 }
 
 #[derive(serde::Serialize)]
@@ -3654,6 +5442,7 @@ struct AdminStatus {
     supported: bool,
     elevated: bool,
     mac_input_diag: bool,
+    linux_wayland_input_hint: bool,
 }
 
 #[tauri::command]
@@ -3664,6 +5453,7 @@ fn get_admin_status() -> AdminStatus {
             supported: true,
             elevated: win_is_elevated(),
             mac_input_diag: false,
+            linux_wayland_input_hint: false,
         }
     }
     #[cfg(target_os = "macos")]
@@ -3672,14 +5462,25 @@ fn get_admin_status() -> AdminStatus {
             supported: false,
             elevated: false,
             mac_input_diag: true,
+            linux_wayland_input_hint: false,
         }
     }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         AdminStatus {
             supported: false,
             elevated: false,
             mac_input_diag: false,
+            linux_wayland_input_hint: input_hook::linux_hook::is_wayland_input_group_needed(),
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        AdminStatus {
+            supported: false,
+            elevated: false,
+            mac_input_diag: false,
+            linux_wayland_input_hint: false,
         }
     }
 }
@@ -3697,31 +5498,73 @@ fn diagnose_macos_input() {
 #[tauri::command]
 async fn restart_as_admin(app: AppHandle) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
-    #[cfg(windows)]
-    if !win_is_elevated() {
-        win_restart_as_admin(app);
-    }
-    #[cfg(not(windows))]
-    let _ = app;
+        #[cfg(windows)]
+        if !win_is_elevated() {
+            win_restart_as_admin(app);
+        }
+        #[cfg(not(windows))]
+        let _ = app;
     })
     .await;
+}
+
+/// Detects OS off-screen sentinel coordinates such as Windows minimized (`-32000, -32000`)
+/// or Win7 ULW parked (`-16000, -16000`) so they are never persisted or restored at startup (#214).
+pub(crate) fn is_sentinel_offscreen_pos(x: i32, y: i32) -> bool {
+    x <= -10_000 || y <= -10_000 || x >= 30_000 || y >= 30_000
+}
+
+/// Checks whether a saved pet window rect `[x, x+w] x [y, y+h]` has enough visible overlap
+/// with at least one connected monitor `(mx, my, mw, mh)` to be seen and grabbed by the user (#214).
+/// Preserves legitimate Edge-Peek positions (~35% peeking on-screen) while catching windows left
+/// on unplugged external monitors or corrupted coordinates.
+pub(crate) fn is_window_visible_on_monitors(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    monitors: &[(i32, i32, i32, i32)],
+) -> bool {
+    if is_sentinel_offscreen_pos(x, y) || monitors.is_empty() {
+        return false;
+    }
+    let w = w.max(1);
+    let h = h.max(1);
+    let min_vis_x = (w / 4).clamp(16, 48).min(w);
+    let min_vis_y = (h / 4).clamp(16, 48).min(h);
+    let x1 = i64::from(x) + i64::from(w);
+    let y1 = i64::from(y) + i64::from(h);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        if mw <= 0 || mh <= 0 {
+            return false;
+        }
+        let ox = (x1.min(i64::from(mx) + i64::from(mw)) - i64::from(x).max(i64::from(mx))).max(0);
+        let oy = (y1.min(i64::from(my) + i64::from(mh)) - i64::from(y).max(i64::from(my))).max(0);
+        ox >= i64::from(min_vis_x) && oy >= i64::from(min_vis_y)
+    })
 }
 
 #[cfg(windows)]
 fn save_window_pos_inner(app: AppHandle) {
     if win_needs_win7_ulw() {
         if let Some((x, y, _, _)) = win7_layered::get_rect() {
-            windows_display::remember_dragged_position(&app, PhysicalPosition::new(x, y));
+            if !is_sentinel_offscreen_pos(x, y) {
+                windows_display::remember_dragged_position(&app, PhysicalPosition::new(x, y));
+            }
         }
-    } else if let Some(position) = app
-        .get_webview_window("main")
-        .and_then(|win| win.outer_position().ok())
-    {
-        let ins = bubble_headroom::insets_phys(&app);
-        windows_display::remember_dragged_position(
-            &app,
-            PhysicalPosition::new(position.x + ins.left, position.y + ins.top),
-        );
+    } else if let Some(win) = app.get_webview_window("main") {
+        if let (Ok(position), Ok(size)) = (win.outer_position(), win.outer_size()) {
+            let (nx, ny, _, _) = bubble_headroom::strip_headroom_rect(
+                &app,
+                position.x,
+                position.y,
+                size.width as i32,
+                size.height as i32,
+            );
+            if !is_sentinel_offscreen_pos(nx, ny) {
+                windows_display::remember_dragged_position(&app, PhysicalPosition::new(nx, ny));
+            }
+        }
     }
 }
 
@@ -3735,7 +5578,19 @@ fn save_window_pos_inner(app: AppHandle) {
         let Ok(position) = win.outer_position() else {
             return;
         };
-        let ins = bubble_headroom::insets_phys(&handle);
+        let (nx, ny) = if let Ok(size) = win.outer_size() {
+            let (x, y, _, _) = bubble_headroom::strip_headroom_rect(
+                &handle,
+                position.x,
+                position.y,
+                size.width as i32,
+                size.height as i32,
+            );
+            (x, y)
+        } else {
+            let ins = bubble_headroom::insets_phys(&handle);
+            (position.x + ins.left, position.y + ins.top)
+        };
         let state = handle.state::<AppState>();
         let unpinned = {
             let mut settings = state.settings.lock().unwrap();
@@ -3746,8 +5601,12 @@ fn save_window_pos_inner(app: AppHandle) {
             if unpinned {
                 settings.display_id = None;
             }
-            settings.x = Some(position.x + ins.left);
-            settings.y = Some(position.y + ins.top);
+            settings.x = Some(nx);
+            settings.y = Some(ny);
+            if let Some((mx, my)) = macos_window::current_logical_origin(&win) {
+                settings.mac_origin_x = Some(mx);
+                settings.mac_origin_y = Some(my);
+            }
             save_settings(&settings);
             unpinned.then(|| settings.clone())
         };
@@ -3762,16 +5621,23 @@ fn save_window_pos_inner(app: AppHandle) {
 fn save_window_pos_inner(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(target_os = "linux")]
-        let pos_opt = linux_window_client_rect(&win).map(|(x, y, _, _)| (x, y));
+        let rect_opt =
+            linux_window_client_rect(&win).map(|(x, y, w, h)| (x, y, w as i32, h as i32));
         #[cfg(not(target_os = "linux"))]
-        let pos_opt = win.outer_position().ok().map(|p| (p.x, p.y));
-        if let Some((x, y)) = pos_opt {
-            let ins = bubble_headroom::insets_phys(&app);
-            let state = app.state::<AppState>();
-            let mut s = state.settings.lock().unwrap();
-            s.x = Some(x + ins.left);
-            s.y = Some(y + ins.top);
-            save_settings(&s);
+        let rect_opt = win
+            .outer_position()
+            .ok()
+            .zip(win.outer_size().ok())
+            .map(|(p, s)| (p.x, p.y, s.width as i32, s.height as i32));
+        if let Some((x, y, w, h)) = rect_opt {
+            let (nx, ny, _, _) = bubble_headroom::strip_headroom_rect(&app, x, y, w, h);
+            if !is_sentinel_offscreen_pos(nx, ny) {
+                let state = app.state::<AppState>();
+                let mut s = state.settings.lock().unwrap();
+                s.x = Some(nx);
+                s.y = Some(ny);
+                save_settings(&s);
+            }
         }
     }
 }
@@ -3808,10 +5674,10 @@ fn get_pause_hotkey_status() -> String {
 async fn quit_app(app: AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-    shutdown_pet_windows();
+        shutdown_pet_windows();
         if let Some(w) = handle.get_webview_window("live") {
-        let _ = w.destroy();
-    }
+            let _ = w.destroy();
+        }
         handle.exit(0);
     });
 }
@@ -3819,18 +5685,43 @@ async fn quit_app(app: AppHandle) {
 pub fn apply_breed_and_save(app: &AppHandle, breed: &str) {
     handover_stage::cancel(app);
     let clean = sanitize_cat_id(breed);
-    let normalized = if cat_exists(&clean) {
+    #[cfg(windows)]
+    let win7_2d_only = win_needs_win7_ulw();
+    #[cfg(not(windows))]
+    let win7_2d_only = false;
+    let normalized = if cat_exists(&clean) && !(win7_2d_only && clean == "naiwa") {
         clean
     } else {
         "black".to_string()
     };
     let state = app.state::<AppState>();
-    let updated = {
-        let mut s = state.settings.lock().unwrap();
-        s.cat_breed = normalized;
-        save_settings(&s);
-        s.clone()
+    let cur_render_mode = {
+        let s = state.settings.lock().unwrap();
+        s.render_mode.clone()
     };
+    let (wardrobe_snap, force_mode) = {
+        let mut w = state.wardrobe.lock().unwrap();
+        let mode = wardrobe::apply_skin_loadout(&mut w, &normalized, &cur_render_mode);
+        let _ = wardrobe::save_wardrobe_state(&w);
+        (w.clone(), mode)
+    };
+    let (updated, render_mode_changed) = {
+        let mut s = state.settings.lock().unwrap();
+        let prev_rm = s.render_mode.clone();
+        s.cat_breed = normalized;
+        if let Some(m) = force_mode {
+            s.render_mode = m;
+        } else if s.cat_breed == "naiwa" && s.render_mode == "2d" {
+            s.render_mode = "3d".to_string();
+        }
+        save_settings(&s);
+        let rm_changed = s.render_mode != prev_rm;
+        (s.clone(), rm_changed)
+    };
+    if render_mode_changed {
+        tray::refresh_tray_menu(app);
+    }
+    let _ = app.emit("kuro-wardrobe", wardrobe_snap);
     let _ = app.emit("kuro-settings", updated);
 }
 
@@ -3846,9 +5737,16 @@ pub fn reload_and_emit_all(app: &AppHandle) {
         hide_pet_changed,
         live_needs_sync,
         lang_changed,
+        breed_changed,
+        render_mode_changed,
     ) = {
         let mut s = state.settings.lock().unwrap();
-        let disk_settings = load_settings();
+        let mut disk_settings = load_settings();
+        #[cfg(windows)]
+        if win_needs_win7_ulw() && disk_settings.cat_breed == "naiwa" {
+            disk_settings.cat_breed = "black".to_string();
+            save_settings(&disk_settings);
+        }
         let sc = (s.scale - disk_settings.scale).abs() > 0.01
             || s.keyboard_layout != disk_settings.keyboard_layout;
         let tc = s.always_on_top != disk_settings.always_on_top
@@ -3858,6 +5756,8 @@ pub fn reload_and_emit_all(app: &AppHandle) {
             || (disk_settings.live_capture_enabled
                 && s.keyboard_layout != disk_settings.keyboard_layout);
         let lc = s.language != disk_settings.language;
+        let bc = s.cat_breed != disk_settings.cat_breed;
+        let rmc = s.render_mode != disk_settings.render_mode;
         #[cfg(target_os = "macos")]
         let display_changed = s.display_id != disk_settings.display_id;
         #[cfg(windows)]
@@ -3865,7 +5765,20 @@ pub fn reload_and_emit_all(app: &AppHandle) {
         #[cfg(all(not(windows), not(target_os = "macos")))]
         let display_changed = false;
         *s = disk_settings.clone();
-        (disk_settings, sc, tc, display_changed, hpc, lns, lc)
+        (disk_settings, sc, tc, display_changed, hpc, lns, lc, bc, rmc)
+    };
+    let reloaded_wardrobe = if breed_changed || render_mode_changed {
+        let mut w = state.wardrobe.lock().unwrap();
+        let is_imported = w.imported_skins.iter().any(|s| s.id == disk_settings.cat_breed);
+        if breed_changed || !is_imported {
+            let _ = wardrobe::apply_skin_loadout(&mut w, &disk_settings.cat_breed, &disk_settings.render_mode);
+            let _ = wardrobe::save_wardrobe_state(&w);
+            Some(w.clone())
+        } else {
+            None
+        }
+    } else {
+        None
     };
     state
         .mcp_enabled
@@ -3924,6 +5837,9 @@ pub fn reload_and_emit_all(app: &AppHandle) {
     }
 
     let _ = app.emit("kuro-cats", cats);
+    if let Some(w_snap) = reloaded_wardrobe {
+        let _ = app.emit("kuro-wardrobe", w_snap);
+    }
     let _ = app.emit("kuro-settings", disk_settings);
 }
 
@@ -3931,15 +5847,40 @@ fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+fn wake_and_recover_pet_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.paused_guard.load(Ordering::Relaxed) {
+        tray::set_pause_guard(app, false);
+        return;
+    }
+    set_pet_visible(app, true);
+}
+
 fn start_storage_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let c_path = cats_path();
         let s_path = config_path();
+        #[cfg(unix)]
+        let wake_path = config::app_data_dir().join("kurocat.wake");
+        #[cfg(unix)]
+        let mut last_wake_m = file_mtime(&wake_path);
         let mut last_cats_m = file_mtime(&c_path);
         let mut last_settings_m = file_mtime(&s_path);
 
         loop {
             std::thread::sleep(Duration::from_millis(400));
+            #[cfg(unix)]
+            {
+                let cur_w = file_mtime(&wake_path);
+                if cur_w.is_some() && cur_w != last_wake_m {
+                    last_wake_m = cur_w;
+                    let _ = std::fs::remove_file(&wake_path);
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        wake_and_recover_pet_window(&handle);
+                    });
+                }
+            }
             let cur_c = file_mtime(&c_path);
             let cur_s = file_mtime(&s_path);
             if cur_c != last_cats_m || cur_s != last_settings_m {
@@ -4033,11 +5974,16 @@ pub fn reset_window_position(app: &AppHandle) {
         let state = handle.state::<AppState>();
         let mut settings = state.settings.lock().unwrap();
         if macos_window::place(&win, settings.display_id.as_deref()) {
+            let _ = macos_window::ensure_on_screen(&win, true);
             if let Ok(position) = win.outer_position() {
                 settings.x = Some(position.x);
                 settings.y = Some(position.y);
-                save_settings(&settings);
             }
+            if let Some((mx, my)) = macos_window::current_logical_origin(&win) {
+                settings.mac_origin_x = Some(mx);
+                settings.mac_origin_y = Some(my);
+            }
+            save_settings(&settings);
         }
     });
 }
@@ -4544,7 +6490,7 @@ fn win_process_exe_name_by_pid(pid: u32) -> String {
                     .min_by_key(|(_, (_, _, ts))| *ts)
                 {
                     guard.swap_remove(oldest_idx);
-    }
+                }
             }
             guard.push((pid, resolved.clone(), now));
         }
@@ -4671,6 +6617,7 @@ fn is_ignored_shell_window_class(class_name: &str) -> bool {
 }
 
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn win_is_ignored_shell_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     let class_name = win_window_class_name(hwnd);
     !class_name.is_empty() && is_ignored_shell_window_class(&class_name)
@@ -4698,6 +6645,246 @@ fn win_rect_overlaps_hwnd(
         && our_rc.bottom > rc.top
 }
 
+/// Pure foreground yield classification for Windows Z-order guard:
+/// distinguishes true Direct3D/Vulkan exclusive fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`,
+/// which MUST yield unconditionally when overlapping/same-monitor because fighting `HWND_TOPMOST`
+/// breaks exclusive swapchains and triggers stutter/DXGI device-lost crashes) from borderless
+/// fullscreen games (which stay visible unless the user enables `yield_on_fullscreen`) and
+/// fullscreen Remote Desktop / screenshot utilities.
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WinFgYieldDecision {
+    None,
+    DemoteD3dExclusive,
+    DemoteFullscreenOrRdp,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_fg_yield_decision(
+    fg_is_other_visible_app: bool,
+    fg_overlaps_or_same_monitor: bool,
+    fg_overlaps: bool,
+    is_d3d_exclusive_fullscreen: bool,
+    yield_on_fullscreen: bool,
+    is_true_fullscreen_app: bool,
+    is_rdp_or_fullscreen_screenshot: bool,
+) -> WinFgYieldDecision {
+    if !fg_is_other_visible_app {
+        return WinFgYieldDecision::None;
+    }
+    if is_d3d_exclusive_fullscreen && fg_overlaps_or_same_monitor {
+        return WinFgYieldDecision::DemoteD3dExclusive;
+    }
+    if fg_overlaps
+        && ((yield_on_fullscreen && is_true_fullscreen_app) || is_rdp_or_fullscreen_screenshot)
+    {
+        return WinFgYieldDecision::DemoteFullscreenOrRdp;
+    }
+    WinFgYieldDecision::None
+}
+
+/// Pure deduplication guard for `DemoteBehind` so yielded fullscreen/D3D sessions never spam
+/// repeated `SetWindowPos` or `EnumWindows` calls while staying behind the same foreground HWND.
+#[cfg(any(windows, test))]
+pub(crate) fn should_issue_demote(
+    already_yielded: bool,
+    yielded_target_hwnd: isize,
+    new_target_hwnd: isize,
+    our_is_topmost: bool,
+    is_d3d_exclusive: bool,
+    since_last_demote: Duration,
+) -> bool {
+    // If D3D exclusive fullscreen is active and DWM/DXGI already dropped our WS_EX_TOPMOST bit,
+    // avoid issuing SetWindowPos at all so we never disturb the exclusive swapchain.
+    if is_d3d_exclusive && !our_is_topmost {
+        return false;
+    }
+    if !already_yielded || yielded_target_hwnd != new_target_hwnd {
+        return true;
+    }
+    // Re-demote the same target only if WS_EX_TOPMOST somehow reappeared after our previous
+    // async main-thread SetWindowPos had time to settle.
+    our_is_topmost && since_last_demote >= Duration::from_millis(450)
+}
+
+/// Pure timing and retry-budget state machine for the Windows Z-order guard loop.
+/// Minimizes `EnumWindows` and `SetWindowPos(HWND_TOPMOST)` churn during active PC games and
+/// heavy GPU/CAD apps, and prevents infinite Z-order wars when a game repeatedly promotes itself
+/// or strips `WS_EX_TOPMOST`.
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WinZOrderGuardState {
+    pub(crate) last_fg_hwnd: isize,
+    pub(crate) fg_just_changed: bool,
+    pub(crate) reassert_attempts: u8,
+    pub(crate) pending_verify: bool,
+    pub(crate) yielded_notopmost: bool,
+    pub(crate) yielded_by_fg: bool,
+    pub(crate) yielded_d3d_exclusive: bool,
+    pub(crate) yielded_target_hwnd: isize,
+}
+
+#[cfg(any(windows, test))]
+impl WinZOrderGuardState {
+    pub(crate) fn on_foreground_observed(&mut self, fg_hwnd: isize) {
+        if fg_hwnd != self.last_fg_hwnd {
+            self.last_fg_hwnd = fg_hwnd;
+            self.reassert_attempts = 0;
+            self.pending_verify = false;
+            self.fg_just_changed = true;
+        }
+    }
+
+    pub(crate) fn max_reassert_attempts(heavy_gpu_active: bool) -> u8 {
+        if heavy_gpu_active { 2 } else { 3 }
+    }
+
+    pub(crate) fn reassert_cooldown(
+        attempt: u8,
+        lost_topmost: bool,
+        heavy_gpu_active: bool,
+    ) -> Duration {
+        if lost_topmost {
+            match (heavy_gpu_active, attempt) {
+                (true, 0) => Duration::from_millis(350),
+                (true, _) => Duration::from_millis(1000),
+                (false, 0) => Duration::from_millis(250),
+                (false, 1) => Duration::from_millis(600),
+                (false, _) => Duration::from_millis(1200),
+            }
+        } else {
+            match (heavy_gpu_active, attempt) {
+                (true, 0) => Duration::from_millis(0),
+                (true, _) => Duration::from_millis(700),
+                (false, 0) => Duration::from_millis(0),
+                (false, 1) => Duration::from_millis(350),
+                (false, _) => Duration::from_millis(900),
+            }
+        }
+    }
+
+    pub(crate) fn check_interval(&self, heavy_gpu_active: bool) -> Duration {
+        if self.yielded_notopmost && self.yielded_by_fg {
+            if self.yielded_d3d_exclusive || heavy_gpu_active {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_millis(450)
+            }
+        } else if heavy_gpu_active {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(200)
+        }
+    }
+
+    pub(crate) fn should_run_guard_tick(
+        &self,
+        since_last_check: Duration,
+        heavy_gpu_active: bool,
+    ) -> bool {
+        self.fg_just_changed || since_last_check >= self.check_interval(heavy_gpu_active)
+    }
+
+    pub(crate) fn enum_scan_interval(&self, heavy_gpu_active: bool) -> Duration {
+        if self.yielded_notopmost && !self.yielded_by_fg {
+            Duration::from_millis(400)
+        } else if heavy_gpu_active {
+            Duration::from_millis(3000)
+        } else {
+            Duration::from_millis(900)
+        }
+    }
+
+    pub(crate) fn should_run_enum_scan(
+        &self,
+        heavy_gpu_active: bool,
+        fg_yield_active: bool,
+        lost_topmost: bool,
+        since_last_enum: Duration,
+        since_last_reassert: Duration,
+    ) -> bool {
+        if fg_yield_active {
+            return false;
+        }
+        if self.fg_just_changed {
+            return true;
+        }
+        if self.yielded_notopmost {
+            // Foreground D3D/fullscreen/RDP yield just ended: scan once immediately to confirm
+            // no shell flyout/toast overlaps before restoring HWND_TOPMOST.
+            if self.yielded_by_fg {
+                return true;
+            }
+            return since_last_enum >= self.enum_scan_interval(heavy_gpu_active);
+        }
+        let max_attempts = Self::max_reassert_attempts(heavy_gpu_active);
+        if lost_topmost && self.reassert_attempts < max_attempts {
+            let cd = Self::reassert_cooldown(self.reassert_attempts, true, heavy_gpu_active);
+            if since_last_reassert >= cd {
+                return true;
+            }
+        }
+        if self.pending_verify && self.reassert_attempts < max_attempts {
+            let cd = Self::reassert_cooldown(self.reassert_attempts, false, heavy_gpu_active);
+            if since_last_reassert >= cd {
+                return true;
+            }
+        }
+        since_last_enum >= self.enum_scan_interval(heavy_gpu_active)
+    }
+
+    pub(crate) fn can_reassert_now(
+        &self,
+        lost_topmost: bool,
+        heavy_gpu_active: bool,
+        since_last_reassert: Duration,
+    ) -> bool {
+        let max_attempts = Self::max_reassert_attempts(heavy_gpu_active);
+        if self.reassert_attempts >= max_attempts {
+            return false;
+        }
+        let cd = Self::reassert_cooldown(self.reassert_attempts, lost_topmost, heavy_gpu_active);
+        since_last_reassert >= cd
+    }
+
+    pub(crate) fn record_reassert(&mut self, heavy_gpu_active: bool) {
+        self.reassert_attempts = self.reassert_attempts.saturating_add(1);
+        let max_attempts = Self::max_reassert_attempts(heavy_gpu_active);
+        self.pending_verify = self.reassert_attempts < max_attempts;
+    }
+
+    pub(crate) fn on_enum_clean_topmost(
+        &mut self,
+        heavy_gpu_active: bool,
+        since_last_reassert: Duration,
+    ) {
+        self.pending_verify = false;
+        // On normal desktop windows, recover the retry budget after 30s of zero Z-order conflict.
+        // During active PC games / heavy GPU apps, keep the per-HWND cap strict so a game that
+        // re-promotes itself every few seconds can NEVER trigger an infinite ping-pong war.
+        if !heavy_gpu_active && since_last_reassert >= Duration::from_secs(30) {
+            self.reassert_attempts = 0;
+        }
+    }
+
+    pub(crate) fn clear_yield(&mut self) {
+        self.yielded_notopmost = false;
+        self.yielded_by_fg = false;
+        self.yielded_d3d_exclusive = false;
+        self.yielded_target_hwnd = 0;
+        self.pending_verify = false;
+    }
+
+    pub(crate) fn on_guard_suspended(&mut self, always_on_top: bool) {
+        self.fg_just_changed = false;
+        self.pending_verify = false;
+        if !always_on_top {
+            self.clear_yield();
+            self.reassert_attempts = 0;
+        }
+    }
+}
+
 #[cfg(windows)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum WinYieldAction {
@@ -4706,8 +6893,13 @@ enum WinYieldAction {
     HoldBelow,
     /// Place KuroCat directly beneath a topmost flyout/toast while staying above normal windows.
     PlaceBelowTopmost(isize),
-    /// Temporarily drop HWND_TOPMOST behind a fullscreen Remote Desktop or non-topmost shell flyout.
-    DemoteBehind(isize),
+    /// Temporarily drop HWND_TOPMOST behind a D3D exclusive fullscreen game, fullscreen Remote
+    /// Desktop, fullscreen video/game (`yield_on_fullscreen`), or non-topmost shell flyout.
+    DemoteBehind {
+        target: isize,
+        from_fg: bool,
+        is_d3d_exclusive: bool,
+    },
 }
 
 #[cfg(windows)]
@@ -4718,20 +6910,48 @@ struct WinYieldScanResult {
 }
 
 #[cfg(windows)]
-fn win_is_true_fullscreen_app(
-    fg_hwnd: windows_sys::Win32::Foundation::HWND,
-    our_hwnd: windows_sys::Win32::Foundation::HWND,
+#[derive(Copy, Clone)]
+struct WinFgYieldCheck {
+    decision: WinFgYieldDecision,
+    fg_pid: u32,
+    track_fg_above: bool,
+    our_rc: windows_sys::Win32::Foundation::RECT,
+    our_rc_valid: bool,
+}
+
+#[cfg(windows)]
+fn win_is_d3d_exclusive_fullscreen() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    let mut quns: i32 = 0;
+    unsafe { SHQueryUserNotificationState(&mut quns) == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+
+#[cfg(windows)]
+fn win_same_monitor(
+    a: windows_sys::Win32::Foundation::HWND,
+    b: windows_sys::Win32::Foundation::HWND,
 ) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    unsafe {
+        let ma = MonitorFromWindow(a, MONITOR_DEFAULTTONEAREST);
+        let mb = MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST);
+        !ma.is_null() && ma == mb
+    }
+}
+
+#[cfg(windows)]
+fn win_is_true_fullscreen_geometry(fg_hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, GWL_STYLE,
-        WS_CAPTION,
+        GetWindowRect, IsZoomed, GWL_STYLE, WS_CAPTION,
     };
 
     #[link(name = "dwmapi")]
@@ -4745,30 +6965,7 @@ fn win_is_true_fullscreen_app(
     }
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 
-    if fg_hwnd.is_null()
-        || fg_hwnd == our_hwnd
-        || win_is_iconic(fg_hwnd)
-        || win_is_ignored_shell_window(fg_hwnd)
-    {
-        return false;
-    }
-    let mut fg_pid: u32 = 0;
     unsafe {
-        let _ = GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
-    }
-    if fg_pid == 0 || fg_pid == std::process::id() {
-        return false;
-    }
-    if !win_rects_overlap(fg_hwnd, our_hwnd) {
-        return false;
-    }
-
-    unsafe {
-        let mut quns: i32 = 0;
-        if SHQueryUserNotificationState(&mut quns) == 0 && quns == QUNS_RUNNING_D3D_FULL_SCREEN {
-            return true;
-        }
-
         let mut rc = RECT {
             left: 0,
             top: 0,
@@ -4795,7 +6992,7 @@ fn win_is_true_fullscreen_app(
             return false;
         }
 
-        let style = GetWindowLongPtrW(fg_hwnd, GWL_STYLE) as isize;
+        let style = win_get_window_long_ptr_w(fg_hwnd, GWL_STYLE);
         let has_caption = (style & (WS_CAPTION as isize)) == (WS_CAPTION as isize);
         let is_maximized_with_caption = IsZoomed(fg_hwnd) != 0 && has_caption;
 
@@ -4818,18 +7015,121 @@ fn win_is_true_fullscreen_app(
     }
 }
 
-/// Checks whether KuroCat should yield its `HWND_TOPMOST` Z-order on Windows (#40):
-/// 1. Fullscreen Remote Desktop (`mstsc.exe` / `TscShellContainerClass`, etc.) overlapping KuroCat,
-///    OR (when `yield_on_fullscreen` is enabled) ANY true fullscreen video/game overlapping KuroCat.
-/// 2. Visible, uncloaked Windows 10/11 Shell flyouts overlapping KuroCat (Clock Calendar,
-///    Notification Center, Quick Settings, Tray Overflow, Windows Toast Notifications).
-/// 3. Small/medium `WS_EX_TOPMOST` + (`WS_EX_TOOLWINDOW` | `WS_EX_NOACTIVATE`) notification toast
-///    popups from other apps (e.g. Telegram, WeChat, QQ, Slack) overlapping KuroCat (excluding IME).
+/// Fast O(1) foreground-only Windows yield check (zero `EnumWindows`):
+/// 1. True D3D/Vulkan exclusive fullscreen (`QUNS_RUNNING_D3D_FULL_SCREEN`) overlapping or on the
+///    same monitor as KuroCat -> always yields safely regardless of `yield_on_fullscreen`.
+/// 2. True fullscreen video/game overlapping KuroCat when `yield_on_fullscreen` is enabled.
+/// 3. Fullscreen Remote Desktop (`mstsc.exe` / `TscShellContainerClass`, etc.) or non-topmost
+///    fullscreen dedicated screenshot utility overlapping KuroCat.
 #[cfg(windows)]
-fn win_detect_yield_action(
+fn win_detect_fg_yield_action(
     our_hwnd: windows_sys::Win32::Foundation::HWND,
     fg_hwnd: windows_sys::Win32::Foundation::HWND,
     yield_on_fullscreen: bool,
+) -> WinFgYieldCheck {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId};
+
+    let empty_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut check = WinFgYieldCheck {
+        decision: WinFgYieldDecision::None,
+        fg_pid: 0,
+        track_fg_above: false,
+        our_rc: empty_rc,
+        our_rc_valid: false,
+    };
+    if our_hwnd.is_null() {
+        return check;
+    }
+    if unsafe { GetWindowRect(our_hwnd, &mut check.our_rc) } == 0 {
+        return check;
+    }
+    check.our_rc_valid = true;
+
+    if fg_hwnd.is_null() || fg_hwnd == our_hwnd {
+        return check;
+    }
+
+    let mut fg_pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+    }
+    check.fg_pid = fg_pid;
+    if fg_pid == 0 || fg_pid == std::process::id() {
+        return check;
+    }
+
+    let fg_cls = win_window_class_name(fg_hwnd);
+    let fg_ignored_shell = !fg_cls.is_empty() && is_ignored_shell_window_class(&fg_cls);
+    let fg_overlaps = win_rect_overlaps_hwnd(&check.our_rc, fg_hwnd);
+    check.track_fg_above = !fg_ignored_shell && fg_overlaps;
+
+    let fg_is_other_visible_app = !fg_ignored_shell && !win_is_iconic(fg_hwnd);
+    if !fg_is_other_visible_app {
+        return check;
+    }
+
+    let is_d3d_exclusive = win_is_d3d_exclusive_fullscreen();
+    let fg_overlaps_or_same_monitor =
+        fg_overlaps || (is_d3d_exclusive && win_same_monitor(fg_hwnd, our_hwnd));
+    if is_d3d_exclusive && fg_overlaps_or_same_monitor {
+        check.decision = classify_fg_yield_decision(
+            true,
+            true,
+            fg_overlaps,
+            true,
+            yield_on_fullscreen,
+            false,
+            false,
+        );
+        return check;
+    }
+
+    let mut is_true_fs = false;
+    let mut is_rdp_or_ss = false;
+    if fg_overlaps {
+        if yield_on_fullscreen && win_is_true_fullscreen_geometry(fg_hwnd) {
+            is_true_fs = true;
+        } else {
+            let fg_exe = win_process_exe_name_by_pid(fg_pid);
+            if (is_remote_desktop_window(&fg_cls, &fg_exe)
+                || (!win_is_topmost(fg_hwnd) && is_dedicated_screenshot_exe(&fg_exe)))
+                && win_is_fullscreen_on_monitor(fg_hwnd)
+            {
+                is_rdp_or_ss = true;
+            }
+        }
+    }
+
+    check.decision = classify_fg_yield_decision(
+        fg_is_other_visible_app,
+        fg_overlaps_or_same_monitor,
+        fg_overlaps,
+        is_d3d_exclusive,
+        yield_on_fullscreen,
+        is_true_fs,
+        is_rdp_or_ss,
+    );
+    check
+}
+
+/// Tier-2 single-pass `EnumWindows` scan covering (#40, #152):
+/// - whether `fg_hwnd` sits above `our_hwnd` in Z-order (eliminating a 2nd `EnumWindows`),
+/// - visible, uncloaked Windows 10/11 Shell flyouts overlapping KuroCat (Clock Calendar,
+///   Notification Center, Quick Settings, Tray Overflow, Windows Toast Notifications),
+/// - small/medium `WS_EX_TOPMOST` + (`WS_EX_TOOLWINDOW` | `WS_EX_NOACTIVATE`) notification toast
+///   popups from other apps (e.g. Telegram, WeChat, QQ, Slack) overlapping KuroCat (excluding IME),
+/// - gentle `HoldBelow` for heavy GPU/CAD foreground popups (e.g. AutoCAD Dynamic Input / palettes).
+#[cfg(windows)]
+fn win_scan_yield_windows(
+    our_hwnd: windows_sys::Win32::Foundation::HWND,
+    fg_hwnd: windows_sys::Win32::Foundation::HWND,
+    fg_check: &WinFgYieldCheck,
     heavy_gpu_active: bool,
 ) -> WinYieldScanResult {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
@@ -4838,64 +7138,13 @@ fn win_detect_yield_action(
         GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
-    let none_res = WinYieldScanResult {
-        action: WinYieldAction::None,
-        fg_above_our: false,
-    };
-    if our_hwnd.is_null() {
-        return none_res;
+    if our_hwnd.is_null() || !fg_check.our_rc_valid {
+        return WinYieldScanResult {
+            action: WinYieldAction::None,
+            fg_above_our: false,
+        };
     }
 
-    let mut our_rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if unsafe { GetWindowRect(our_hwnd, &mut our_rc) } == 0 {
-        return none_res;
-    }
-
-    let mut fg_pid: u32 = 0;
-    let mut track_fg_above = false;
-
-    // 1. Fullscreen Remote Desktop (always) OR any true fullscreen video/game (when user enables
-    //    `yield_on_fullscreen`) overlapping KuroCat on the same monitor -> yield behind it cleanly.
-    if !fg_hwnd.is_null() && fg_hwnd != our_hwnd {
-        unsafe {
-            let _ = GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
-        }
-        let fg_cls = win_window_class_name(fg_hwnd);
-        let fg_ignored_shell = !fg_cls.is_empty() && is_ignored_shell_window_class(&fg_cls);
-        let fg_overlaps = win_rect_overlaps_hwnd(&our_rc, fg_hwnd);
-        track_fg_above = !fg_ignored_shell && fg_overlaps;
-
-        if !win_is_iconic(fg_hwnd) {
-            if yield_on_fullscreen && win_is_true_fullscreen_app(fg_hwnd, our_hwnd) {
-                return WinYieldScanResult {
-                    action: WinYieldAction::DemoteBehind(fg_hwnd as isize),
-                    fg_above_our: false,
-                };
-            }
-            let fg_exe = win_process_exe_name_by_pid(fg_pid);
-            if (is_remote_desktop_window(&fg_cls, &fg_exe)
-                || (!win_is_topmost(fg_hwnd) && is_dedicated_screenshot_exe(&fg_exe)))
-                && win_is_fullscreen_on_monitor(fg_hwnd)
-                && fg_overlaps
-            {
-                return WinYieldScanResult {
-                    action: WinYieldAction::DemoteBehind(fg_hwnd as isize),
-                    fg_above_our: false,
-                };
-            }
-        }
-    }
-
-    // 2. Single-pass EnumWindows scan covering:
-    //    - whether `fg_hwnd` sits above `our_hwnd` in Z-order (eliminating a 2nd EnumWindows),
-    //    - overlapping visible, uncloaked system flyouts & third-party topmost toast popups,
-    //    - gentle HoldBelow for heavy GPU/CAD foreground popups (e.g. AutoCAD Dynamic Input /
-    //      palettes / tooltips / autocomplete) so we never fight their Z-order (#152).
     #[repr(C)]
     struct YieldScanCtx {
         our_hwnd: HWND,
@@ -5017,11 +7266,11 @@ fn win_detect_yield_action(
     let mut ctx = YieldScanCtx {
         our_hwnd,
         our_pid: std::process::id(),
-        our_rc,
+        our_rc: fg_check.our_rc,
         fg_hwnd,
-        fg_pid,
+        fg_pid: fg_check.fg_pid,
         heavy_gpu_active,
-        track_fg_above,
+        track_fg_above: fg_check.track_fg_above,
         seen_our_hwnd: false,
         fg_is_above_our: false,
         any_blocker_above: false,
@@ -5033,7 +7282,11 @@ fn win_detect_yield_action(
     }
 
     let action = if ctx.lowest_non_topmost_flyout_below != 0 {
-        WinYieldAction::DemoteBehind(ctx.lowest_non_topmost_flyout_below)
+        WinYieldAction::DemoteBehind {
+            target: ctx.lowest_non_topmost_flyout_below,
+            from_fg: false,
+            is_d3d_exclusive: false,
+        }
     } else if ctx.lowest_topmost_below != 0 {
         WinYieldAction::PlaceBelowTopmost(ctx.lowest_topmost_below)
     } else if ctx.any_blocker_above {
@@ -5099,6 +7352,7 @@ fn win_place_below_hwnd(
 }
 
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn win_rects_overlap(
     a: windows_sys::Win32::Foundation::HWND,
     b: windows_sys::Win32::Foundation::HWND,
@@ -5130,6 +7384,7 @@ fn win_rects_overlap(
 /// synchronous EnumWindows (covering both WS_EX_TOPMOST fullscreen windows and
 /// Shell-elevated borderless / FSO fullscreen windows on any monitor).
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn win_window_is_above(
     candidate: windows_sys::Win32::Foundation::HWND,
     model: windows_sys::Win32::Foundation::HWND,
@@ -5852,6 +8107,35 @@ pub(crate) fn banner_hit_ry_limit(win_log_h: f64) -> f64 {
     (54.0 / win_log_h.max(1.0)).clamp(0.19, 0.55)
 }
 
+/// Dynamic top-banner hit-test limit supporting taller multi-line release-notes update cards
+/// (Issue #248) while keeping standard 54px pills identical to `banner_hit_ry_limit`.
+pub(crate) fn banner_hit_ry_limit_with_height(win_log_h: f64, banner_height_log: f64) -> f64 {
+    if banner_height_log <= 54.0 {
+        banner_hit_ry_limit(win_log_h)
+    } else {
+        (banner_height_log.clamp(54.0, 240.0) / win_log_h.max(1.0)).clamp(0.19, 0.90)
+    }
+}
+
+/// Logical vertical hit-test band from the top of the pet window (including any expanded
+/// `top_offset_log` bubble headroom apron) covering interactive headroom bubbles such as the
+/// one-time `#santa-hat-bubble` unlock speech bubble across normal, stacked, mini-scale, and
+/// Edge-Peek layouts.
+pub(crate) fn headroom_banner_hit_height_log(
+    top_offset_log: f64,
+    stage_log_h: f64,
+    peek_edge: &str,
+) -> f64 {
+    let top = top_offset_log.max(0.0);
+    let stage_h = stage_log_h.max(1.0);
+    let stage_band = if peek_edge == "left" || peek_edge == "right" {
+        58.0_f64.max(stage_h * 0.30)
+    } else {
+        58.0_f64.max(banner_hit_ry_limit(stage_h) * stage_h)
+    };
+    (top + stage_band).min(top + stage_h)
+}
+
 /// Shared Remote Desktop app detector for macOS (#40 parity with Windows RDP yield).
 #[cfg_attr(all(not(target_os = "macos"), not(test)), allow(dead_code))]
 pub(crate) fn macos_is_remote_desktop_app(bundle_id: &str, localized_name: &str) -> bool {
@@ -5930,6 +8214,52 @@ pub(crate) fn linux_is_remote_desktop_wm_class(wm_class: &str) -> bool {
         .any(|tok| RDP_CLASSES.iter().any(|&c| tok == c || tok.contains(c)))
 }
 
+/// Determines whether hover-peek transparency & temporary click-through should activate
+/// for the current hit-test tick (#211):
+/// - `"off"`: disabled.
+/// - `"ctrl"`: active while cursor is over the pet stage and `Ctrl` (macOS `Control`) is held;
+///   normal clicks/drags/right-click menu remain 100% intact when `Ctrl` is not held.
+/// - `"locked"`: active while cursor is over the pet stage if `click_through_locked` is enabled
+///   OR `Ctrl` is held.
+/// Holding `Alt`/`Option` (`alt_override`) or performing an active interaction always suppresses
+/// fade so users can reliably interact with or drag the pet.
+fn compute_hover_fade_active(
+    mode: &str,
+    inside_pet: bool,
+    click_through_locked: bool,
+    alt_override: bool,
+    ctrl_pressed: bool,
+    suppressed_by_interaction: bool,
+) -> bool {
+    if !inside_pet || alt_override || suppressed_by_interaction {
+        return false;
+    }
+    match mode {
+        "ctrl" => ctrl_pressed,
+        "locked" => ctrl_pressed || click_through_locked,
+        _ => false,
+    }
+}
+
+/// Decides whether Linux's static `cairo::Region` input shape should collapse to empty while
+/// `Ctrl` is held for hover-fade (#211): only collapse when cursor coordinates are unknown
+/// (pure Wayland without X11 pointer queries) or the cursor is near/over the pet stage, so
+/// pressing `Ctrl+C`/`Ctrl+S` in another app never churns GTK `input_shape_combine_region`.
+#[cfg(any(target_os = "linux", test))]
+fn should_linux_ctrl_click_through(
+    hover_fade_mode: &str,
+    cursor_unknown_or_near: bool,
+    alt_override: bool,
+    ctrl_pressed: bool,
+    suppressed_by_interaction: bool,
+) -> bool {
+    matches!(hover_fade_mode, "ctrl" | "locked")
+        && cursor_unknown_or_near
+        && ctrl_pressed
+        && !alt_override
+        && !suppressed_by_interaction
+}
+
 fn start_hit_test_loop(
     app: AppHandle,
     settings: Arc<Mutex<AppSettings>>,
@@ -5941,6 +8271,10 @@ fn start_hit_test_loop(
     let tail_picker_bounds = app.state::<AppState>().tail_picker_bounds.clone();
     let peek_edge_state = app.state::<AppState>().peek_edge.clone();
     let treat_active = app.state::<AppState>().treat_active.clone();
+    let fishing_active = app.state::<AppState>().fishing_active.clone();
+    let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
+    let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
+    let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
     std::thread::spawn(move || {
         #[cfg(not(target_os = "linux"))]
         let mut last_ignore: Option<bool> = None;
@@ -5949,6 +8283,8 @@ fn start_hit_test_loop(
         let mut last_inside_pet = false;
         let mut last_alt_override = false;
         let mut last_effective_locked = false;
+        let mut last_hover_fade = false;
+        let mut last_near_local_gaze = false;
         let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
         let mut sleep_ms: u64 = 25;
         #[cfg(windows)]
@@ -5956,19 +8292,15 @@ fn start_hit_test_loop(
         #[cfg(windows)]
         let mut last_drift_check = Instant::now() - Duration::from_secs(1);
         #[cfg(windows)]
-        let mut last_fg_hwnd: isize = 0;
+        let mut zorder_guard = WinZOrderGuardState::default();
         #[cfg(windows)]
         let mut last_topmost_check = Instant::now() - Duration::from_secs(1);
         #[cfg(windows)]
-        let mut last_enum_check = Instant::now() - Duration::from_secs(2);
+        let mut last_enum_check = Instant::now() - Duration::from_secs(4);
         #[cfg(windows)]
-        let mut fg_just_changed = false;
+        let mut last_topmost_reassert = Instant::now() - Duration::from_secs(35);
         #[cfg(windows)]
-        let mut fg_above_attempts: u8 = 0;
-        #[cfg(windows)]
-        let mut last_topmost_reassert = Instant::now() - Duration::from_secs(5);
-        #[cfg(windows)]
-        let mut yielded_notopmost = false;
+        let mut last_demote_at = Instant::now() - Duration::from_secs(5);
         #[cfg(windows)]
         let mut win_lbtn_was_down = false;
         #[cfg(windows)]
@@ -5984,22 +8316,38 @@ fn start_hit_test_loop(
         #[cfg(target_os = "macos")]
         let mut mac_lbtn_was_down = false;
         #[cfg(target_os = "macos")]
-        let mut mac_press_start: Option<(f64, f64)> = None;
+        let mut mac_press_start: Option<(f64, f64, Instant)> = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut last_near_window = false;
+        #[cfg(target_os = "linux")]
+        let mut linux_cursor_known = false;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut unix_last_rdp_check = Instant::now() - Duration::from_secs(5);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut unix_yielded_rdp = false;
         #[cfg(target_os = "linux")]
         let mut last_linux_region_spec: Option<linux_webview::LinuxInputRegionSpec> = None;
+        #[cfg(target_os = "linux")]
+        let mut last_linux_mon_sync = Instant::now() - Duration::from_secs(10);
+        // Cache the main `WebviewWindow` handle across loop iterations so macOS avoids
+        // cloning `tao::EventLoopProxy` (which locks and wakes the main `CFRunLoop`) 20–40×/sec (#161).
+        let mut cached_main_win: Option<tauri::WebviewWindow> = None;
 
         loop {
             std::thread::sleep(Duration::from_millis(sleep_ms));
+
+            if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+                break;
+            }
 
             if paused_guard.load(Ordering::Relaxed) {
                 #[cfg(windows)]
                 {
                     win_press_start = None;
                     win_lbtn_was_down = true;
+                    if win_needs_win7_ulw() {
+                        win7_layered::set_hover_fade(false);
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -6009,7 +8357,32 @@ fn start_hit_test_loop(
                 sleep_ms = 120;
                 continue;
             }
-            let Some(win) = app.get_webview_window("main") else {
+            #[cfg(windows)]
+            if input_hook::is_windows_display_sleeping() {
+                win_press_start = None;
+                win_lbtn_was_down = true;
+                if win_needs_win7_ulw() {
+                    win7_layered::set_hover_fade(false);
+                }
+                sleep_ms = 500;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if macos_window::is_display_sleeping() {
+                mac_press_start = None;
+                mac_lbtn_was_down = true;
+                sleep_ms = 500;
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if input_hook::is_linux_display_sleeping() {
+                sleep_ms = 500;
+                continue;
+            }
+            if cached_main_win.is_none() {
+                cached_main_win = app.get_webview_window("main");
+            }
+            let Some(win) = cached_main_win.as_ref() else {
                 #[cfg(windows)]
                 {
                     win_press_start = None;
@@ -6056,7 +8429,12 @@ fn start_hit_test_loop(
                 macos_window_geom_cache()
                     .lock()
                     .ok()
-                    .and_then(|g| g.get_fresh(Instant::now(), Duration::from_millis(400)))
+                    .and_then(|g| {
+                        g.get_fresh(
+                            Instant::now(),
+                            Duration::from_secs(MACOS_WINDOW_GEOM_CACHE_TTL_SECS),
+                        )
+                    })
             } else {
                 None
             };
@@ -6075,42 +8453,22 @@ fn start_hit_test_loop(
                         Some((snap.x, snap.y, snap.w.max(1) as f64, snap.h.max(1) as f64)),
                     )
                 } else {
-                    if !win.is_visible().unwrap_or(false) {
-                        mac_press_start = None;
-                        mac_lbtn_was_down = true;
-                        if let Ok(mut g) = macos_window_geom_cache().lock() {
-                            g.store_full(false, 1.0, 0, 0, 1, 1, Instant::now());
-                        }
+                    let Some((visible, sf, px, py, pw, ph)) =
+                        macos_window::query_main_window_geom(win)
+                    else {
                         sleep_ms = 120;
-                        continue;
-                    }
-                    let sf = win.scale_factor().unwrap_or(1.0);
-                    let Ok(pos) = win.outer_position() else {
-                        continue;
-                    };
-                    let Ok(size) = win.outer_size() else {
                         continue;
                     };
                     if let Ok(mut g) = macos_window_geom_cache().lock() {
-                        g.store_full(
-                            true,
-                            sf,
-                            pos.x,
-                            pos.y,
-                            size.width,
-                            size.height,
-                            Instant::now(),
-                        );
+                        g.store_full(visible, sf, px, py, pw, ph, Instant::now());
                     }
-                    (
-                        sf,
-                        Some((
-                            pos.x,
-                            pos.y,
-                            size.width.max(1) as f64,
-                            size.height.max(1) as f64,
-                        )),
-                    )
+                    if !visible {
+                        mac_press_start = None;
+                        mac_lbtn_was_down = true;
+                        sleep_ms = 120;
+                        continue;
+                    }
+                    (sf, Some((px, py, pw.max(1) as f64, ph.max(1) as f64)))
                 }
                 #[cfg(windows)]
                 {
@@ -6118,6 +8476,7 @@ fn start_hit_test_loop(
                         if !win7_layered::is_visible() {
                             win_press_start = None;
                             win_lbtn_was_down = true;
+                            win7_layered::set_hover_fade(false);
                             sleep_ms = 120;
                             continue;
                         }
@@ -6205,29 +8564,70 @@ fn start_hit_test_loop(
             // is frozen (XWayland/WSLg) or unavailable (pure Wayland).
             #[cfg(target_os = "linux")]
             {
-                if let Some((_, _, raw_w, raw_h)) = linux_window_client_rect(&win) {
+                if last_linux_mon_sync.elapsed() >= Duration::from_secs(2) {
+                    last_linux_mon_sync = Instant::now();
+                    if let Ok(mons) = win.available_monitors() {
+                        if !mons.is_empty() {
+                            input_hook::linux_hook::update_monitor_bounds(
+                                mons.into_iter()
+                                    .map(|m| {
+                                        let mp = m.position();
+                                        let ms = m.size();
+                                        (mp.x, mp.y, ms.width as i32, ms.height as i32)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                if let Some((_, _, raw_w, raw_h)) = linux_window_client_rect(win) {
                     let win_log_w = ((raw_w.max(1) as f64) / sf).round() as i32;
                     let win_log_h = ((raw_h.max(1) as f64) / sf).round() as i32;
-                    let (locked_l, layout_l, scale_l, is_2d_stage_l) = {
+                    let (locked_l, hover_fade_mode_l, layout_l, scale_l, is_2d_stage_l) = {
                         let s = settings.lock().unwrap();
                         let layout: &'static str = match s.keyboard_layout.as_str() {
                             "108" => "108",
                             "98" => "98",
                             _ => "65",
                         };
-                        let use_2d = s.render_mode == "2d" || s.cat_breed == "dafeiyu";
+                        let hf_mode: &'static str = match s.hover_fade_mode.as_str() {
+                            "ctrl" => "ctrl",
+                            "locked" => "locked",
+                            _ => "off",
+                        };
+                        let use_2d =
+                            cats::is_illustrated_breed(&s.cat_breed)
+                                || (s.render_mode == "2d" && s.cat_breed != "naiwa");
                         (
                             s.click_through_locked,
+                            hf_mode,
                             layout,
                             s.scale.clamp(0.20, 1.50),
                             use_2d,
                         )
                     };
-                    let effective_locked_l = locked_l && !input_hook::is_alt_pressed();
+                    let alt_override_l = input_hook::is_alt_pressed();
+                    let effective_locked_l = locked_l && !alt_override_l;
                     let is_drag_l = dragging.load(Ordering::Relaxed);
+                    let is_menu_l =
+                        menu_open.load(Ordering::Relaxed) || wardrobe_open.load(Ordering::Relaxed);
                     let is_banner_l = update_banner_open.load(Ordering::Relaxed);
+                    let is_headroom_banner_l = headroom_banner_open.load(Ordering::Relaxed);
                     let is_treat_l = treat_active.load(Ordering::Relaxed);
+                    let is_fishing_l = fishing_active.load(Ordering::Relaxed);
                     let picker_l = *tail_picker_bounds.lock().unwrap();
+                    let ctrl_click_through_l = should_linux_ctrl_click_through(
+                        hover_fade_mode_l,
+                        !linux_cursor_known || last_near_window || last_inside_pet || last_hover_fade,
+                        alt_override_l,
+                        input_hook::is_ctrl_pressed(),
+                        is_drag_l
+                            || is_menu_l
+                            || is_banner_l
+                            || is_treat_l
+                            || is_fishing_l
+                            || picker_l.is_some(),
+                    );
                     let peek_l: &'static str = peek_edge_state
                         .lock()
                         .map(|g| match g.as_str() {
@@ -6251,11 +8651,25 @@ fn start_hit_test_loop(
                         .round()
                         .clamp(0.0, f64::from((win_log_w - 1).max(0)))
                         as i32;
-                    let right_offset_log = ins_log
+                    let ins_phys = bubble_headroom::sanitize_insets_for_window(
+                        bubble_headroom::insets_phys(&app),
+                        f64::from(raw_w.max(1)),
+                        f64::from(raw_h.max(1)),
+                    );
+                    let base_stage_phys_w =
+                        (f64::from(raw_w.max(1)) - f64::from(ins_phys.left + ins_phys.right))
+                            .max(1.0);
+                    let hit_stage_phys_w = handover_stage::hit_width(&app, sf, base_stage_phys_w);
+                    let handover_right_log = ((base_stage_phys_w - hit_stage_phys_w) / sf)
+                        .round()
+                        .max(0.0) as i32;
+                    let bubble_right_log = ins_log
                         .right
                         .round()
                         .clamp(0.0, f64::from((win_log_w - 1 - left_offset_log).max(0)))
                         as i32;
+                    let right_offset_log = (bubble_right_log + handover_right_log)
+                        .clamp(0, (win_log_w - 1 - left_offset_log).max(0));
                     let stage_log_w = (win_log_w - left_offset_log - right_offset_log).max(1);
                     let stage_log_h = (win_log_h - top_offset_log).max(1);
                     let shift_rect = |r: (i32, i32, i32, i32)| {
@@ -6283,12 +8697,16 @@ fn start_hit_test_loop(
                     let spec = linux_webview::LinuxInputRegionSpec {
                         win_log_w,
                         win_log_h,
-                        full_capture: is_drag_l || is_treat_l,
-                        locked: effective_locked_l && !is_treat_l,
+                        full_capture: is_drag_l || is_treat_l || is_fishing_l,
+                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l),
                         layout: layout_l,
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
                         banner_open: is_banner_l,
+                        banner_height_log: update_banner_height_log
+                            .load(Ordering::Relaxed)
+                            .clamp(54, 240) as u16,
+                        headroom_banner_open: is_headroom_banner_l,
                         top_offset_log,
                         left_offset_log,
                         right_offset_log,
@@ -6308,8 +8726,39 @@ fn start_hit_test_loop(
                 }
             }
 
-            let Some((cx, cy)) = get_cursor_pos(sf) else {
-                continue;
+            #[cfg(target_os = "macos")]
+            let (mac_idle_skip_poll, mac_idle_sleep_ms) = {
+                let active_interaction = mac_press_start.is_some()
+                    || mac_lbtn_was_down
+                    || dragging.load(Ordering::Acquire)
+                    || MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+                    || menu_open.load(Ordering::Relaxed)
+                    || wardrobe_open.load(Ordering::Relaxed)
+                    || update_banner_open.load(Ordering::Relaxed)
+                    || headroom_banner_open.load(Ordering::Relaxed)
+                    || treat_active.load(Ordering::Relaxed)
+                    || fishing_active.load(Ordering::Relaxed)
+                    || input_hook::is_alt_pressed()
+                    || last_hover_fade
+                    || tail_picker_bounds.lock().map(|g| g.is_some()).unwrap_or(false);
+                let idle_secs = input_hook::macos_hook::seconds_since_last_input();
+                macos_hit_test_idle_plan(
+                    idle_secs,
+                    last_cursor.0 != i32::MIN,
+                    last_near_window,
+                    active_interaction,
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (mac_idle_skip_poll, mac_idle_sleep_ms) = (false, 0u64);
+
+            let (cx, cy) = if mac_idle_skip_poll {
+                last_cursor
+            } else {
+                let Some(pos) = get_cursor_pos(sf) else {
+                    continue;
+                };
+                pos
             };
 
             let (win_x, win_y, w, h) = if let Some(rect) = cached_win_rect {
@@ -6317,7 +8766,7 @@ fn start_hit_test_loop(
             } else {
                 #[cfg(target_os = "linux")]
                 {
-                    let Some((lx, ly, lw, lh)) = linux_window_client_rect(&win) else {
+                    let Some((lx, ly, lw, lh)) = linux_window_client_rect(win) else {
                         continue;
                     };
                     (lx, ly, lw.max(1) as f64, lh.max(1) as f64)
@@ -6335,6 +8784,7 @@ fn start_hit_test_loop(
             };
             // The transparent handover stage and top/left/right bubble headroom aprons must not
             // stretch the original hit silhouettes or capture desktop clicks above/beside the cat.
+            let full_win_w = w;
             let ins = bubble_headroom::sanitize_insets_for_window(
                 bubble_headroom::insets_phys(&app),
                 w,
@@ -6351,21 +8801,39 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage) = {
+            let (
+                locked,
+                hover_fade_mode,
+                always_on_top,
+                yield_on_fullscreen,
+                layout_str,
+                cur_scale,
+                is_2d_stage,
+                eye_gaze_is_window,
+            ) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
                     "98" => "98",
                     _ => "65",
                 };
-                let use_2d = is_win7_ulw || s.render_mode == "2d" || cats::is_illustrated_breed(&s.cat_breed);
+                let hf_mode: &'static str = match s.hover_fade_mode.as_str() {
+                    "ctrl" => "ctrl",
+                    "locked" => "locked",
+                    _ => "off",
+                };
+                let use_2d = is_win7_ulw
+                    || cats::is_illustrated_breed(&s.cat_breed)
+                    || (s.render_mode == "2d" && s.cat_breed != "naiwa");
                 (
                     s.click_through_locked,
+                    hf_mode,
                     s.always_on_top,
                     s.yield_on_fullscreen,
                     layout,
                     s.scale.clamp(0.20, 1.50),
                     use_2d,
+                    s.eye_gaze_mode == "window",
                 )
             };
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -6373,7 +8841,8 @@ fn start_hit_test_loop(
             #[cfg(target_os = "macos")]
             let _ = yield_on_fullscreen;
 
-            let is_menu = menu_open.load(Ordering::Relaxed);
+            let is_menu =
+                menu_open.load(Ordering::Relaxed) || wardrobe_open.load(Ordering::Relaxed);
             let picker_bounds = *tail_picker_bounds.lock().unwrap();
             #[cfg(windows)]
             let is_drag =
@@ -6383,69 +8852,104 @@ fn start_hit_test_loop(
                 dragging.load(Ordering::Acquire) || MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire);
             #[cfg(all(not(windows), not(target_os = "macos")))]
             let is_drag = dragging.load(Ordering::Relaxed);
-            #[cfg(not(target_os = "linux"))]
             let is_banner = update_banner_open.load(Ordering::Relaxed);
-            #[cfg(not(target_os = "linux"))]
+            let is_headroom_banner = headroom_banner_open.load(Ordering::Relaxed);
             let is_treat = treat_active.load(Ordering::Relaxed);
+            let is_fishing = fishing_active.load(Ordering::Relaxed);
 
-            // Continuous ADR-0096-style Windows Z-order guard with #40 yield support:
-            // - Yields below fullscreen Remote Desktop (`mstsc.exe`, etc.), visible Windows 10/11
-            //   system flyouts (Calendar, Notification Center, Quick Settings), and overlapping
-            //   topmost notification toasts (e.g. Telegram) without hiding the pet.
-            // - Restores `HWND_TOPMOST` promptly once the Remote Desktop / flyout / toast closes.
-            // - Keeps borderless/FSO games underneath when no yield blocker is active.
+            // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
+            // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
+            //   (`QUNS_RUNNING_D3D_FULL_SCREEN`) on the same monitor so repeated `HWND_TOPMOST`
+            //   battles never break exclusive swapchains or trigger stutter / DXGI device-lost crashes.
+            // - Yields below fullscreen Remote Desktop (`mstsc.exe`, etc.), fullscreen apps (when
+            //   `yield_on_fullscreen` is enabled), visible Windows 10/11 system flyouts, and
+            //   overlapping topmost notification toasts without hiding the pet.
+            // - Restores `HWND_TOPMOST` promptly once the exclusive game / Remote Desktop / flyout closes.
+            // - Throttles `EnumWindows` and strictly caps per-HWND `SetWindowPos(HWND_TOPMOST)`
+            //   retries during active borderless games / heavy GPU apps to prevent Z-order fighting.
             #[cfg(windows)]
             if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
                 let fg_raw = win_foreground_hwnd();
                 let fg_id = fg_raw as isize;
-                if fg_id != last_fg_hwnd {
-                    last_fg_hwnd = fg_id;
-                    fg_above_attempts = 0;
-                    fg_just_changed = true;
-                }
-                let need_check =
-                    fg_just_changed || last_topmost_check.elapsed() >= Duration::from_millis(200);
+                zorder_guard.on_foreground_observed(fg_id);
+                let heavy_gpu_now = game_detect::is_heavy_gpu_app_active();
+                let need_check = zorder_guard
+                    .should_run_guard_tick(last_topmost_check.elapsed(), heavy_gpu_now);
                 if need_check {
-                    let heavy_gpu_now = game_detect::is_heavy_gpu_app_active();
-                    let yield_check_gap = if heavy_gpu_now {
-                        Duration::from_millis(1200)
-                    } else {
-                        Duration::from_millis(900)
-                    };
-                    let run_enum = fg_just_changed
-                        || (fg_above_attempts > 0 && fg_above_attempts < 3)
-                        || yielded_notopmost
-                        || last_enum_check.elapsed() >= yield_check_gap;
-                    fg_just_changed = false;
                     last_topmost_check = Instant::now();
                     if let Some(our_hwnd) = win_our_hwnd_opt {
                         if !win_is_iconic(our_hwnd) {
-                            let yield_res = if run_enum {
-                                last_enum_check = Instant::now();
-                                win_detect_yield_action(
-                                    our_hwnd,
-                                    fg_raw,
-                                    yield_on_fullscreen,
-                                    heavy_gpu_now,
-                                )
-                            } else {
-                                WinYieldScanResult {
-                                    action: WinYieldAction::None,
+                            let fg_check =
+                                win_detect_fg_yield_action(our_hwnd, fg_raw, yield_on_fullscreen);
+                            let fg_yield_active = fg_check.decision != WinFgYieldDecision::None;
+                            let our_is_topmost = win_is_topmost(our_hwnd);
+                            let lost_topmost = !zorder_guard.yielded_notopmost && !our_is_topmost;
+                            let run_enum = zorder_guard.should_run_enum_scan(
+                                heavy_gpu_now,
+                                fg_yield_active,
+                                lost_topmost,
+                                last_enum_check.elapsed(),
+                                last_topmost_reassert.elapsed(),
+                            );
+                            zorder_guard.fg_just_changed = false;
+
+                            let yield_res = match fg_check.decision {
+                                WinFgYieldDecision::DemoteD3dExclusive => WinYieldScanResult {
+                                    action: WinYieldAction::DemoteBehind {
+                                        target: fg_id,
+                                        from_fg: true,
+                                        is_d3d_exclusive: true,
+                                    },
                                     fg_above_our: false,
+                                },
+                                WinFgYieldDecision::DemoteFullscreenOrRdp => WinYieldScanResult {
+                                    action: WinYieldAction::DemoteBehind {
+                                        target: fg_id,
+                                        from_fg: true,
+                                        is_d3d_exclusive: false,
+                                    },
+                                    fg_above_our: false,
+                                },
+                                WinFgYieldDecision::None => {
+                                    if run_enum {
+                                        last_enum_check = Instant::now();
+                                        win_scan_yield_windows(
+                                            our_hwnd,
+                                            fg_raw,
+                                            &fg_check,
+                                            heavy_gpu_now,
+                                        )
+                                    } else {
+                                        WinYieldScanResult {
+                                            action: WinYieldAction::None,
+                                            fg_above_our: false,
+                                        }
+                                    }
                                 }
                             };
 
                             match yield_res.action {
-                                WinYieldAction::DemoteBehind(target_raw) => {
-                                    fg_above_attempts = 0;
-                                    let needs_demote = !yielded_notopmost
-                                        || win_is_topmost(our_hwnd)
-                                        || win_window_is_above(
-                                            our_hwnd,
-                                            target_raw as windows_sys::Win32::Foundation::HWND,
-                                        );
+                                WinYieldAction::DemoteBehind {
+                                    target: target_raw,
+                                    from_fg,
+                                    is_d3d_exclusive,
+                                } => {
+                                    zorder_guard.reassert_attempts = 0;
+                                    zorder_guard.pending_verify = false;
+                                    let needs_demote = should_issue_demote(
+                                        zorder_guard.yielded_notopmost,
+                                        zorder_guard.yielded_target_hwnd,
+                                        target_raw,
+                                        our_is_topmost,
+                                        is_d3d_exclusive,
+                                        last_demote_at.elapsed(),
+                                    );
+                                    zorder_guard.yielded_notopmost = true;
+                                    zorder_guard.yielded_by_fg = from_fg;
+                                    zorder_guard.yielded_d3d_exclusive = is_d3d_exclusive;
+                                    zorder_guard.yielded_target_hwnd = target_raw;
                                     if needs_demote {
-                                        yielded_notopmost = true;
+                                        last_demote_at = Instant::now();
                                         if is_win7_ulw {
                                             win7_layered::set_always_on_top(false);
                                             win_place_below_hwnd(
@@ -6473,7 +8977,10 @@ fn start_hit_test_loop(
                                     }
                                 }
                                 WinYieldAction::PlaceBelowTopmost(target_raw) => {
-                                    fg_above_attempts = 0;
+                                    zorder_guard.pending_verify = false;
+                                    if !heavy_gpu_now {
+                                        zorder_guard.reassert_attempts = 0;
+                                    }
                                     if is_win7_ulw {
                                         win_place_below_hwnd(
                                             our_hwnd,
@@ -6499,11 +9006,15 @@ fn start_hit_test_loop(
                                     }
                                 }
                                 WinYieldAction::HoldBelow => {
-                                    fg_above_attempts = 0;
+                                    zorder_guard.pending_verify = false;
+                                    if !heavy_gpu_now {
+                                        zorder_guard.reassert_attempts = 0;
+                                    }
                                 }
                                 WinYieldAction::None => {
-                                    if yielded_notopmost && run_enum {
-                                        yielded_notopmost = false;
+                                    if zorder_guard.yielded_notopmost && run_enum {
+                                        zorder_guard.clear_yield();
+                                        zorder_guard.reassert_attempts = 0;
                                         if is_win7_ulw {
                                             win7_layered::set_always_on_top(true);
                                         } else {
@@ -6519,106 +9030,98 @@ fn start_hit_test_loop(
                                             });
                                         }
                                         last_topmost_reassert = Instant::now();
-                                    } else if !yielded_notopmost {
-                                        let lost_topmost = !win_is_topmost(our_hwnd);
+                                    } else if !zorder_guard.yielded_notopmost {
                                         let fg_above =
                                             !lost_topmost && run_enum && yield_res.fg_above_our;
 
                                         if !lost_topmost && !fg_above {
                                             if run_enum {
-                                                fg_above_attempts = 0;
+                                                zorder_guard.on_enum_clean_topmost(
+                                                    heavy_gpu_now,
+                                                    last_topmost_reassert.elapsed(),
+                                                );
                                             }
-                                        } else if lost_topmost {
-                                            if last_topmost_reassert.elapsed()
-                                                >= Duration::from_millis(250)
-                                            {
-                                                if is_win7_ulw {
-                                                    win7_layered::reassert_topmost();
-                                                } else {
-                                                    let app_for_top = app.clone();
-                                                    let _ = app.run_on_main_thread(move || {
-                                                        if let Some(w) =
-                                                            app_for_top.get_webview_window("main")
-                                                        {
-                                                            if w.is_visible().unwrap_or(false) {
-                                                                win_gentle_reassert_topmost(&w);
-                                                            }
+                                        } else if run_enum
+                                            && zorder_guard.can_reassert_now(
+                                                lost_topmost,
+                                                heavy_gpu_now,
+                                                last_topmost_reassert.elapsed(),
+                                            )
+                                        {
+                                            if is_win7_ulw {
+                                                win7_layered::reassert_topmost();
+                                            } else {
+                                                let app_for_top = app.clone();
+                                                let _ = app.run_on_main_thread(move || {
+                                                    if let Some(w) =
+                                                        app_for_top.get_webview_window("main")
+                                                    {
+                                                        if w.is_visible().unwrap_or(false) {
+                                                            win_gentle_reassert_topmost(&w);
                                                         }
-                                                    });
-                                                }
-                                                last_topmost_reassert = Instant::now();
+                                                    }
+                                                });
                                             }
-                                        } else if fg_above_attempts < 3 {
-                                            let cooldown = match fg_above_attempts {
-                                                0 => Duration::from_millis(0),
-                                                1 => Duration::from_millis(350),
-                                                _ => Duration::from_millis(900),
-                                            };
-                                            if last_topmost_reassert.elapsed() >= cooldown {
-                                                if is_win7_ulw {
-                                                    win7_layered::reassert_topmost();
-                                                } else {
-                                                    let app_for_top = app.clone();
-                                                    let _ = app.run_on_main_thread(move || {
-                                                        if let Some(w) =
-                                                            app_for_top.get_webview_window("main")
-                                                        {
-                                                            if w.is_visible().unwrap_or(false) {
-                                                                win_gentle_reassert_topmost(&w);
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                                last_topmost_reassert = Instant::now();
-                                                fg_above_attempts =
-                                                    fg_above_attempts.saturating_add(1);
-                                            }
+                                            last_topmost_reassert = Instant::now();
+                                            zorder_guard.record_reassert(heavy_gpu_now);
+                                        } else if run_enum
+                                            && zorder_guard.reassert_attempts
+                                                >= WinZOrderGuardState::max_reassert_attempts(
+                                                    heavy_gpu_now,
+                                                )
+                                        {
+                                            zorder_guard.pending_verify = false;
                                         }
                                     }
                                 }
                             }
+                        } else {
+                            zorder_guard.fg_just_changed = false;
                         }
+                    } else {
+                        zorder_guard.fg_just_changed = false;
                     }
                 }
             } else {
-                fg_just_changed = false;
-                fg_above_attempts = 0;
-                if !always_on_top {
-                    yielded_notopmost = false;
-                }
+                zorder_guard.on_guard_suspended(always_on_top);
             }
-            // Cross-platform #40 Remote Desktop yield for macOS: temporarily drop from
-            // `NSStatusWindowLevel` to `NSNormalWindowLevel` while a Remote Desktop client is
-            // frontmost so KuroCat never obscures the remote session, then restore promptly.
+            // Cross-platform #40 Remote Desktop & exclusive/fullscreen Metal game yield for macOS:
+            // temporarily drop from `NSStatusWindowLevel` to `NSNormalWindowLevel` while a Remote
+            // Desktop client or fullscreen game is frontmost, then restore promptly.
             #[cfg(target_os = "macos")]
             if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
                 if unix_last_rdp_check.elapsed() >= Duration::from_millis(450) {
                     unix_last_rdp_check = Instant::now();
-                    let rdp_active = macos_window::frontmost_is_remote_desktop();
-                    if rdp_active != unix_yielded_rdp {
-                        unix_yielded_rdp = rdp_active;
-                        macos_window::set_yielded_below_remote_desktop(&win, rdp_active);
+                    let should_yield = macos_window::frontmost_is_remote_desktop()
+                        || macos_window::frontmost_is_fullscreen_game();
+                    if should_yield != unix_yielded_rdp {
+                        unix_yielded_rdp = should_yield;
+                        macos_window::set_yielded_below_remote_desktop(win, should_yield);
                     }
                 }
-            } else if !always_on_top {
+            } else if !always_on_top && unix_yielded_rdp {
                 unix_yielded_rdp = false;
+                macos_window::set_yielded_below_remote_desktop(win, false);
             }
-            // Cross-platform #40 Remote Desktop yield for Linux X11: yield beneath fullscreen
-            // Remote Desktop sessions (`remmina`, `xfreerdp`, `rustdesk`, `todesk`, etc.).
+            // Cross-platform #40 Remote Desktop & fullscreen game yield for Linux X11: yield
+            // beneath fullscreen Remote Desktop sessions, active fullscreen games (enabling
+            // compositor unredirect / direct scanout), or any fullscreen app when opted in.
             #[cfg(target_os = "linux")]
             if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
                 if unix_last_rdp_check.elapsed() >= Duration::from_millis(450) {
                     unix_last_rdp_check = Instant::now();
-                    let rdp_fullscreen = input_hook::linux_hook::query_active_window_fullscreen_wm_class()
+                    let should_yield = input_hook::linux_hook::query_active_window_fullscreen_wm_class()
                         .is_some_and(|(cls, fs)| {
-                            fs && (yield_on_fullscreen || linux_is_remote_desktop_wm_class(&cls))
+                            fs && (yield_on_fullscreen
+                                || linux_is_remote_desktop_wm_class(&cls)
+                                || game_detect::is_game_active())
                         });
-                    if rdp_fullscreen != unix_yielded_rdp {
-                        unix_yielded_rdp = rdp_fullscreen;
+                    if should_yield != unix_yielded_rdp {
+                        unix_yielded_rdp = should_yield;
                         let app_for_top = app.clone();
                         let _ = app.run_on_main_thread(move || {
                             if let Some(w) = app_for_top.get_webview_window("main") {
-                                let _ = w.set_always_on_top(!rdp_fullscreen);
+                                let _ = w.set_always_on_top(!should_yield);
                             }
                         });
                     }
@@ -6637,10 +9140,10 @@ fn start_hit_test_loop(
             let win_log_w = (w / sf).max(1.0);
             let win_log_h = (h / sf).max(1.0);
             let (pet_rx, pet_ry) = if is_2d_stage {
-            let pet_w_frac = ((bw * cur_scale) / win_log_w).clamp(0.05, 1.0);
-            let pet_h_frac = ((bh * cur_scale) / win_log_h).clamp(0.05, 1.0);
-            let pet_x0 = 1.0 - pet_w_frac;
-            let pet_y0 = 1.0 - pet_h_frac;
+                let pet_w_frac = ((bw * cur_scale) / win_log_w).clamp(0.05, 1.0);
+                let pet_h_frac = ((bh * cur_scale) / win_log_h).clamp(0.05, 1.0);
+                let pet_x0 = 1.0 - pet_w_frac;
+                let pet_y0 = 1.0 - pet_h_frac;
                 ((rx - pet_x0) / pet_w_frac, (ry - pet_y0) / pet_h_frac)
             } else {
                 (rx, ry)
@@ -6651,6 +9154,50 @@ fn start_hit_test_loop(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "none".to_string());
+            let inside_pet_area = if cur_peek == "left" || cur_peek == "right" {
+                inside
+            } else {
+                inside_pet
+            };
+            let ctrl_pressed = if hover_fade_mode != "off" {
+                input_hook::is_ctrl_pressed()
+            } else {
+                false
+            };
+            #[cfg(windows)]
+            let pointer_press_armed = win_press_start.is_some();
+            #[cfg(target_os = "macos")]
+            let pointer_press_armed = mac_press_start.is_some();
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            let pointer_press_armed = false;
+            let over_headroom_banner = is_headroom_banner
+                && cx >= win_x
+                && cx <= win_x + (full_win_w as i32)
+                && cy >= win_y
+                && (cy - win_y) as f64
+                    <= headroom_banner_hit_height_log(
+                        f64::from(ins.top) / sf.max(0.1),
+                        win_log_h,
+                        &cur_peek,
+                    ) * sf;
+
+            let hover_fade_suppressed = is_drag
+                || pointer_press_armed
+                || is_menu
+                || is_banner
+                || over_headroom_banner
+                || is_treat
+                || is_fishing
+                || picker_bounds.is_some();
+            let hover_fade_active = compute_hover_fade_active(
+                hover_fade_mode,
+                inside_pet_area,
+                locked,
+                alt_override,
+                ctrl_pressed,
+                hover_fade_suppressed,
+            );
+
             let (over_interactive, raw_over_cat) = if cur_peek == "left" || cur_peek == "right" {
                 if inside {
                     is_over_interactive_silhouette(rx, ry, layout_str, &cur_peek)
@@ -6664,17 +9211,30 @@ fn start_hit_test_loop(
             };
             #[cfg(target_os = "linux")]
             let _ = over_interactive;
-            // While click-through is locked (and Alt is not held), suppress petting hover so users
-            // aren't misled by squinting eyes when the cat is intentionally click-through.
-            let over_cat = if effective_locked { false } else { raw_over_cat };
+            // While click-through is locked (and Alt is not held) or hover-peek fade is active,
+            // suppress petting hover so users aren't misled by squinting eyes during pass-through.
+            let over_cat = if effective_locked || hover_fade_active {
+                false
+            } else {
+                raw_over_cat
+            };
 
             #[cfg(windows)]
             if is_win7_ulw {
                 win7_layered::set_over_cat(over_cat);
+                win7_layered::set_hover_fade(hover_fade_active);
             }
 
             #[cfg(not(target_os = "linux"))]
-            let over_banner = is_banner && inside && ry <= banner_hit_ry_limit(win_log_h);
+            let over_banner = is_banner
+                && cx >= win_x
+                && cx <= win_x + (full_win_w as i32)
+                && ry >= 0.0
+                && ry
+                    <= banner_hit_ry_limit_with_height(
+                        win_log_h,
+                        f64::from(update_banner_height_log.load(Ordering::Relaxed)),
+                    );
             // The picker lives inside the pet window, unlike the separate side menu.
             #[cfg(not(target_os = "linux"))]
             let over_tail_picker =
@@ -6695,9 +9255,12 @@ fn start_hit_test_loop(
                 if is_drag
                     || is_win7_ulw
                     || effective_locked
+                    || hover_fade_active
                     || is_menu
                     || is_banner
+                    || over_headroom_banner
                     || is_treat
+                    || is_fishing
                     || picker_bounds.is_some()
                 {
                     win_press_start = None;
@@ -6746,7 +9309,8 @@ fn start_hit_test_loop(
                             if dist < 6.0 {
                                 let client_x = (px - win_x) as f64 / sf.max(0.1);
                                 let client_y = (py - win_y) as f64 / sf.max(0.1);
-                                let _ = app.emit(
+                                let _ = app.emit_to(
+                                    "main",
                                     "kuro-native-tap",
                                     serde_json::json!({
                                         "clientX": client_x,
@@ -6763,10 +9327,20 @@ fn start_hit_test_loop(
             #[cfg(not(windows))]
             let win_drag_armed = false;
 
+            // On Win7 ULW, `#update-toast` and `#santa-hat-bubble` live on the separate clipped
+            // `main_hwnd` overlay window (always non-click-through and kept above `ulw_hwnd`),
+            // so `ulw_hwnd` must keep `WS_EX_TRANSPARENT` while click-through lock is active
+            // instead of eating desktop clicks in the top strip outside the bubble rect.
             #[cfg(not(target_os = "linux"))]
-            let should_ignore = if is_drag || win_drag_armed || over_banner || over_tail_picker || is_treat {
+            let should_ignore = if is_drag
+                || win_drag_armed
+                || (!is_win7_ulw && (over_banner || over_headroom_banner))
+                || over_tail_picker
+                || is_treat
+                || is_fishing
+            {
                 false
-            } else if effective_locked {
+            } else if effective_locked || hover_fade_active {
                 true
             } else if is_win7_ulw {
                 false
@@ -6808,7 +9382,7 @@ fn start_hit_test_loop(
                                 if is_win7_ulw {
                                     win7_layered::set_click_through(should_ignore);
                                 } else {
-                                    win_force_click_through(&win, should_ignore);
+                                    win_force_click_through(win, should_ignore);
                                     let _ = win.set_ignore_cursor_events(should_ignore);
                                 }
                                 drift_ticks = 0;
@@ -6820,24 +9394,35 @@ fn start_hit_test_loop(
                 }
             }
 
-            // macOS unfocused first-click drag fallback (#59):
-            // Under ActivationPolicy::Accessory + focus:false, WKWebView may swallow or delay the
-            // first left-mouse press when another app is active (`acceptsFirstMouse`). Detect a
-            // left-button drag gesture >= 4pt over the interactive pet silhouette directly via
-            // CoreGraphics and launch the native drag loop without waiting on WebKit.
+            // macOS unfocused first-click drag & quick-tap fallback (#59, non-focusable main parity):
+            // Under ActivationPolicy::Accessory + set_focusable(false), WKWebView may swallow or
+            // delay the first left-mouse press when another app is active. Detect drags (>= 4pt)
+            // and quick taps (< 6pt, <= 320ms) directly via CoreGraphics after confirming the press
+            // landed on KuroCat's own window (`point_belongs_to_pet`), matching Windows parity.
             #[cfg(target_os = "macos")]
-            {
+            if !mac_idle_skip_poll {
                 let lbtn = input_hook::macos_hook::is_left_mouse_down();
-                if is_drag || effective_locked || is_menu || is_banner || is_treat || picker_bounds.is_some() {
+                if is_drag
+                    || effective_locked
+                    || hover_fade_active
+                    || is_menu
+                    || is_banner
+                    || over_headroom_banner
+                    || is_treat
+                    || is_fishing
+                    || picker_bounds.is_some()
+                {
                     mac_press_start = None;
                 } else if !mac_lbtn_was_down && lbtn {
                     mac_press_start = if over_interactive {
                         input_hook::macos_hook::cursor_pos_points()
+                            .filter(|&(px, py)| macos_window::point_belongs_to_pet(px, py))
+                            .map(|(px, py)| (px, py, Instant::now()))
                     } else {
                         None
                     };
                 } else if lbtn {
-                    if let Some((px, py)) = mac_press_start {
+                    if let Some((px, py, _pressed_at)) = mac_press_start {
                         if !dragging.load(Ordering::Acquire)
                             && !MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
                         {
@@ -6855,8 +9440,27 @@ fn start_hit_test_loop(
                             mac_press_start = None;
                         }
                     }
-                } else {
-                    mac_press_start = None;
+                } else if let Some((px, py, pressed_at)) = mac_press_start.take() {
+                    if !dragging.load(Ordering::Acquire)
+                        && !MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire)
+                        && pressed_at.elapsed() <= Duration::from_millis(320)
+                    {
+                        let (cur_x, cur_y) = input_hook::macos_hook::cursor_pos_points()
+                            .unwrap_or((px, py));
+                        if (cur_x - px).hypot(cur_y - py) < 6.0 {
+                            let inv_sf = 1.0 / sf.max(0.1);
+                            let client_x = px - (win_x as f64 * inv_sf);
+                            let client_y = py - (win_y as f64 * inv_sf);
+                            let _ = app.emit_to(
+                                "main",
+                                "kuro-native-tap",
+                                serde_json::json!({
+                                    "clientX": client_x,
+                                    "clientY": client_y,
+                                }),
+                            );
+                        }
+                    }
                 }
                 mac_lbtn_was_down = lbtn;
             }
@@ -6864,7 +9468,8 @@ fn start_hit_test_loop(
             let state_changed = over_cat != last_over_cat
                 || inside_pet != last_inside_pet
                 || alt_override != last_alt_override
-                || effective_locked != last_effective_locked;
+                || effective_locked != last_effective_locked
+                || hover_fade_active != last_hover_fade;
             let cursor_moved = last_cursor.0 == i32::MIN
                 || (cx - last_cursor.0).abs() > 1
                 || (cy - last_cursor.1).abs() > 1;
@@ -6876,28 +9481,77 @@ fn start_hit_test_loop(
             } else {
                 Duration::from_millis(45)
             };
+            let gap_elapsed = last_cursor_emit.elapsed() >= min_emit_gap;
+            let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95;
+            let has_recent_global_mouse = input_hook::has_recent_global_mouse_emit(1_500);
 
-            if state_changed || (cursor_moved && last_cursor_emit.elapsed() >= min_emit_gap) {
+            #[cfg(target_os = "linux")]
+            if cursor_moved
+                && gap_elapsed
+                && !input_hook::linux_hook::has_recent_motion_event(300)
+            {
+                input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
+            }
+
+            if should_emit_kuro_cursor(
+                state_changed,
+                cursor_moved,
+                gap_elapsed,
+                inside_pet,
+                last_inside_pet,
+                over_cat,
+                last_over_cat,
+                alt_override,
+                last_alt_override,
+                near_local_gaze,
+                last_near_local_gaze,
+                eye_gaze_is_window,
+                has_recent_global_mouse,
+            ) {
                 last_cursor = (cx, cy);
                 last_over_cat = over_cat;
                 last_inside_pet = inside_pet;
                 last_alt_override = alt_override;
                 last_effective_locked = effective_locked;
+                last_hover_fade = hover_fade_active;
+                last_near_local_gaze = near_local_gaze;
                 last_cursor_emit = Instant::now();
-                let _ = app.emit(
-                    "kuro-cursor",
-                    WindowCursorInfo {
-                        rel_x: pet_rx,
-                        rel_y: pet_ry,
-                        inside_window: inside_pet,
-                        over_cat,
-                        alt_override,
-                    },
-                );
+                let cursor_info = WindowCursorInfo {
+                    rel_x: pet_rx,
+                    rel_y: pet_ry,
+                    inside_window: inside_pet,
+                    over_cat,
+                    alt_override,
+                    hover_fade: hover_fade_active,
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    let dispatched = serde_json::to_string(&cursor_info)
+                        .ok()
+                        .is_some_and(|json| {
+                            macos_window::eval_main_json_dispatch("__kuroDispatchCursor", &json)
+                        });
+                    if !dispatched {
+                        let _ = app.emit_to("main", "kuro-cursor", cursor_info);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = app.emit_to("main", "kuro-cursor", cursor_info);
+                }
             }
 
-            // Adaptive polling interval: fast 25ms near/over pet window, low-overhead 50-80ms elsewhere!
+            // Adaptive polling interval: fast 25ms near/over pet window, low-overhead 50-80ms elsewhere,
+            // and 180-300ms idle backoff on macOS when cursor is away and input is quiet (#161).
             let near_window = rx >= -0.15 && rx <= 1.15 && ry >= -0.15 && ry <= 1.15;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                last_near_window = near_window;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_cursor_known = true;
+            }
             #[cfg(target_os = "macos")]
             let mac_drag_armed = mac_press_start.is_some();
             #[cfg(not(target_os = "macos"))]
@@ -6905,12 +9559,16 @@ fn start_hit_test_loop(
             sleep_ms = if mac_drag_armed || win_drag_armed {
                 12
             } else if near_window
+                || over_headroom_banner
                 || is_drag
                 || is_menu
                 || picker_bounds.is_some()
                 || alt_override
+                || hover_fade_active
             {
                 25
+            } else if mac_idle_skip_poll && mac_idle_sleep_ms > 0 {
+                mac_idle_sleep_ms
             } else if game_now {
                 80
             } else {
@@ -6921,7 +9579,7 @@ fn start_hit_test_loop(
 }
 
 #[cfg(windows)]
-fn win_needs_win7_ulw() -> bool {
+pub(crate) fn win_needs_win7_ulw() -> bool {
     use std::sync::OnceLock;
     static NEEDS_ULW: OnceLock<bool> = OnceLock::new();
     *NEEDS_ULW.get_or_init(|| {
@@ -7045,8 +9703,8 @@ fn win7_sync_overlay(window: tauri::WebviewWindow, rects: Vec<i32>, focus_menu: 
     {
         use windows_sys::Win32::Graphics::Gdi::{DeleteObject, SetWindowRgn};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_NOZORDER,
+            SetForegroundWindow, SetWindowPos, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER,
         };
         if !win_needs_win7_ulw() {
             return;
@@ -7083,6 +9741,14 @@ fn win7_sync_overlay(window: tauri::WebviewWindow, rects: Vec<i32>, focus_menu: 
             return;
         };
         win7_layered::set_overlay_active(true);
+        let app_handle = window.app_handle();
+        let on_top = app_handle
+            .state::<AppState>()
+            .settings
+            .lock()
+            .map(|s| s.always_on_top)
+            .unwrap_or(true);
+        let z_after = if on_top { HWND_TOPMOST } else { HWND_TOP };
         unsafe {
             if SetWindowRgn(main_hwnd, rgn, 1) == 0 {
                 DeleteObject(rgn as _);
@@ -7092,9 +9758,35 @@ fn win7_sync_overlay(window: tauri::WebviewWindow, rects: Vec<i32>, focus_menu: 
             } else {
                 SWP_NOSIZE | SWP_NOACTIVATE
             };
-            let _ = SetWindowPos(main_hwnd, HWND_TOPMOST, ux, uy, 0, 0, flags);
+            let _ = SetWindowPos(main_hwnd, z_after, ux, uy, 0, 0, flags);
             if focus_menu {
                 let _ = SetForegroundWindow(main_hwnd);
+            } else {
+                // Keep any open floating side panel ("menu" / "wardrobe") strictly above the
+                // clipped bubble/toast overlay without stealing focus from foreground apps.
+                let state = app_handle.state::<AppState>();
+                for (flag, label) in [
+                    (&state.menu_open, "menu"),
+                    (&state.wardrobe_open, "wardrobe"),
+                ] {
+                    if flag.load(Ordering::Acquire) {
+                        if let Some(panel) = app_handle.get_webview_window(label) {
+                            if panel.is_visible().unwrap_or(false) {
+                                if let Ok(phwnd) = panel.hwnd() {
+                                    let _ = SetWindowPos(
+                                        phwnd.0 as windows_sys::Win32::Foundation::HWND,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -7317,7 +10009,7 @@ fn win_start_single_instance_wake_listener(app: AppHandle) {
             }
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
-                set_pet_visible(&handle, true);
+                wake_and_recover_pet_window(&handle);
             });
         }
         unsafe {
@@ -7426,6 +10118,12 @@ fn acquire_single_instance_lock(wait_briefly: bool) -> bool {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
+        // Signal the already-running Unix/macOS instance to unhide and self-heal on screen (#104).
+        let wake_path = dir.join("kurocat.wake");
+        let _ = std::fs::write(
+            &wake_path,
+            format!("{}", std::process::id()),
+        );
         false
     }
     #[cfg(not(any(windows, unix)))]
@@ -7788,13 +10486,38 @@ pub fn run() {
     }
 
     let is_first_run = !config::config_path().exists();
+    updater::init_first_run_flag(is_first_run);
     let mut initial_settings = load_settings();
+    let mut initial_wardrobe = wardrobe::load_wardrobe_state();
+    let dropin_updated_settings =
+        wardrobe::ingest_dropin_packs(&mut initial_wardrobe, &mut initial_settings);
+    #[cfg(windows)]
+    if win_needs_win7_ulw() {
+        let is_win7_unsupported_breed = initial_settings.cat_breed == "naiwa"
+            || initial_wardrobe.imported_skins.iter().any(|s| {
+                s.id == initial_settings.cat_breed
+                    && (s.has_procedural_3d
+                        || s.has_glb_3d
+                        || matches!(
+                            s.character_kind.as_deref(),
+                            Some("procedural_3d") | Some("glb_3d")
+                        ))
+            });
+        if is_win7_unsupported_breed {
+            initial_settings.cat_breed = "black".to_string();
+            if !is_first_run {
+                save_settings(&initial_settings);
+            }
+        }
+    }
     if is_first_run && initial_settings.autostart {
         // Fresh install: enable standard (non-admin, zero-UAC) OS autostart by default and
         // persist settings.json immediately so turning it off later is always remembered.
         if set_windows_autostart(true).is_err() {
             initial_settings.autostart = false;
         }
+        save_settings(&initial_settings);
+    } else if dropin_updated_settings {
         save_settings(&initial_settings);
     }
     let settings_arc = Arc::new(Mutex::new(initial_settings.clone()));
@@ -7818,18 +10541,29 @@ pub fn run() {
         .manage(bubble_headroom::BubbleHeadroom::default())
         .manage(AppState {
             settings: settings_arc,
+            wardrobe: Arc::new(Mutex::new(initial_wardrobe)),
             menu_open,
+            wardrobe_open: Arc::new(AtomicBool::new(false)),
             menu_anchor_tray: Arc::new(AtomicBool::new(false)),
             tail_picker_bounds: Arc::new(Mutex::new(None)),
             menu_creating,
+            wardrobe_creating: Arc::new(AtomicBool::new(false)),
+            wardrobe_keep_open: Arc::new(AtomicBool::new(false)),
             live_creating: Arc::new(AtomicBool::new(false)),
             menu_close_gen: Arc::new(AtomicU64::new(0)),
+            wardrobe_close_gen: Arc::new(AtomicU64::new(0)),
             menu_opened_at,
+            wardrobe_opened_at: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
             menu_last_hidden_at: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
             dragging,
             mcp_enabled,
             update_banner_open,
+            update_banner_height_log: Arc::new(AtomicU32::new(54)),
+            headroom_banner_open: Arc::new(AtomicBool::new(false)),
             treat_active: Arc::new(AtomicBool::new(false)),
+            fishing_active: Arc::new(AtomicBool::new(false)),
+            fishing_snapshot: Mutex::new(progress::load_fishing_state()),
+            knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -7841,10 +10575,9 @@ pub fn run() {
             let _ = APP_HANDLE_FOR_SHUTDOWN.set(handle.clone());
             let s = settings_for_setup.lock().unwrap().clone();
 
-            #[cfg(target_os = "macos")]
-            {
-                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            }
+            // macOS `ActivationPolicy::Accessory` is applied on the built `App` BEFORE `app.run()`
+            // so `tao::AppState::launched()` configures `NSApp` prior to `"main"` window creation,
+            // avoiding the `Regular -> Accessory` Space-1 pinning race (#228).
 
             if let Some(win) = app.get_webview_window("main") {
                 let stage_handle = handle.clone();
@@ -7888,7 +10621,7 @@ pub fn run() {
                 let (win_w, win_h) = window_dimensions(&s.keyboard_layout, s.scale);
                 let _ = win.set_size(Size::Logical(LogicalSize::new(win_w, win_h)));
                 #[cfg(not(target_os = "macos"))]
-                let (target_x, target_y, sz) = {
+                let (mut target_x, mut target_y, mut sz) = {
                     let sz = win.outer_size().unwrap_or(tauri::PhysicalSize::new(420, 440));
                     let sf = win.scale_factor().unwrap_or(1.0);
                     let (x, y) = if let (Some(x), Some(y)) = (s.x, s.y) {
@@ -7898,24 +10631,170 @@ pub fn run() {
                     };
                     (x, y, sz)
                 };
-                #[cfg(all(not(windows), not(target_os = "macos")))]
-                let _ = sz;
 
                 #[cfg(windows)]
-                let (target_x, target_y, sz, anchored) = {
-                    match windows_display::initial_placement(&win, &s) {
-                        Some(target) => (target.position.x, target.position.y, target.size, true),
-                        None => (target_x, target_y, sz, false),
+                let anchored = {
+                    if let Some(target) = windows_display::initial_placement(&win, &s) {
+                        target_x = target.position.x;
+                        target_y = target.position.y;
+                        sz = target.size;
+                        true
+                    } else {
+                        // Guard saved free-placement coordinates against off-screen / unplugged
+                        // monitor / minimized (-32000) / Win7 parked (-16000) positions (#214).
+                        let mon_rects: Vec<(i32, i32, i32, i32)> = win
+                            .available_monitors()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|m| {
+                                let mp = m.position();
+                                let ms = m.size();
+                                (mp.x, mp.y, ms.width as i32, ms.height as i32)
+                            })
+                            .collect();
+                        let offscreen = is_sentinel_offscreen_pos(target_x, target_y)
+                            || (!mon_rects.is_empty()
+                                && !is_window_visible_on_monitors(
+                                    target_x,
+                                    target_y,
+                                    sz.width as i32,
+                                    sz.height as i32,
+                                    &mon_rects,
+                                ));
+                        if offscreen {
+                            eprintln!(
+                                "[kurocat] saved startup position ({}, {}) is off-screen; recovering to primary display (#214)",
+                                target_x, target_y
+                            );
+                            let recovered = if let Some(target) =
+                                windows_display::default_primary_placement(&win, &s)
+                            {
+                                target_x = target.position.x;
+                                target_y = target.position.y;
+                                sz = target.size;
+                                true
+                            } else {
+                                let sf = win.scale_factor().unwrap_or(1.0);
+                                let (rx, ry) = default_bottom_right_position(
+                                    sz.width as i32,
+                                    sz.height as i32,
+                                    sf,
+                                );
+                                target_x = rx;
+                                target_y = ry;
+                                false
+                            };
+                            if let Ok(mut guard) = settings_for_setup.lock() {
+                                guard.x = Some(target_x);
+                                guard.y = Some(target_y);
+                                save_settings(&guard);
+                            }
+                            recovered
+                        } else {
+                            false
+                        }
                     }
                 };
 
-                #[cfg(windows)]
+                #[cfg(all(not(windows), not(target_os = "macos")))]
                 {
-                    win_apply_webview_low_memory(&win);
-                    std::thread::spawn(|| {
-                        std::thread::sleep(Duration::from_secs(18));
-                        win_trim_process_tree_working_set(true);
-                    });
+                    let mon_rects: Vec<(i32, i32, i32, i32)> = win
+                        .available_monitors()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            (mp.x, mp.y, ms.width as i32, ms.height as i32)
+                        })
+                        .collect();
+                    let offscreen = is_sentinel_offscreen_pos(target_x, target_y)
+                        || (!mon_rects.is_empty()
+                            && !is_window_visible_on_monitors(
+                                target_x,
+                                target_y,
+                                sz.width as i32,
+                                sz.height as i32,
+                                &mon_rects,
+                            ));
+                    if offscreen {
+                        let sf = win.scale_factor().unwrap_or(1.0);
+                        let (rx, ry) = default_bottom_right_position(
+                            sz.width as i32,
+                            sz.height as i32,
+                            sf,
+                        );
+                        target_x = rx;
+                        target_y = ry;
+                        if let Ok(mut guard) = settings_for_setup.lock() {
+                            guard.x = Some(target_x);
+                            guard.y = Some(target_y);
+                            save_settings(&guard);
+                        }
+                    }
+                    let _ = &mut sz;
+                }
+
+                #[cfg(windows)]
+                win_apply_webview_low_memory(&win);
+                #[cfg(target_os = "macos")]
+                macos_window::apply_webview_low_memory(&win);
+                #[cfg(target_os = "linux")]
+                linux_webview::apply_low_memory(&win);
+
+                {
+                    let trim_handle = handle.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("kuro-webview-trim".to_string())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_secs(
+                                PERIODIC_WEBVIEW_TRIM_STARTUP_SETTLE_SECS,
+                            ));
+                            if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+                                return;
+                            }
+                            trim_os_idle_memory(&trim_handle, true);
+
+                            let check_interval =
+                                Duration::from_secs(PERIODIC_WEBVIEW_TRIM_CHECK_INTERVAL_SECS);
+                            let min_interval =
+                                Duration::from_secs(PERIODIC_WEBVIEW_TRIM_MIN_INTERVAL_SECS);
+                            let mut last_trim = Instant::now();
+                            loop {
+                                std::thread::sleep(check_interval);
+                                let shutting_down = APP_SHUTTING_DOWN.load(Ordering::Acquire);
+                                if shutting_down {
+                                    break;
+                                }
+                                let state = trim_handle.state::<AppState>();
+                                let menu_open = state.menu_open.load(Ordering::Acquire)
+                                    || state.menu_creating.load(Ordering::Acquire)
+                                    || state.wardrobe_open.load(Ordering::Acquire)
+                                    || state.wardrobe_creating.load(Ordering::Acquire);
+                                #[cfg(windows)]
+                                let native_drag = WIN_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire);
+                                #[cfg(target_os = "macos")]
+                                let native_drag = MACOS_NATIVE_DRAG_ACTIVE.load(Ordering::Acquire);
+                                #[cfg(all(not(windows), not(target_os = "macos")))]
+                                let native_drag = false;
+                                let dragging =
+                                    state.dragging.load(Ordering::Acquire) || native_drag;
+                                let recent_input = crate::input_hook::has_recent_key_or_click(
+                                    PERIODIC_WEBVIEW_TRIM_INPUT_QUIET_MS,
+                                );
+                                if should_run_periodic_webview_trim(
+                                    last_trim.elapsed(),
+                                    min_interval,
+                                    menu_open,
+                                    dragging,
+                                    recent_input,
+                                    shutting_down,
+                                ) {
+                                    trim_os_idle_memory(&trim_handle, false);
+                                    last_trim = Instant::now();
+                                }
+                            }
+                        });
                 }
 
                 #[cfg(windows)]
@@ -7943,6 +10822,11 @@ pub fn run() {
                     win7_layered::set_opacity(s.opacity);
                     win7_layered::set_click_through(s.click_through_locked);
                 } else {
+                    // Keep `tao`'s `WindowFlags::FOCUSABLE = false` so `WS_EX_NOACTIVATE` survives
+                    // every `set_ignore_cursor_events(bool)` hover toggle on Windows 10/11,
+                    // preventing left-clicks / pokes / drags on the pet from stealing foreground
+                    // focus from the user's editor, browser, or game.
+                    let _ = win.set_focusable(false);
                     let _ = win.set_always_on_top(s.always_on_top);
                     let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
                     if anchored {
@@ -7955,6 +10839,7 @@ pub fn run() {
                     let _ = win.set_always_on_top(s.always_on_top);
                     #[cfg(target_os = "linux")]
                     {
+                        let _ = win.set_focusable(false);
                         let _ = win.set_visible_on_all_workspaces(true);
                         let _ = win.set_skip_taskbar(true);
                     }
@@ -7963,19 +10848,60 @@ pub fn run() {
 
                 #[cfg(target_os = "macos")]
                 {
-                    macos_window::configure_fullscreen(&win, s.always_on_top, s.yield_on_fullscreen);
-                    match (s.display_id.as_deref(), s.x, s.y) {
-                        (None, Some(x), Some(y)) => {
-                            let _ = win.set_position(PhysicalPosition::new(x, y));
-                        }
-                        (preferred, _, _) => {
-                            macos_window::place(&win, preferred);
-                        }
+                    let _ = win.set_focusable(false);
+                    let should_show = !should_hide_desktop_pet(&s);
+                    if let Some((px, py, mx, my)) =
+                        macos_window::setup_initial_window(&win, &s, should_show)
+                    {
+                        let state = handle.state::<AppState>();
+                        let mut guard = state.settings.lock().unwrap();
+                        guard.x = Some(px);
+                        guard.y = Some(py);
+                        guard.mac_origin_x = Some(mx);
+                        guard.mac_origin_y = Some(my);
+                        save_settings(&guard);
                     }
                 }
             }
 
             tray::setup_tray(&handle, &s)?;
+            // Forward settings / cats / privacy / game / tablet / gamepad broadcasts to OBS SSE
+            // clients BEFORE starting background watchers so immediate T=0ms startup snapshots
+            // (e.g. when AutoCAD is already foreground) are never missed by OBS mirrors.
+            handle.listen("kuro-settings", |ev| {
+                obs::broadcast_raw("settings", ev.payload());
+            });
+            handle.listen("kuro-cats", |ev| {
+                obs::broadcast_raw("cats", ev.payload());
+            });
+            handle.listen("kuro-privacy", |ev| {
+                let active = ev.payload().trim() == "true";
+                obs::set_privacy_active(active);
+            });
+            handle.listen("kuro-game-active", |ev| {
+                let raw = ev.payload();
+                let active = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
+                    .unwrap_or(false);
+                obs::set_game_active(active, raw);
+            });
+            handle.listen("kuro-tablet-active", |ev| {
+                let raw = ev.payload();
+                let active = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
+                    .unwrap_or(false);
+                obs::set_tablet_active(active, raw);
+            });
+            handle.listen("kuro-gamepad", |ev| {
+                let raw = ev.payload();
+                let active = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
+                    .unwrap_or(false);
+                obs::set_gamepad_state(active, raw);
+            });
             #[cfg(target_os = "macos")]
             trackpad::watch(handle.clone());
             input_hook::set_expression_hotkeys_enabled(s.expression_hotkeys);
@@ -8028,41 +10954,6 @@ pub fn run() {
                 },
             );
 
-            // Forward settings / cats / privacy broadcasts to OBS SSE clients (1ns no-op when OBS is off)
-            handle.listen("kuro-settings", |ev| {
-                obs::broadcast_raw("settings", ev.payload());
-            });
-            handle.listen("kuro-cats", |ev| {
-                obs::broadcast_raw("cats", ev.payload());
-            });
-            handle.listen("kuro-privacy", |ev| {
-                let active = ev.payload().trim() == "true";
-                obs::set_privacy_active(active);
-            });
-            handle.listen("kuro-game-active", |ev| {
-                let raw = ev.payload();
-                let active = serde_json::from_str::<serde_json::Value>(raw)
-                    .ok()
-                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
-                    .unwrap_or(false);
-                obs::set_game_active(active, raw);
-            });
-            handle.listen("kuro-tablet-active", |ev| {
-                let raw = ev.payload();
-                let active = serde_json::from_str::<serde_json::Value>(raw)
-                    .ok()
-                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
-                    .unwrap_or(false);
-                obs::set_tablet_active(active, raw);
-            });
-            handle.listen("kuro-gamepad", |ev| {
-                let raw = ev.payload();
-                let active = serde_json::from_str::<serde_json::Value>(raw)
-                    .ok()
-                    .and_then(|v| v.get("active").and_then(|a| a.as_bool()))
-                    .unwrap_or(false);
-                obs::set_gamepad_state(active, raw);
-            });
             obs::sync_obs_server(&handle, s.obs_enabled, s.obs_port);
             if s.live_capture_enabled {
                 sync_live_capture_window(&handle, true, &s.keyboard_layout);
@@ -8176,6 +11067,22 @@ pub fn run() {
             set_autostart_mode,
             open_context_menu,
             close_context_menu,
+            open_wardrobe_window,
+            close_wardrobe_window,
+            get_wardrobe_state,
+            get_wardrobe_skin_assets,
+            get_wardrobe_accessory_spec,
+            import_wardrobe_skin,
+            apply_wardrobe_skin,
+            delete_wardrobe_skin,
+            set_active_wardrobe_accessories,
+            import_wardrobe_accessory,
+            delete_wardrobe_accessory,
+            set_wardrobe_keep_open,
+            get_wardrobe_thumbs,
+            save_wardrobe_thumb,
+            delete_wardrobe_thumb_prefix,
+            open_plaza_url,
             get_pet_runtime_status,
             set_pet_visible_from_menu,
             toggle_pause_guard_from_menu,
@@ -8185,6 +11092,12 @@ pub fn run() {
             open_tail_picker_from_menu,
             start_treat_feed_from_menu,
             set_treat_active,
+            set_fishing_active,
+            sync_fishing_state,
+            get_fishing_state,
+            sync_knitting_state,
+            get_knitting_state,
+            fishing_command_from_menu,
             record_treat_fed,
             preview_scale,
             preview_opacity,
@@ -8198,6 +11111,7 @@ pub fn run() {
             start_pet_drag,
             wait_linux_drag_end,
             set_update_banner_open,
+            set_headroom_banner_open,
             is_win7_ulw_mode,
             win7_present_frame,
             win7_sync_overlay,
@@ -8214,18 +11128,32 @@ pub fn run() {
             get_pause_hotkey_status,
             quit_app,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = run_result {
-        #[cfg(windows)]
-        {
-            let lang = i18n::effective_locale(&load_settings().language);
-            let detail = err.to_string();
-            let (title, body) = win_admin_restart_alert_text(lang, "startup_error", Some(&detail));
-            win_show_message_box(&title, &body, true);
+    match run_result {
+        #[allow(unused_mut)]
+        Ok(mut app) => {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            app.run(|_app_handle, _event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen { .. } = _event {
+                    wake_and_recover_pet_window(_app_handle);
+                }
+            });
         }
-        #[cfg(not(windows))]
-        panic!("error while running KuroCat: {}", err);
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                let lang = i18n::effective_locale(&load_settings().language);
+                let detail = err.to_string();
+                let (title, body) =
+                    win_admin_restart_alert_text(lang, "startup_error", Some(&detail));
+                win_show_message_box(&title, &body, true);
+            }
+            #[cfg(not(windows))]
+            panic!("error while running KuroCat: {}", err);
+        }
     }
 }
 
@@ -8766,6 +11694,40 @@ mod side_menu_layout_tests {
     }
 
     #[test]
+    fn linux_native_drag_clamp_allows_edge_peek_and_compact_scales() {
+        let screen = Some((0, 0, 1920, 1080));
+        assert_eq!(super::clamp_linux_drag_pos(-500, -500, 147, 154, screen), (-51, -39));
+        assert_eq!(
+            super::clamp_linux_drag_pos(4000, 4000, 147, 154, screen),
+            (1920 - 147 + 51, 1080 - 69)
+        );
+        assert_eq!(super::clamp_linux_drag_pos(640, 320, 420, 440, screen), (640, 320));
+        assert_eq!(super::clamp_linux_drag_pos(-200, 300, 147, 154, None), (-200, 300));
+    }
+
+    #[test]
+    fn startup_offscreen_visibility_recovers_missing_pet_while_preserving_edge_peek() {
+        let primary = [(0, 0, 1920, 1080)];
+        let dual = [(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)];
+
+        // Normal on-screen placement
+        assert!(super::is_window_visible_on_monitors(1472, 624, 420, 440, &primary));
+        // Legitimate left/right Edge-Peek (~35% visible on-screen) is preserved
+        assert!(super::is_window_visible_on_monitors(-260, 300, 420, 440, &primary));
+        assert!(super::is_window_visible_on_monitors(1760, 300, 420, 440, &primary));
+        // Secondary left monitor when still connected
+        assert!(super::is_window_visible_on_monitors(-1000, 400, 420, 440, &dual));
+        // Unplugged secondary monitor -> off-screen on primary-only setup (#214)
+        assert!(!super::is_window_visible_on_monitors(-1000, 400, 420, 440, &primary));
+        assert!(!super::is_window_visible_on_monitors(2400, 400, 420, 440, &primary));
+        // Windows minimized (-32000) and Win7 ULW parked (-16000) sentinels are always rejected
+        assert!(super::is_sentinel_offscreen_pos(-32000, -32000));
+        assert!(super::is_sentinel_offscreen_pos(-16000, -16000));
+        assert!(!super::is_window_visible_on_monitors(-32000, -32000, 420, 440, &primary));
+        assert!(!super::is_window_visible_on_monitors(-16000, -16000, 420, 440, &primary));
+    }
+
+    #[test]
     fn linux_wm_clamped_edge_peek_triggers_mid_edge_and_never_in_corners() {
         // 1920x1040 work area (e.g. GNOME Mutter / KDE KWin / XFCE clamping window inside work area)
         let (wx, wy, ww, wh) = (0, 0, 1920, 1040);
@@ -8831,6 +11793,23 @@ mod side_menu_layout_tests {
         // 20% mini scale (~95px tall): clamped at 55% so toast never steals the whole cat
         let lim20 = super::banner_hit_ry_limit(95.0);
         assert!((lim20 - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn headroom_banner_hit_height_covers_expanded_apron_and_peek() {
+        // Normal 100% stage without headroom: 83.6px top band
+        let normal = super::headroom_banner_hit_height_log(0.0, 440.0, "none");
+        assert!((normal - 83.6).abs() < 0.1);
+        // Mini 25% stage (110px) with 80px expanded headroom for wrapped multi-line bubble:
+        // covers the full 80px apron + 60.5px stage band = 140.5px
+        let wrapped = super::headroom_banner_hit_height_log(80.0, 110.0, "none");
+        assert!(wrapped >= 138.0 && wrapped <= 190.0);
+        // Stacked above AI agent bubble (125px headroom): covers entire apron + top stage band
+        let stacked = super::headroom_banner_hit_height_log(125.0, 440.0, "none");
+        assert!(stacked >= 208.0);
+        // Edge-Peek at 150% scale (660px): covers bubble anchored above peeking head (~170px)
+        let peek_150 = super::headroom_banner_hit_height_log(0.0, 660.0, "left");
+        assert!(peek_150 >= 198.0);
     }
 
     #[test]
@@ -8960,6 +11939,41 @@ mod side_menu_layout_tests {
         assert!(parsed.click_through_locked, "clickThroughLocked must round-trip as true");
     }
 
+    #[test]
+    fn should_cancel_handover_stage_preserves_pure_cast_breed_switch() {
+        let mut base = crate::config::AppSettings::default();
+        base.cat_breed = "black".to_string();
+        base.render_mode = "3d".to_string();
+        base.lao_wu_handover = true;
+
+        // Identical settings never cancel an active handover stage.
+        assert!(!super::should_cancel_handover_stage_on_settings_change(&base, &base));
+
+        // Pure 3D cast breed switch keeps the expanded desktop stage open for reuse/coalescing.
+        let mut pure_switch = base.clone();
+        pure_switch.cat_breed = "calico".to_string();
+        assert!(!super::should_cancel_handover_stage_on_settings_change(&base, &pure_switch));
+
+        // Switching into or out of 2D-only dafeiyu MUST cancel the stage.
+        let mut to_dafeiyu = base.clone();
+        to_dafeiyu.cat_breed = "dafeiyu".to_string();
+        assert!(super::should_cancel_handover_stage_on_settings_change(&base, &to_dafeiyu));
+        assert!(super::should_cancel_handover_stage_on_settings_change(&to_dafeiyu, &base));
+
+        // Changing scale, layout, render_mode, or disabling lao_wu_handover MUST cancel the stage.
+        let mut scaled = pure_switch.clone();
+        scaled.scale = 1.25;
+        assert!(super::should_cancel_handover_stage_on_settings_change(&base, &scaled));
+
+        let mut mode_2d = pure_switch.clone();
+        mode_2d.render_mode = "2d".to_string();
+        assert!(super::should_cancel_handover_stage_on_settings_change(&base, &mode_2d));
+
+        let mut handover_off = pure_switch.clone();
+        handover_off.lao_wu_handover = false;
+        assert!(super::should_cancel_handover_stage_on_settings_change(&base, &handover_off));
+    }
+
     #[cfg(any(windows, test))]
     #[test]
     fn true_fullscreen_classifier_distinguishes_maximized_from_fullscreen_and_excludes_ime() {
@@ -9014,6 +12028,232 @@ mod side_menu_layout_tests {
         assert!(!super::is_screenshot_overlay_window("Code.exe", true, true));
     }
 
+    #[cfg(any(windows, test))]
+    #[test]
+    fn d3d_exclusive_fullscreen_always_yields_when_overlapping_without_blocking_borderless_games() {
+        use super::{classify_fg_yield_decision, WinFgYieldDecision};
+
+        // True D3D/Vulkan exclusive fullscreen overlapping KuroCat MUST yield even when yield_on_fullscreen=false
+        assert_eq!(
+            classify_fg_yield_decision(true, true, true, true, false, false, false),
+            WinFgYieldDecision::DemoteD3dExclusive
+        );
+        // Same-monitor mode-switch (e.g. 1280x960 exclusive game while pet sat at bottom-right) MUST yield too
+        assert_eq!(
+            classify_fg_yield_decision(true, true, false, true, false, false, false),
+            WinFgYieldDecision::DemoteD3dExclusive
+        );
+        // Dual-monitor: D3D exclusive game on Monitor 1, KuroCat on Monitor 2 -> stay visible on Monitor 2
+        assert_eq!(
+            classify_fg_yield_decision(true, false, false, true, false, false, false),
+            WinFgYieldDecision::None
+        );
+        // Borderless fullscreen game: stays visible when yield_on_fullscreen=false, yields when true
+        assert_eq!(
+            classify_fg_yield_decision(true, true, true, false, false, true, false),
+            WinFgYieldDecision::None
+        );
+        assert_eq!(
+            classify_fg_yield_decision(true, true, true, false, true, true, false),
+            WinFgYieldDecision::DemoteFullscreenOrRdp
+        );
+        // Fullscreen Remote Desktop yields even when yield_on_fullscreen=false
+        assert_eq!(
+            classify_fg_yield_decision(true, true, true, false, false, false, true),
+            WinFgYieldDecision::DemoteFullscreenOrRdp
+        );
+        // Ignored shell / own window / iconic foreground must NEVER trigger yield
+        assert_eq!(
+            classify_fg_yield_decision(false, true, true, true, true, true, true),
+            WinFgYieldDecision::None
+        );
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn zorder_guard_deduplicates_demote_and_avoids_d3d_swapchain_churn() {
+        use std::time::Duration;
+
+        // First entry into D3D exclusive while KuroCat is topmost -> demote ONCE
+        assert!(super::should_issue_demote(
+            false,
+            0,
+            1001,
+            true,
+            true,
+            Duration::from_secs(5),
+        ));
+        // If DXGI/DWM already dropped our WS_EX_TOPMOST during D3D exclusive -> skip SetWindowPos completely
+        assert!(!super::should_issue_demote(
+            false,
+            0,
+            1001,
+            false,
+            true,
+            Duration::from_secs(5),
+        ));
+        // Steady-state yielded behind same fullscreen HWND with WS_EX_TOPMOST cleared -> zero SetWindowPos
+        assert!(!super::should_issue_demote(
+            true,
+            1001,
+            1001,
+            false,
+            false,
+            Duration::from_secs(10),
+        ));
+        // Same target while async main-thread demote hasn't settled yet (<450ms) -> do not double-queue
+        assert!(!super::should_issue_demote(
+            true,
+            1001,
+            1001,
+            true,
+            true,
+            Duration::from_millis(200),
+        ));
+        // Same target if WS_EX_TOPMOST somehow came back after settle window (>=450ms) -> re-demote once
+        assert!(super::should_issue_demote(
+            true,
+            1001,
+            1001,
+            true,
+            true,
+            Duration::from_millis(500),
+        ));
+        // Switching to a different non-D3D fullscreen target HWND -> demote behind the new window
+        assert!(super::should_issue_demote(
+            true,
+            1001,
+            2002,
+            false,
+            false,
+            Duration::from_millis(100),
+        ));
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn zorder_guard_throttles_enum_and_caps_reasserts_during_active_games() {
+        use std::time::Duration;
+
+        let mut g = super::WinZOrderGuardState::default();
+
+        // 1. Desktop vs active game check and EnumWindows intervals
+        assert_eq!(g.check_interval(false), Duration::from_millis(200));
+        assert_eq!(g.check_interval(true), Duration::from_millis(450));
+        assert_eq!(g.enum_scan_interval(false), Duration::from_millis(900));
+        assert_eq!(g.enum_scan_interval(true), Duration::from_millis(3000));
+
+        // 2. While yielded behind a D3D exclusive fullscreen game: slow O(1) check, ZERO EnumWindows
+        g.on_foreground_observed(100);
+        assert!(g.should_run_guard_tick(Duration::from_millis(10), true));
+        g.fg_just_changed = false;
+        g.yielded_notopmost = true;
+        g.yielded_by_fg = true;
+        g.yielded_d3d_exclusive = true;
+        g.yielded_target_hwnd = 100;
+        assert_eq!(g.check_interval(true), Duration::from_millis(800));
+        assert!(!g.should_run_enum_scan(
+            true,
+            true,
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ));
+
+        // 3. The moment D3D exclusive ends (same HWND switched to windowed OR Alt-Tab), scan immediately
+        //    to confirm no flyout and restore HWND_TOPMOST cleanly
+        assert!(g.should_run_enum_scan(
+            true,
+            false,
+            true,
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+        ));
+        g.clear_yield();
+
+        // 4. Borderless game fighting Z-order: strictly capped at 2 reasserts per foreground HWND
+        //    and NEVER resets on clean ticks while the same game HWND stays foreground
+        g.on_foreground_observed(200);
+        assert!(g.should_run_enum_scan(
+            true,
+            false,
+            false,
+            Duration::from_millis(0),
+            Duration::from_secs(10),
+        ));
+        g.fg_just_changed = false;
+        assert!(g.can_reassert_now(false, true, Duration::from_secs(10)));
+        g.record_reassert(true);
+        assert_eq!(g.reassert_attempts, 1);
+        assert!(g.pending_verify);
+
+        // During 700ms cooldown after attempt #1, do NOT waste EnumWindows scans
+        assert!(!g.should_run_enum_scan(
+            true,
+            false,
+            false,
+            Duration::from_millis(450),
+            Duration::from_millis(450),
+        ));
+        // After 700ms cooldown, run one follow-up verify scan
+        assert!(g.should_run_enum_scan(
+            true,
+            false,
+            false,
+            Duration::from_millis(750),
+            Duration::from_millis(750),
+        ));
+        // Even if the game briefly let KuroCat stay on top for 40s, heavy_gpu_active keeps the
+        // per-HWND counter intact so periodic game self-promotion cannot ping-pong forever
+        g.on_enum_clean_topmost(true, Duration::from_secs(40));
+        assert_eq!(g.reassert_attempts, 1);
+        assert!(!g.pending_verify);
+        // Attempt #2 succeeds when game promotes itself again
+        assert!(g.can_reassert_now(false, true, Duration::from_secs(2)));
+        g.record_reassert(true);
+        assert_eq!(g.reassert_attempts, 2);
+        assert!(!g.pending_verify);
+
+        // Budget exhausted: refuse both fg_above and lost_topmost retries for the same game HWND
+        assert!(!g.can_reassert_now(false, true, Duration::from_secs(60)));
+        assert!(!g.can_reassert_now(true, true, Duration::from_secs(60)));
+        assert!(!g.should_run_enum_scan(
+            true,
+            false,
+            true,
+            Duration::from_millis(1500),
+            Duration::from_secs(60),
+        ));
+
+        // 5. Alt-Tabbing to another window resets the per-HWND budget immediately
+        g.on_foreground_observed(300);
+        assert_eq!(g.reassert_attempts, 0);
+        assert!(g.fg_just_changed);
+        assert!(g.can_reassert_now(true, false, Duration::from_secs(1)));
+
+        // 6. On normal desktop (!heavy_gpu_active), a 30s calm period recovers the retry budget
+        g.fg_just_changed = false;
+        g.record_reassert(false);
+        assert_eq!(g.reassert_attempts, 1);
+        g.on_enum_clean_topmost(false, Duration::from_secs(10));
+        assert_eq!(g.reassert_attempts, 1);
+        g.on_enum_clean_topmost(false, Duration::from_secs(30));
+        assert_eq!(g.reassert_attempts, 0);
+
+        // 7. Turning always_on_top off clears yield & retry state cleanly
+        g.yielded_notopmost = true;
+        g.yielded_by_fg = true;
+        g.yielded_d3d_exclusive = true;
+        g.yielded_target_hwnd = 300;
+        g.reassert_attempts = 2;
+        g.on_guard_suspended(false);
+        assert!(!g.yielded_notopmost);
+        assert!(!g.yielded_by_fg);
+        assert!(!g.yielded_d3d_exclusive);
+        assert_eq!(g.yielded_target_hwnd, 0);
+        assert_eq!(g.reassert_attempts, 0);
+    }
+
     #[test]
     fn should_hide_desktop_pet_respects_both_obs_and_live_capture_flags() {
         let mut s = crate::config::AppSettings::default();
@@ -9053,6 +12293,135 @@ mod side_menu_layout_tests {
             super::WEBVIEW_BROWSER_ARGS,
             "WEBVIEW_BROWSER_ARGS must match tauri.conf.json byte-for-byte to avoid WebView2 0x8007139F on 2nd window"
         );
+        for required_flag in [
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "CalculateNativeWinOcclusion",
+            "--num-raster-threads=1",
+            "--disk-cache-size=1048576",
+            "SpareRendererForSitePerProcess",
+            "SpellCheck",
+            "AutofillServerCommunication",
+            "--js-flags=\"--max-old-space-size=40 --optimize-for-size\"",
+        ] {
+            assert!(
+                main_args.contains(required_flag),
+                "additionalBrowserArgs must include {required_flag}"
+            );
+        }
+
+        // Verify on Windows that CommandLineToArgvW (used by WebView2 / Chromium's
+        // base::CommandLine::ParseFromString) keeps `--js-flags` as one intact argument.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+            let full_cmd = format!("msedgewebview2.exe {main_args}");
+            let wide: Vec<u16> = full_cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut argc = 0i32;
+            let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+            assert!(!argv.is_null(), "CommandLineToArgvW must succeed");
+            let mut parsed = Vec::with_capacity(argc.max(0) as usize);
+            unsafe {
+                for i in 0..argc {
+                    let p = *argv.add(i as usize);
+                    let mut len = 0usize;
+                    while *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    parsed.push(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                }
+                let _ = LocalFree(argv as *mut core::ffi::c_void);
+            }
+            assert!(
+                parsed
+                    .iter()
+                    .any(|a| a == "--js-flags=--max-old-space-size=40 --optimize-for-size"),
+                "CommandLineToArgvW must decode --js-flags into one combined V8 flag string; got: {parsed:?}"
+            );
+            assert!(
+                parsed.iter().any(|a| a == "--num-raster-threads=1"),
+                "CommandLineToArgvW must preserve --num-raster-threads=1; got: {parsed:?}"
+            );
+            assert!(
+                parsed.iter().any(|a| a == "--disk-cache-size=1048576"),
+                "CommandLineToArgvW must preserve --disk-cache-size=1048576; got: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn periodic_webview_trim_decision_gates_interval_interaction_and_shutdown() {
+        use std::time::Duration;
+
+        let min_interval = Duration::from_secs(super::PERIODIC_WEBVIEW_TRIM_MIN_INTERVAL_SECS);
+        assert_eq!(min_interval, Duration::from_secs(90));
+
+        // Too soon since last trim -> skip
+        assert!(!super::should_run_periodic_webview_trim(
+            Duration::from_secs(89),
+            min_interval,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Exact boundary and idle -> allow
+        assert!(super::should_run_periodic_webview_trim(
+            Duration::from_secs(90),
+            min_interval,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Past boundary and idle -> allow
+        assert!(super::should_run_periodic_webview_trim(
+            Duration::from_secs(120),
+            min_interval,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Menu open -> defer
+        assert!(!super::should_run_periodic_webview_trim(
+            Duration::from_secs(600),
+            min_interval,
+            true,
+            false,
+            false,
+            false,
+        ));
+        // Dragging -> defer
+        assert!(!super::should_run_periodic_webview_trim(
+            Duration::from_secs(600),
+            min_interval,
+            false,
+            true,
+            false,
+            false,
+        ));
+        // Active typing / clicking within quiet window -> defer
+        assert!(!super::should_run_periodic_webview_trim(
+            Duration::from_secs(600),
+            min_interval,
+            false,
+            false,
+            true,
+            false,
+        ));
+        // App shutting down -> never trim
+        assert!(!super::should_run_periodic_webview_trim(
+            Duration::from_secs(600),
+            min_interval,
+            false,
+            false,
+            false,
+            true,
+        ));
     }
 
     #[cfg(windows)]
@@ -9359,5 +12728,383 @@ mod side_menu_layout_tests {
         assert!(sh < 360.0 && sh >= 240.0);
         assert!(sy >= 64.0 + pad, "menu bottom must stay above bottom Dock");
         assert!(sy + sh <= 420.0 - 28.0 + 1e-6, "menu top must stay below menu bar");
+    }
+
+    #[test]
+    fn macos_anchored_resize_clamps_scale_up_and_preserves_anchors() {
+        let primary = ((0.0, 0.0, 1512.0, 982.0), (0.0, 48.0, 1512.0, 897.0));
+        let screens = [primary];
+
+        // 1. Default bottom-right anchor ("none"): shrinking 1.0 (420x440) -> 0.5 (210x220)
+        // keeps right edge (origin.x + w) and AppKit Y-up bottom edge (origin.y) exact!
+        let (nx, ny, nw, nh) = super::macos_anchored_resize_frame(
+            (1064.0, 64.0, 420.0, 440.0),
+            210.0,
+            220.0,
+            "none",
+            &screens,
+        );
+        assert_eq!((nw, nh), (210.0, 220.0));
+        assert_eq!(nx + nw, 1064.0 + 420.0);
+        assert_eq!(ny, 64.0);
+
+        // 2. Scaling up dramatically near top-left edge clamps cleanly inside visibleFrame
+        // instead of producing negative / off-screen coordinates (#169)!
+        let (ux, uy, uw, uh) = super::macos_anchored_resize_frame(
+            (10.0, 800.0, 105.0, 110.0),
+            630.0,
+            660.0,
+            "none",
+            &screens,
+        );
+        assert_eq!((uw, uh), (630.0, 660.0));
+        assert!(ux >= 0.0 && ux + uw <= 1512.0);
+        assert!(uy >= 48.0 && uy + uh <= 48.0 + 897.0);
+
+        // 3. Edge-Peek "left" preserves flush left edge & vertical midpoint
+        let (lx, ly, lw, lh) = super::macos_anchored_resize_frame(
+            (-60.0, 300.0, 420.0, 440.0),
+            252.0,
+            264.0,
+            "left",
+            &screens,
+        );
+        assert_eq!((lw, lh), (252.0, 264.0));
+        assert_eq!(lx, -60.0);
+        assert_eq!(ly, 300.0 + ((440.0_f64 - 264.0) * 0.5).round());
+
+        // 4. Edge-Peek "right" preserves flush right edge & vertical midpoint
+        let (rx, ry, rw, rh) = super::macos_anchored_resize_frame(
+            (1152.0, 300.0, 420.0, 440.0),
+            252.0,
+            264.0,
+            "right",
+            &screens,
+        );
+        assert_eq!((rw, rh), (252.0, 264.0));
+        assert_eq!(rx + rw, 1152.0 + 420.0);
+        assert_eq!(ry, 300.0 + ((440.0_f64 - 264.0) * 0.5).round());
+    }
+
+    #[test]
+    fn macos_offscreen_self_heal_recovers_corrupted_or_disconnected_coords() {
+        let primary_full = (0.0, 0.0, 1512.0, 982.0);
+        let primary_vis = (0.0, 48.0, 1512.0, 897.0);
+        let ext_full = (1512.0, 400.0, 1920.0, 1080.0);
+        let ext_vis = (1512.0, 400.0, 1920.0, 1055.0);
+        let single = [(primary_full, primary_vis)];
+        let dual = [(primary_full, primary_vis), (ext_full, ext_vis)];
+
+        // Valid on-screen positions (including 24% Edge-Peek & 17% top ear headroom) pass untouched
+        assert!(super::macos_frame_is_on_screens(
+            (1064.0, 64.0, 420.0, 440.0),
+            &[primary_full]
+        ));
+        assert!(super::macos_frame_is_on_screens(
+            (-100.0, 300.0, 420.0, 440.0),
+            &[primary_full]
+        ));
+        assert!(super::macos_frame_is_on_screens(
+            (500.0, 982.0 - 440.0 + 74.0, 420.0, 440.0),
+            &[primary_full]
+        ));
+
+        // Corrupted v5.1.7 2x->1x DPI-mismatched coords (2548, -814) -> snap to primary home corner
+        assert!(!super::macos_frame_is_on_screens(
+            (2548.0, -814.0, 420.0, 440.0),
+            &[primary_full]
+        ));
+        let (hx, hy, _, _) =
+            super::macos_clamp_frame_to_screens((2548.0, -814.0, 420.0, 440.0), &single);
+        assert_eq!(hx, 1512.0 - 420.0 - 28.0);
+        assert_eq!(hy, 48.0 + 16.0);
+
+        // NaN / Infinity coords -> snap cleanly to primary home corner
+        let (nx, ny, _, _) =
+            super::macos_clamp_frame_to_screens((f64::NAN, f64::INFINITY, 420.0, 440.0), &single);
+        assert_eq!(nx, 1512.0 - 420.0 - 28.0);
+        assert_eq!(ny, 48.0 + 16.0);
+
+        // Diagonal dual-monitor dead corner (inside union box, outside both actual NSScreen frames)
+        // at (1700, 0) where external monitor starts at y=400 -> detected off-screen & clamped on-screen!
+        assert!(!super::macos_frame_is_on_screens(
+            (1700.0, -50.0, 420.0, 440.0),
+            &[primary_full, ext_full]
+        ));
+        let (dx, dy, dw, dh) =
+            super::macos_clamp_frame_to_screens((1700.0, -50.0, 420.0, 440.0), &dual);
+        assert!(super::macos_frame_is_on_screens(
+            (dx, dy, dw, dh),
+            &[primary_full, ext_full]
+        ));
+    }
+
+    #[test]
+    fn macos_window_levels_keep_menu_below_ime_and_above_pet() {
+        // #168: menu MUST stay strictly below macOS SCIM IME (~20), menu bar (24), and IMK IMEs (25),
+        // yet strictly above `"main"` whenever the settings panel is open!
+        let (main_open, menu_open) = super::macos_window_levels(true, true, false);
+        assert_eq!(menu_open, 8);
+        assert_eq!(main_open, 3);
+        assert!(main_open > 0 && main_open < menu_open && menu_open < 20);
+
+        // When menu closes, `"main"` returns to NSStatusWindowLevel (25)
+        let (main_closed, menu_closed) = super::macos_window_levels(true, false, false);
+        assert_eq!(main_closed, 25);
+        assert_eq!(menu_closed, 8);
+
+        // When always_on_top is off or yielded below Remote Desktop, `"main"` stays NSNormalWindowLevel (0)
+        assert_eq!(super::macos_window_levels(false, false, false), (0, 8));
+        assert_eq!(super::macos_window_levels(false, true, false), (0, 8));
+        assert_eq!(super::macos_window_levels(true, false, true), (0, 8));
+        assert_eq!(super::macos_window_levels(true, true, true), (0, 8));
+    }
+
+    #[test]
+    fn config_roundtrip_optional_mac_logical_origin() {
+        // Legacy settings.json without macOriginX/macOriginY deserializes cleanly with None
+        let legacy: super::config::AppSettings =
+            serde_json::from_str(r#"{"x":100,"y":200,"scale":0.8,"alwaysOnTop":true,"clickThroughLocked":false,"showKeyBubbles":true,"soundEnabled":true}"#)
+                .expect("legacy AppSettings JSON should deserialize");
+        assert_eq!(legacy.mac_origin_x, None);
+        assert_eq!(legacy.mac_origin_y, None);
+
+        // New settings with macOriginX/macOriginY round-trip accurately
+        let mut s = super::config::AppSettings::default();
+        s.mac_origin_x = Some(1064.5);
+        s.mac_origin_y = Some(64.0);
+        let raw = serde_json::to_string(&s).expect("serialize AppSettings");
+        assert!(raw.contains("macOriginX") && raw.contains("macOriginY"));
+        let decoded: super::config::AppSettings =
+            serde_json::from_str(&raw).expect("deserialize roundtrip");
+        assert_eq!(decoded.mac_origin_x, Some(1064.5));
+        assert_eq!(decoded.mac_origin_y, Some(64.0));
+    }
+
+    #[test]
+    fn windows_native_drag_buttons_up_avoids_post_release_fallback() {
+        // Regular mouse/touchpad button already released before `start_pet_drag` starts:
+        // return `true` so JS does NOT invoke `tao`'s `startDragging()` with no button held.
+        assert!(super::win_native_drag_handled_when_buttons_up(
+            false, false, false
+        ));
+        // Win7 ULW never falls back to `startDragging()` on the offscreen WebView2 HWND.
+        assert!(super::win_native_drag_handled_when_buttons_up(
+            false, true, false
+        ));
+        assert!(super::win_native_drag_handled_when_buttons_up(
+            false, true, true
+        ));
+        // Active stylus/pen on Win10/11 keeps `false` fallback for pen drivers bypassing VK_LBUTTON.
+        assert!(!super::win_native_drag_handled_when_buttons_up(
+            false, false, true
+        ));
+        // Background hit-test fallback thread always reports `false` (not started).
+        assert!(!super::win_native_drag_handled_when_buttons_up(
+            true, false, false
+        ));
+        assert!(!super::win_native_drag_handled_when_buttons_up(
+            true, true, true
+        ));
+    }
+
+    #[test]
+    fn macos_hit_test_idle_plan_backs_off_only_when_quiet_and_away_from_pet() {
+        // Active user input (< 3s) or NaN -> never skip cursor polling
+        assert_eq!(super::macos_hit_test_idle_plan(0.0, true, false, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(2.9, true, false, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(f64::NAN, true, false, false), (false, 0));
+        // Unknown initial cursor -> must poll at least once
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, false, false, false), (false, 0));
+        // Near pet window or active interaction -> keep responsive polling
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, true, true, false), (false, 0));
+        assert_eq!(super::macos_hit_test_idle_plan(60.0, true, false, true), (false, 0));
+        // Moderate idle (3s..30s) away from pet -> skip CGEventCreate and sleep 180ms
+        assert_eq!(super::macos_hit_test_idle_plan(3.0, true, false, false), (true, 180));
+        assert_eq!(super::macos_hit_test_idle_plan(29.9, true, false, false), (true, 180));
+        // Deep idle (>= 30s) away from pet -> skip CGEventCreate and sleep 300ms
+        assert_eq!(super::macos_hit_test_idle_plan(30.0, true, false, false), (true, 300));
+        assert_eq!(super::macos_hit_test_idle_plan(36000.0, true, false, false), (true, 300));
+    }
+
+    #[test]
+    fn kuro_cursor_emit_skips_far_off_pet_noise_in_screen_gaze_mode() {
+        // Far from pet in default screen gaze mode with active global mouse hook -> suppress IPC
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Entering or leaving local-gaze halo -> must emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, true, false, true
+        ));
+        // Inside pet or state transition -> always emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, true, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            true, false, false, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Window eye-gaze mode or missing global mouse hook -> emit so eye gaze stays responsive
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, true, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, false
+        ));
+        // Rate-limited when no state change
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, false, true, true, true, true, false, false, true, true, true, false
+        ));
+    }
+
+    #[test]
+    fn hover_fade_active_respects_all_three_modes_and_interaction_guards() {
+        assert!(!super::compute_hover_fade_active("off", true, false, false, true, false));
+        assert!(!super::compute_hover_fade_active("off", true, true, false, true, false));
+
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, false, false, false));
+        assert!(super::compute_hover_fade_active("ctrl", true, false, false, true, false));
+        assert!(super::compute_hover_fade_active("ctrl", true, true, false, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", false, false, false, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, true, true, false));
+        assert!(!super::compute_hover_fade_active("ctrl", true, false, false, true, true));
+
+        assert!(!super::compute_hover_fade_active("locked", true, false, false, false, false));
+        assert!(super::compute_hover_fade_active("locked", true, false, false, true, false));
+        assert!(super::compute_hover_fade_active("locked", true, true, false, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, true, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, true, true, false));
+        assert!(!super::compute_hover_fade_active("locked", false, true, false, false, false));
+        assert!(!super::compute_hover_fade_active("locked", true, true, false, false, true));
+    }
+
+    #[test]
+    fn macos_display_sleep_tracker_prevents_premature_wake_while_locked() {
+        let mut tr = super::MacDisplaySleepTracker::new();
+        assert!(!tr.is_sleeping());
+
+        // Lock screen -> sleep
+        assert_eq!(tr.on_screen_lock(), Some(true));
+        assert!(tr.is_sleeping());
+        // Display then turns off -> still sleeping, no duplicate transition
+        assert_eq!(tr.on_screens_sleep(), None);
+        assert!(tr.is_sleeping());
+        // User taps a key to wake display while still on lock screen -> MUST stay sleeping!
+        assert_eq!(tr.on_screens_wake(), None);
+        assert!(tr.is_sleeping());
+        // Unlocking screen wakes cleanly
+        assert_eq!(tr.on_screen_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Lid close + system wake (without lock) wakes cleanly even if ScreensDidWake is skipped
+        assert_eq!(tr.on_system_sleep(), Some(true));
+        assert_eq!(tr.on_screens_sleep(), None);
+        assert_eq!(tr.on_system_wake(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Lid close + screen lock + system wake -> stays sleeping until screenIsUnlocked
+        assert_eq!(tr.on_system_sleep(), Some(true));
+        assert_eq!(tr.on_screen_lock(), None);
+        assert_eq!(tr.on_system_wake(), None);
+        assert!(tr.is_sleeping());
+        assert_eq!(tr.on_screen_unlock(), Some(false));
+        assert!(!tr.is_sleeping());
+
+        // Fast user switch resign / become active
+        assert_eq!(tr.on_session_resign(), Some(true));
+        assert_eq!(tr.on_session_become_active(), Some(false));
+        assert!(!tr.is_sleeping());
+    }
+
+    #[test]
+    fn linux_ctrl_click_through_avoids_churn_away_from_pet_and_respects_fishing() {
+        // Off mode -> never collapses input region
+        assert!(!super::should_linux_ctrl_click_through("off", true, false, true, false));
+        // Cursor known & away from pet -> pressing Ctrl+C in another app must NOT churn GTK region
+        assert!(!super::should_linux_ctrl_click_through("ctrl", false, false, true, false));
+        assert!(!super::should_linux_ctrl_click_through("locked", false, false, true, false));
+        // Cursor near/over pet (or pure Wayland unknown) + Ctrl -> collapse for click-through
+        assert!(super::should_linux_ctrl_click_through("ctrl", true, false, true, false));
+        assert!(super::should_linux_ctrl_click_through("locked", true, false, true, false));
+        // Without Ctrl -> do not trigger ctrl-click-through
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, false, false, false));
+        // Alt override or active fishing/drag/menu/treat/banner/picker suppresses Ctrl click-through
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, true, true, false));
+        assert!(!super::should_linux_ctrl_click_through("ctrl", true, false, true, true));
+        assert!(!super::should_linux_ctrl_click_through("locked", true, false, true, true));
+    }
+
+    #[test]
+    fn macos_collection_behavior_bits_include_fullscreen_auxiliary_and_all_apps_on_macos_13_plus() {
+        use super::macos_behavior_bits::*;
+
+        // macOS 13+ / 26 Tahoe with !yield_on_fullscreen MUST set BOTH FullScreenAuxiliary AND
+        // CanJoinAllApplications alongside CanJoinAllSpaces | Stationary (#228).
+        let bits_13 = super::compute_macos_collection_behavior_bits(true, false, true);
+        assert_ne!(bits_13 & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(bits_13 & STATIONARY, 0);
+        assert_ne!(bits_13 & FULL_SCREEN_AUXILIARY, 0);
+        assert_ne!(bits_13 & CAN_JOIN_ALL_APPLICATIONS, 0);
+        assert_eq!(
+            bits_13
+                & (MOVE_TO_ACTIVE_SPACE
+                    | MANAGED
+                    | TRANSIENT
+                    | FULL_SCREEN_PRIMARY
+                    | FULL_SCREEN_NONE
+                    | PRIMARY
+                    | AUXILIARY),
+            0
+        );
+
+        // macOS < 13 with !yield_on_fullscreen sets CanJoinAllSpaces | Stationary | FullScreenAuxiliary
+        // without the macOS 13+ CanJoinAllApplications bit.
+        let bits_12 = super::compute_macos_collection_behavior_bits(true, false, false);
+        assert_ne!(bits_12 & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(bits_12 & STATIONARY, 0);
+        assert_ne!(bits_12 & FULL_SCREEN_AUXILIARY, 0);
+        assert_eq!(bits_12 & CAN_JOIN_ALL_APPLICATIONS, 0);
+        assert_eq!(bits_12 & FULL_SCREEN_NONE, 0);
+
+        // yield_on_fullscreen sets FullScreenNone and clears FullScreenAuxiliary & Stage Manager bits.
+        let yield_13 = super::compute_macos_collection_behavior_bits(true, true, true);
+        assert_ne!(yield_13 & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(yield_13 & STATIONARY, 0);
+        assert_ne!(yield_13 & FULL_SCREEN_NONE, 0);
+        assert_eq!(
+            yield_13 & (FULL_SCREEN_AUXILIARY | PRIMARY | AUXILIARY | CAN_JOIN_ALL_APPLICATIONS),
+            0
+        );
+
+        // Applying over dirty existing bits clears conflicting flags while preserving orthogonal bits (e.g. IgnoresCycle = 1 << 6).
+        const IGNORES_CYCLE: usize = 1 << 6;
+        let dirty = IGNORES_CYCLE
+            | MOVE_TO_ACTIVE_SPACE
+            | MANAGED
+            | TRANSIENT
+            | FULL_SCREEN_PRIMARY
+            | PRIMARY
+            | AUXILIARY;
+        let cleaned = super::apply_macos_collection_behavior_bits(dirty, true, false, true);
+        assert_ne!(cleaned & IGNORES_CYCLE, 0);
+        assert_eq!(
+            cleaned
+                & (MOVE_TO_ACTIVE_SPACE
+                    | MANAGED
+                    | TRANSIENT
+                    | FULL_SCREEN_PRIMARY
+                    | PRIMARY
+                    | AUXILIARY),
+            0
+        );
+        assert_ne!(cleaned & FULL_SCREEN_AUXILIARY, 0);
+        assert_ne!(cleaned & CAN_JOIN_ALL_APPLICATIONS, 0);
+
+        // Compile-time guarantee that `tauri::WebviewWindow` can live in a `static OnceLock` on macOS (#161).
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<tauri::WebviewWindow>();
     }
 }

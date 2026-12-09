@@ -1,5 +1,5 @@
 import { drawResidentLeg, residentFootstep, section } from './residentStep.js';
-import { yieldSlice } from './yieldSlice.js';
+import { acquirePooledCanvas, isPooledCanvas } from './canvasPool.js';
 
 const TOUCH = 0.72;
 const HIGH = 0.89;
@@ -63,6 +63,27 @@ function rowEdges(data, width, row, x1, x2) {
   ];
 }
 
+function shrinkOwnedCanvas(el) {
+  if (el && typeof el.getContext === 'function' && !isPooledCanvas(el)) {
+    el.width = 1;
+    el.height = 1;
+  }
+}
+
+function detachReadbackCanvas(src, poolRole, minW, minH) {
+  const { canvas: out, ctx: outCtx } = acquirePooledCanvas(
+    poolRole,
+    Math.max(minW || 0, src.width || 1),
+    Math.max(minH || 0, src.height || 1),
+    false,
+  );
+  if (src.width > 0 && src.height > 0) {
+    outCtx.drawImage(src, 0, 0);
+  }
+  shrinkOwnedCanvas(src);
+  return out;
+}
+
 // Replace the stretched photographed far foreleg (leg 3) with a perspective-scaled
 // copy of the cleaner near foreleg (leg 2), keeping the chest armpit junction and
 // coat/sock markings seamless across all five residents.
@@ -79,10 +100,16 @@ function prepareHeldPose(sheet, held) {
   const stripH = Math.min(112, canvasHeight - (stripY - oy));
   const localX = stripX - ox, localY = stripY - oy;
   if (localX < 0 || localY < 0 || localX + stripW > w || stripH < 24) {
-    return { sheet: canvas, rect: [0, 0, w, canvasHeight, ox, oy, w, canvasHeight] };
+    return { sheet: detachReadbackCanvas(canvas, 'resident-held', 592, 452), rect: [0, 0, w, canvasHeight, ox, oy, w, canvasHeight] };
   }
 
-  const image = ctx.getImageData(localX, localY, stripW, stripH);
+  let image;
+  try {
+    image = ctx.getImageData(localX, localY, stripW, stripH);
+  } catch (err) {
+    console.warn('[KuroCat] prepareHeldPose getImageData fallback:', err);
+    return { sheet: detachReadbackCanvas(canvas, 'resident-held', 592, 452), rect: [0, 0, w, canvasHeight, ox, oy, w, canvasHeight] };
+  }
   const data = image.data;
   const divider = 592 - stripX;
   const jointRow = 464 - stripY;
@@ -200,7 +227,7 @@ function prepareHeldPose(sheet, held) {
   }
 
   ctx.putImageData(image, localX, localY);
-  return { sheet: canvas, rect: [0, 0, w, canvasHeight, ox, oy, w, canvasHeight] };
+  return { sheet: detachReadbackCanvas(canvas, 'resident-held', 592, 452), rect: [0, 0, w, canvasHeight, ox, oy, w, canvasHeight] };
 }
 
 function backstep(ctx, sheet, frame, distance) {
@@ -228,102 +255,262 @@ async function prepareCoat(id, loadArt, edits) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(silhouette, 0, 0);
   if (edits.length) {
-    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const bytes = Uint8Array.from(atob(edits), c => c.charCodeAt(0));
-    let position = 0;
-    for (let i = 0; i < bytes.length;) {
-      let byte, shift = 0;
-      do {
-        byte = bytes[i++];
-        position += (byte & 127) << shift;
-        shift += 7;
-      } while (byte & 128);
-      pixels.data[position*4+3] = bytes[i++];
+    try {
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const bytes = Uint8Array.from(atob(edits), c => c.charCodeAt(0));
+      let position = 0;
+      for (let i = 0; i < bytes.length;) {
+        let byte, shift = 0;
+        do {
+          byte = bytes[i++];
+          position += (byte & 127) << shift;
+          shift += 7;
+        } while (byte & 128);
+        pixels.data[position*4+3] = bytes[i++];
+      }
+      ctx.putImageData(pixels, 0, 0);
+    } catch (err) {
+      console.warn('[KuroCat] prepareCoat getImageData fallback:', err);
     }
-    ctx.putImageData(pixels, 0, 0);
   }
   ctx.globalCompositeOperation = 'source-in';
   ctx.drawImage(paint, 0, 0);
-  return canvas;
+  return detachReadbackCanvas(canvas, 'resident-sheet', 1194, 574);
 }
 
+const SHADE_BODY_LUT = Float32Array.from({ length: 256 }, (_, v) =>
+  smooth((v - 5) / 13) * (1 - smooth((v - 43) / 24)));
+const SHADE_RUFF_LUT = Float32Array.from({ length: 256 }, (_, v) =>
+  smooth((v - 5) / 13) * (1 - smooth((v - 43) / 79)));
+const NEUTRAL_LUT = Float32Array.from({ length: 256 }, (_, v) =>
+  1 - smooth((v - 10) / 13));
+
 // The photographed profile has a lighter coat than the native black seat.
-// Grade the affected atlas rectangles once, as the resident is prepared.
-async function matchBlackCoat(image, regions, frames, times, isRuff = false) {
-  const canvas = document.createElement('canvas');
-  canvas.width = image.width;
-  canvas.height = image.height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(image, 0, 0);
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const rgba = pixels.data;
+// Grade the affected atlas rectangles incrementally during the opening 0.72s
+// seated hold (or synchronously if needed earlier) so switching from black starts instantly.
+function createBlackCoatGrader(image, regions, frames, times, isRuff = false) {
+  const poolRole = isRuff ? 'resident-fur' : 'resident-sheet';
+  const minW = isRuff ? 589 : 1194;
+  const minH = isRuff ? 303 : 574;
+  const shade = isRuff ? SHADE_RUFF_LUT : SHADE_BODY_LUT;
+
+  const jobs = [];
   const visited = new Set();
-  const shade = Array.from({length:256}, (_, v) =>
-    smooth((v-5)/13)*(1-smooth((v-43)/(isRuff ? 79 : 24))));
-  const neutral = Array.from({length:256}, (_, v) => 1-smooth((v-10)/13));
-  // Whiskers are thin neutral strokes, brighter than the cheek on both sides.
-  const green = isRuff ? null : new Uint8Array(canvas.width*canvas.height);
-  if (green) for (let p=0; p<green.length; p++) green[p]=rgba[4*p+1];
-  let sliceStart = performance.now();
-  for (const [i, frame] of frames.entries()) {
-    const strength = smooth((times[i]-.75)/.15);
-    for (const index of frame) {
+  for (let i = 0; i < frames.length; i++) {
+    const strength = smooth((times[i] - .75) / .15);
+    const frame = frames[i];
+    for (let j = 0; j < frame.length; j++) {
+      const index = frame[j];
       if (index < 0 || visited.has(index)) continue;
       visited.add(index);
       if (!strength) continue;
-      if (performance.now() - sliceStart > 10) {
-        await yieldSlice();
-        sliceStart = performance.now();
-      }
-      const [x,y,w,h] = regions[index];
-      for (let row=y; row<y+h; row++) {
-        const end = 4*(row*canvas.width+x+w);
-        for (let k=4*(row*canvas.width+x); k<end; k+=4) {
-          if (!rgba[k+3]) continue;
-          const r=rgba[k], g=rgba[k+1], b=rgba[k+2];
-          let weight=strength*shade[Math.round((r+g+b)/3)]*neutral[Math.max(r,g,b)-Math.min(r,g,b)];
-          if (!weight) continue;
-          if (green && g>=30 && row>=y+2 && row+2<y+h) {
-            const p=k/4, offset=2*canvas.width;
-            const contrast=g-Math.max(green[p-offset],green[p+offset]);
-            weight*=1-smooth((contrast-3)/7);
-          }
-          const luma=.2126*r+.7152*g+.0722*b;
-          rgba[k]   = mix(r,.79*luma+.5,weight);
-          rgba[k+1] = mix(g,.80*luma+1,weight);
-          rgba[k+2] = mix(b,.86*luma+3,weight);
+      jobs.push({ rect: regions[index], strength });
+    }
+  }
+
+  // Snapshot the source image onto an owned software canvas IMMEDIATELY before
+  // `scene.ts` releases transient WebP sources (`art.release()` / `pruneUnusedSharedImages()`).
+  // Actual `getImageData` + region grading loops still run incrementally during the 0.72s hold.
+  const srcW = image.naturalWidth || image.width || 0;
+  const srcH = image.naturalHeight || image.height || 0;
+  let canvas = null;
+  let ctx = null;
+  let pixels = null;
+  let rgba = null;
+  let green = null;
+  let jobIdx = 0;
+  let result = null;
+  let disposed = false;
+
+  if (srcW > 0 && srcH > 0) {
+    canvas = document.createElement('canvas');
+    canvas.width = srcW;
+    canvas.height = srcH;
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(image, 0, 0);
+  } else {
+    result = acquirePooledCanvas(poolRole, minW, minH, false).canvas;
+  }
+
+  function initPixels() {
+    if (pixels || result || disposed || !canvas) return;
+    try {
+      pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    } catch (err) {
+      console.warn('[KuroCat] matchBlackCoat getImageData fallback:', err);
+      result = detachReadbackCanvas(canvas, poolRole, minW, minH);
+      canvas = ctx = null;
+      return;
+    }
+    rgba = pixels.data;
+    if (!isRuff) {
+      const len = canvas.width * canvas.height;
+      green = new Uint8Array(len);
+      for (let p = 0, k = 1; p < len; p++, k += 4) green[p] = rgba[k];
+    }
+  }
+
+  function processJob(job) {
+    const [x, y, w, h] = job.rect;
+    const strength = job.strength;
+    const width = canvas.width;
+    const offset = width << 1;
+    const yEnd = y + h;
+    const yWhiskerMax = yEnd - 2;
+    const yWhiskerMin = y + 2;
+    for (let row = y; row < yEnd; row++) {
+      const rowBase = row * width;
+      const start = (rowBase + x) << 2;
+      const end = (rowBase + x + w) << 2;
+      const checkWhisker = green !== null && row >= yWhiskerMin && row < yWhiskerMax;
+      for (let k = start; k < end; k += 4) {
+        if (!rgba[k + 3]) continue;
+        const r = rgba[k], g = rgba[k + 1], b = rgba[k + 2];
+        const avg = ((r + g + b) * 21846 + 32768) >> 16; // exact round((r+g+b)/3) for 0..765
+        const maxC = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+        const minC = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
+        let weight = strength * shade[avg] * NEUTRAL_LUT[maxC - minC];
+        if (!weight) continue;
+        if (checkWhisker && g >= 30) {
+          const p = k >> 2;
+          const up = green[p - offset];
+          const dn = green[p + offset];
+          const contrast = g - (up >= dn ? up : dn);
+          weight *= 1 - smooth((contrast - 3) / 7);
         }
+        const luma = .2126 * r + .7152 * g + .0722 * b;
+        rgba[k]     = r + (.79 * luma + .5 - r) * weight;
+        rgba[k + 1] = g + (.80 * luma + 1 - g) * weight;
+        rgba[k + 2] = b + (.86 * luma + 3 - b) * weight;
       }
     }
   }
-  ctx.putImageData(pixels, 0, 0);
-  return canvas;
+
+  function finalize() {
+    if (result || disposed || !canvas) return result;
+    ctx.putImageData(pixels, 0, 0);
+    result = detachReadbackCanvas(canvas, poolRole, minW, minH);
+    canvas = ctx = pixels = rgba = green = null;
+    return result;
+  }
+
+  function step(deadline) {
+    if (result || disposed) return result;
+    initPixels();
+    if (result || disposed) return result;
+    while (jobIdx < jobs.length) {
+      processJob(jobs[jobIdx++]);
+      if (deadline !== undefined && performance.now() >= deadline) break;
+    }
+    if (jobIdx >= jobs.length) return finalize();
+    return null;
+  }
+
+  function finishAll() {
+    return step(undefined);
+  }
+
+  function dispose() {
+    disposed = true;
+    shrinkOwnedCanvas(canvas);
+    canvas = ctx = pixels = rgba = green = null;
+  }
+
+  return { step, finishAll, isDone: () => result !== null, dispose };
 }
 
-export async function prepareCastResident(id, loadArt, loadData, nativeBody) {
+export async function prepareCastResident(id, loadArt, loadData, nativeBody, isCancelled) {
+  if (isCancelled?.()) return null;
   const data = await loadData('cast-resident/poses.json');
-  if (!Object.hasOwn(data.cast, id)) throw new Error('Unknown resident '+id);
+  if (!Object.prototype.hasOwnProperty.call(data.cast, id)) throw new Error('Unknown resident ' + id);
   const [coatImage, furImage, furLayout] = await Promise.all([
     prepareCoat(id, loadArt, data.coverageEdits[id]),
     loadArt('cast-resident/ruff.webp'), loadData('cast-resident/ruff.json')
   ]);
+  if (isCancelled?.()) {
+    shrinkOwnedCanvas(coatImage);
+    return null;
+  }
   const {regions, turn: breakdowns, head, front, side} = data.cast[id];
-  await yieldSlice();
-  const sheet = id === 'black'
-    ? await matchBlackCoat(coatImage, regions, [...breakdowns,[0]], data.times)
-    : coatImage;
-  const furPaint = id === 'black'
-    ? await matchBlackCoat(furImage, furLayout.regions, furLayout.cast[id].map(index => [index]), data.times, true)
-    : furImage;
-  await yieldSlice();
   const held = regions[0];
-  const { sheet: heldSheet, rect: heldRect } = prepareHeldPose(sheet, held);
-  // Reassemble the brief turn on integer canvas rows. This prevents the
-  // joining edges from showing through at fractional display scales.
-  const turnPhoto = document.createElement('canvas');
-  turnPhoto.width = 860;
-  turnPhoto.height = 572;
-  const turnContext = turnPhoto.getContext('2d');
+
+  // Defer black-coat grading & held-pose leg synthesis off the startup path.
+  // For the entire opening 0.72s (TOUCH), drawResident only draws `nativeBody`,
+  // giving 36 frames of smooth background warmup before any turn frame is needed.
+  let bodyGrader = id === 'black'
+    ? createBlackCoatGrader(coatImage, regions, [...breakdowns, [0]], data.times, false)
+    : null;
+  let ruffGrader = id === 'black'
+    ? createBlackCoatGrader(furImage, furLayout.regions, furLayout.cast[id].map(index => [index]), data.times, true)
+    : null;
+  let pendingCoatImage = id === 'black' ? coatImage : null;
+  let sheet = id === 'black' ? null : coatImage;
+  let furPaint = id === 'black' ? null : furImage;
+  let heldSheet = null;
+  let heldRect = null;
+  let turnPhoto = null;
+  let turnContext = null;
+  let turnReady = false;
+  let disposed = false;
+
+  function finishHeldSetup() {
+    if (turnReady || disposed || !sheet || !furPaint) return;
+    const preparedHeld = prepareHeldPose(sheet, held);
+    heldSheet = preparedHeld.sheet;
+    heldRect = preparedHeld.rect;
+    // Reassemble the brief turn on integer canvas rows. This prevents the
+    // joining edges from showing through at fractional display scales.
+    const turnPool = acquirePooledCanvas('resident-turn', 860, 572, false);
+    turnPhoto = turnPool.canvas;
+    turnContext = turnPool.ctx;
+    turnReady = true;
+  }
+
+  function pump(budgetMs) {
+    if (turnReady || disposed) return;
+    const deadline = performance.now() + Math.max(0.5, budgetMs);
+    if (bodyGrader) {
+      const doneSheet = bodyGrader.step(deadline);
+      if (doneSheet) {
+        sheet = doneSheet;
+        bodyGrader = null;
+        if (pendingCoatImage && pendingCoatImage !== sheet) {
+          shrinkOwnedCanvas(pendingCoatImage);
+        }
+        pendingCoatImage = null;
+      }
+      if (performance.now() >= deadline) return;
+    }
+    if (ruffGrader) {
+      const doneRuff = ruffGrader.step(deadline);
+      if (doneRuff) {
+        furPaint = doneRuff;
+        ruffGrader = null;
+      }
+      if (performance.now() >= deadline) return;
+    }
+    if (sheet && furPaint) {
+      finishHeldSetup();
+    }
+  }
+
+  function ensureTurnReady() {
+    if (turnReady || disposed) return;
+    if (bodyGrader) {
+      sheet = bodyGrader.finishAll();
+      bodyGrader = null;
+      if (pendingCoatImage && pendingCoatImage !== sheet) {
+        shrinkOwnedCanvas(pendingCoatImage);
+      }
+      pendingCoatImage = null;
+    }
+    if (ruffGrader) {
+      furPaint = ruffGrader.finishAll();
+      ruffGrader = null;
+    }
+    finishHeldSetup();
+  }
+
   let preparedPose = -1;
   function drawTurn(ctx, i) {
     if (i === breakdowns.length) {
@@ -385,7 +572,7 @@ export async function prepareCastResident(id, loadArt, loadData, nativeBody) {
     return [x+length*Math.cos(angle),y+length*Math.sin(angle)];
   }
 
-  return (ctx,t,behind) => {
+  const draw = (ctx,t,behind) => {
     if (t <= TOUCH) {
       const seatedHead={x:504.54, y:190.37, width:281.47, yaw:0, pitch:0, tension:0};
       behind?.(seatedHead);
@@ -394,6 +581,8 @@ export async function prepareCastResident(id, loadArt, loadData, nativeBody) {
         head: seatedHead};
     }
     if (t >= EXIT) return {tail: null, root: null, arch: 0, pose: 'offstage', eyeAnger: 0, mouthOpen: 0};
+    if (!turnReady) ensureTurnReady();
+    if (!turnReady) return {tail: null, root: null, arch: 0, pose: 'offstage', eyeAnger: 0, mouthOpen: 0};
     const arch = smooth((t-TOUCH)/(HIGH-TOUCH));
     const turn = smooth((t-TOUCH)/(.935-TOUCH));
     const anger = smooth((t-TOUCH)/.105);
@@ -421,5 +610,20 @@ export async function prepareCastResident(id, loadArt, loadData, nativeBody) {
       pose: t<HIGH?'startle':t<=RETREAT?'arch':'retreat', eyeAnger: anger, mouthOpen: 0,
       head: turnedHead};
   };
+  draw.pump = pump;
+  draw.isComplete = () => turnReady;
+  draw.dispose = () => {
+    disposed = true;
+    bodyGrader?.dispose();
+    ruffGrader?.dispose();
+    bodyGrader = ruffGrader = null;
+    shrinkOwnedCanvas(pendingCoatImage);
+    shrinkOwnedCanvas(heldSheet);
+    shrinkOwnedCanvas(turnPhoto);
+    shrinkOwnedCanvas(sheet);
+    shrinkOwnedCanvas(furPaint);
+    pendingCoatImage = heldSheet = turnPhoto = turnContext = sheet = furPaint = null;
+  };
+  return draw;
 }
 

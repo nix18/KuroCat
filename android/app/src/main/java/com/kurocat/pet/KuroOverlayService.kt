@@ -1,25 +1,31 @@
 package com.kurocat.pet
 
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -28,6 +34,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import kotlin.math.abs
@@ -66,7 +73,33 @@ class KuroOverlayService : Service(), KuroPetListener {
     private var layoutParams: WindowManager.LayoutParams? = null
     private var pageReady = false
     private var petHidden = false
+    private var displaySleeping = false
+    private var overlayFishingActive = false
+    @Volatile
+    private var fishingDragRequested = false
+    @Volatile
+    private var santaBubbleVisible = false
     private var lastNotifKey: String? = null
+    private var screenReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> updateDisplaySleeping(true)
+                Intent.ACTION_SCREEN_ON -> {
+                    if (isDeviceAwakeForOverlay()) {
+                        updateDisplaySleeping(false)
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    val pm = getSystemService(POWER_SERVICE) as? PowerManager
+                    if (pm == null || pm.isInteractive) {
+                        updateDisplaySleeping(false)
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -75,7 +108,59 @@ class KuroOverlayService : Service(), KuroPetListener {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         ensureNotificationChannel()
         startForegroundWithNotification()
+        registerScreenStateReceiver()
+        displaySleeping = !isDeviceAwakeForOverlay()
         KuroEventBus.register(this)
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiverRegistered = true
+        } catch (_: Throwable) {
+            screenReceiverRegistered = false
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        screenReceiverRegistered = false
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun isDeviceAwakeForOverlay(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager
+        val km = getSystemService(KEYGUARD_SERVICE) as? KeyguardManager
+        val interactive = pm?.isInteractive ?: true
+        val locked = km?.isKeyguardLocked ?: false
+        return interactive && !locked
+    }
+
+    private fun updateDisplaySleeping(sleeping: Boolean) {
+        val next = sleeping || petHidden
+        if (displaySleeping == next) return
+        displaySleeping = next
+        if (next) {
+            evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(true);")
+            webView?.onPause()
+        } else {
+            webView?.onResume()
+            evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(false);")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -103,9 +188,25 @@ class KuroOverlayService : Service(), KuroPetListener {
                 petHidden = !petHidden
                 rootView?.visibility = if (petHidden) View.GONE else View.VISIBLE
                 if (petHidden) {
+                    if (overlayFishingActive) {
+                        evalJs("window.KuroAndroid && window.KuroAndroid.stopFishing();")
+                        overlayFishingActive = false
+                        fishingDragRequested = false
+                        KuroEventBus.overlayFishingActive.set(false)
+                    }
+                    displaySleeping = true
+                    evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(true);")
+                    evalJs("window.KuroAndroid && window.KuroAndroid.onTrimMemory(true);")
                     webView?.onPause()
                 } else {
-                    webView?.onResume()
+                    val awake = isDeviceAwakeForOverlay()
+                    displaySleeping = !awake
+                    if (awake) {
+                        webView?.onResume()
+                        evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(false);")
+                    }
+                    applyOverlaySize()
+                    syncSettingsToJs()
                 }
                 KuroEventBus.postOverlayHiddenChanged(petHidden)
                 updateNotification()
@@ -140,7 +241,12 @@ class KuroOverlayService : Service(), KuroPetListener {
             petHidden = false
             KuroEventBus.postOverlayHiddenChanged(false)
             rootView?.visibility = View.VISIBLE
-            webView?.onResume()
+            val awake = isDeviceAwakeForOverlay()
+            displaySleeping = !awake
+            if (awake) {
+                webView?.onResume()
+                evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(false);")
+            }
             applyOverlayWindowFlags()
             applyOverlaySize()
             syncSettingsToJs()
@@ -169,8 +275,23 @@ class KuroOverlayService : Service(), KuroPetListener {
         }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!pageReady) return
+        val severe = petHidden || level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        if (severe || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            evalJs("window.KuroAndroid && window.KuroAndroid.onTrimMemory($severe);")
+        }
+    }
+
     override fun onDestroy() {
+        unregisterScreenStateReceiver()
         KuroEventBus.unregister(this)
+        overlayFishingActive = false
+        fishingDragRequested = false
+        santaBubbleVisible = false
+        KuroEventBus.overlayFishingActive.set(false)
         KuroEventBus.postOverlayStateChanged(false)
         detachOverlayWindow()
         super.onDestroy()
@@ -223,6 +344,7 @@ class KuroOverlayService : Service(), KuroPetListener {
         val skinLabel = "${curSkin.emoji} ${KuroI18n.skinName(this, curSkin.id)}"
         val statusText = when {
             petHidden -> KuroI18n.t(this, "notif_hidden")
+            overlayFishingActive -> KuroI18n.t(this, "notif_fishing")
             locked -> KuroI18n.t(this, "notif_locked")
             else -> String.format(KuroI18n.t(this, "notif_active_fmt"), skinLabel)
         }
@@ -244,7 +366,7 @@ class KuroOverlayService : Service(), KuroPetListener {
         val locked = KuroPrefs.isTouchThroughLocked(this)
         val breed = KuroPrefs.getBreed(this)
         val lang = KuroI18n.resolveLocale(this)
-        return "$petHidden|$locked|$breed|$lang"
+        return "$petHidden|$overlayFishingActive|$locked|$breed|$lang"
     }
 
     private fun startForegroundWithNotification() {
@@ -280,8 +402,12 @@ class KuroOverlayService : Service(), KuroPetListener {
             "98" -> 225f
             else -> 220f
         }
-        val w = (baseWdp * scale * density).roundToInt().coerceAtLeast((90 * density).roundToInt())
-        val h = (baseHdp * scale * density).roundToInt().coerceAtLeast((95 * density).roundToInt())
+        var w = (baseWdp * scale * density).roundToInt().coerceAtLeast((90 * density).roundToInt())
+        var h = (baseHdp * scale * density).roundToInt().coerceAtLeast((95 * density).roundToInt())
+        if (overlayFishingActive) {
+            w = w.coerceAtLeast((220 * density).roundToInt())
+            h = h.coerceAtLeast((235 * density).roundToInt())
+        }
         return w to h
     }
 
@@ -321,8 +447,53 @@ class KuroOverlayService : Service(), KuroPetListener {
         }
         layoutParams = lp
 
+        val dragSlop = 10f * dm.density
+        var downRawX = 0f
+        var downRawY = 0f
+        var prevRawX = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        var lastTapAt = 0L
+        var lastDragVelMs = 0L
+
         val container = object : FrameLayout(this) {
-            override fun onInterceptTouchEvent(ev: MotionEvent?): Boolean = true
+            override fun onInterceptTouchEvent(ev: MotionEvent?): Boolean {
+                if (!overlayFishingActive) return true
+                if (ev == null) return false
+                val curLp = this@KuroOverlayService.layoutParams ?: return false
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        KuroEventBus.markPetTouchDown()
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        prevRawX = ev.rawX
+                        startX = curLp.x
+                        startY = curLp.y
+                        dragging = false
+                        fishingDragRequested = false
+                        return false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (fishingDragRequested) {
+                            fishingDragRequested = false
+                            dragging = true
+                            downRawX = ev.rawX
+                            downRawY = ev.rawY
+                            prevRawX = ev.rawX
+                            startX = curLp.x
+                            startY = curLp.y
+                            return true
+                        }
+                        return false
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        fishingDragRequested = false
+                        return false
+                    }
+                }
+                return false
+            }
         }.apply {
             setBackgroundColor(Color.TRANSPARENT)
         }
@@ -340,6 +511,63 @@ class KuroOverlayService : Service(), KuroPetListener {
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            addJavascriptInterface(object {
+                @JavascriptInterface
+                fun onMemoryTrimHint() {
+                    post { clearCache(false) }
+                }
+
+                @JavascriptInterface
+                fun getFishingStateJson(): String =
+                    KuroPrefs.fishingStateToJson(
+                        KuroPrefs.getFishingState(this@KuroOverlayService),
+                        forceInactive = !overlayFishingActive
+                    ).toString()
+
+                @JavascriptInterface
+                fun getKnittingStateJson(): String =
+                    KuroPrefs.knittingStateToJson(
+                        KuroPrefs.getKnittingState(this@KuroOverlayService)
+                    ).toString()
+
+                @JavascriptInterface
+                fun onFishingStateChanged(json: String) {
+                    post {
+                        val st = KuroPrefs.mergeFishingStateFromJson(this@KuroOverlayService, json)
+                        val prevActive = overlayFishingActive
+                        overlayFishingActive = st.active
+                        KuroEventBus.overlayFishingActive.set(st.active)
+                        if (!st.active) {
+                            fishingDragRequested = false
+                        }
+                        if (prevActive != st.active) {
+                            applyOverlaySize()
+                            updateNotification()
+                        }
+                        KuroEventBus.postFishingStateChanged(st, "overlay")
+                    }
+                }
+
+                @JavascriptInterface
+                fun onFishingDragRequested() {
+                    if (overlayFishingActive) {
+                        fishingDragRequested = true
+                    }
+                }
+
+                @JavascriptInterface
+                fun onKnittingStateChanged(json: String) {
+                    post {
+                        val next = KuroPrefs.mergeKnittingStateFromJson(this@KuroOverlayService, json)
+                        KuroEventBus.postKnittingStateChanged(next, "overlay")
+                    }
+                }
+
+                @JavascriptInterface
+                fun onSantaBubbleVisible(visible: Boolean) {
+                    santaBubbleVisible = visible
+                }
+            }, "KuroAndroidHost")
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView,
@@ -350,6 +578,12 @@ class KuroOverlayService : Service(), KuroPetListener {
                     pageReady = true
                     android.util.Log.i("KuroCat", "overlayWebViewReady url=$url")
                     syncSettingsToJs()
+                    val shouldSleep = petHidden || !isDeviceAwakeForOverlay()
+                    displaySleeping = shouldSleep
+                    if (shouldSleep) {
+                        evalJs("window.__kuroSetDisplaySleeping && window.__kuroSetDisplaySleeping(true);")
+                        webView?.onPause()
+                    }
                 }
             }
             loadUrl("https://appassets.androidplatform.net/assets/web/android-web.html")
@@ -362,16 +596,6 @@ class KuroOverlayService : Service(), KuroPetListener {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-
-        val dragSlop = 10f * dm.density
-        var downRawX = 0f
-        var downRawY = 0f
-        var prevRawX = 0f
-        var startX = 0
-        var startY = 0
-        var dragging = false
-        var lastTapAt = 0L
-        var lastDragVelMs = 0L
 
         container.setOnTouchListener { _, ev ->
             val curLp = layoutParams ?: return@setOnTouchListener false
@@ -394,7 +618,9 @@ class KuroOverlayService : Service(), KuroPetListener {
                         dragging = true
                         prevRawX = ev.rawX
                         lastDragVelMs = 0L
-                        evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(true, 0);")
+                        if (!overlayFishingActive) {
+                            evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(true, 0);")
+                        }
                     }
                     if (dragging) {
                         val metrics = resources.displayMetrics
@@ -406,13 +632,15 @@ class KuroOverlayService : Service(), KuroPetListener {
                             windowManager.updateViewLayout(container, curLp)
                         } catch (_: Throwable) {
                         }
-                        val nowMs = SystemClock.uptimeMillis()
-                        if (nowMs - lastDragVelMs >= 20L) {
-                            val vx = ((ev.rawX - prevRawX) / metrics.widthPixels.coerceAtLeast(1)) * 68f
-                            prevRawX = ev.rawX
-                            lastDragVelMs = nowMs
-                            if (vx.isFinite()) {
-                                evalJs("window.KuroAndroid && window.KuroAndroid.updateDragVelocity($vx);")
+                        if (!overlayFishingActive) {
+                            val nowMs = SystemClock.uptimeMillis()
+                            if (nowMs - lastDragVelMs >= 20L) {
+                                val vx = ((ev.rawX - prevRawX) / metrics.widthPixels.coerceAtLeast(1)) * 68f
+                                prevRawX = ev.rawX
+                                lastDragVelMs = nowMs
+                                if (vx.isFinite()) {
+                                    evalJs("window.KuroAndroid && window.KuroAndroid.updateDragVelocity($vx);")
+                                }
                             }
                         }
                     }
@@ -421,9 +649,12 @@ class KuroOverlayService : Service(), KuroPetListener {
                 MotionEvent.ACTION_UP -> {
                     if (dragging) {
                         dragging = false
-                        evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(false, 0);")
+                        fishingDragRequested = false
+                        if (!overlayFishingActive) {
+                            evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(false, 0);")
+                        }
                         KuroPrefs.setOverlayPos(this@KuroOverlayService, curLp.x, curLp.y)
-                    } else {
+                    } else if (!overlayFishingActive) {
                         val now = System.currentTimeMillis()
                         if (now - lastTapAt < 340L) {
                             lastTapAt = 0L
@@ -445,7 +676,10 @@ class KuroOverlayService : Service(), KuroPetListener {
                 MotionEvent.ACTION_CANCEL -> {
                     if (dragging) {
                         dragging = false
-                        evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(false, 0);")
+                        fishingDragRequested = false
+                        if (!overlayFishingActive) {
+                            evalJs("window.KuroAndroid && window.KuroAndroid.setDragging(false, 0);")
+                        }
                         KuroPrefs.setOverlayPos(this@KuroOverlayService, curLp.x, curLp.y)
                     }
                     true
@@ -461,6 +695,7 @@ class KuroOverlayService : Service(), KuroPetListener {
 
     private fun detachOverlayWindow() {
         pageReady = false
+        santaBubbleVisible = false
         val root = rootView
         val wv = webView
         rootView = null
@@ -520,19 +755,37 @@ class KuroOverlayService : Service(), KuroPetListener {
     }
 
     private fun syncSettingsToJs() {
-        val json = KuroPrefs.toJsJson(this, KuroEventBus.privacyActive.get())
+        val json = KuroPrefs.toJsJson(
+            ctx = this,
+            privacyActive = KuroEventBus.privacyActive.get(),
+            audioMuted = false,
+            hostRole = "overlay",
+            countTypingKeys = true
+        )
         val escaped = JSONObject.quote(json)
         evalJs("window.KuroAndroid && window.KuroAndroid.setSettings($escaped);")
     }
 
+    private fun syncFishingStateToJs(state: KuroFishingState) {
+        val json = KuroPrefs.fishingStateToJson(state, forceInactive = !overlayFishingActive).toString()
+        val escaped = JSONObject.quote(json)
+        evalJs("window.KuroAndroid && window.KuroAndroid.syncFishingState($escaped);")
+    }
+
+    private fun syncKnittingStateToJs(state: KuroKnittingState) {
+        val json = KuroPrefs.knittingStateToJson(state).toString()
+        val escaped = JSONObject.quote(json)
+        evalJs("window.KuroAndroid && window.KuroAndroid.syncKnittingState($escaped);")
+    }
+
     override fun onTypingBurst(count: Int, kind: String) {
-        if (petHidden) return
+        if (petHidden || displaySleeping) return
         val safeKind = JSONObject.quote(kind)
         evalJs("window.KuroAndroid && window.KuroAndroid.onTypingBurst($count, $safeKind);")
     }
 
     override fun onHardwareKey(vk: Int, isDown: Boolean, repeat: Boolean) {
-        if (petHidden) return
+        if (petHidden || displaySleeping) return
         if (isDown) {
             evalJs("window.KuroAndroid && window.KuroAndroid.onKeyDown($vk, $repeat);")
         } else {
@@ -541,13 +794,13 @@ class KuroOverlayService : Service(), KuroPetListener {
     }
 
     override fun onGamepadState(json: String) {
-        if (petHidden) return
+        if (petHidden || displaySleeping) return
         val escaped = JSONObject.quote(json)
         evalJs("window.KuroAndroid && window.KuroAndroid.onGamepadState($escaped);")
     }
 
     override fun onScreenTap(nx: Float, ny: Float) {
-        if (petHidden) return
+        if (petHidden || displaySleeping) return
         evalJs("window.KuroAndroid && window.KuroAndroid.onScreenTap($nx, $ny, false);")
     }
 
@@ -567,5 +820,61 @@ class KuroOverlayService : Service(), KuroPetListener {
         applyOverlaySize()
         syncSettingsToJs()
         updateNotification()
+    }
+
+    override fun onFishingStateChanged(state: KuroFishingState, source: String) {
+        if (source != "overlay") {
+            syncFishingStateToJs(state)
+        }
+    }
+
+    override fun onKnittingStateChanged(state: KuroKnittingState, source: String) {
+        if (source != "overlay") {
+            syncKnittingStateToJs(state)
+        }
+    }
+
+    override fun onOverlayKnittingCommand(action: String, arg: String?) {
+        when (action) {
+            "toggle-santa-hat" -> {
+                val wear = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setWearSantaHat($wear);")
+            }
+            "dismiss-santa-bubble" -> {
+                evalJs("window.KuroAndroid && window.KuroAndroid.dismissSantaHatBubble();")
+            }
+        }
+    }
+
+    override fun onOverlayFishingCommand(action: String, arg: String?) {
+        when (action) {
+            "start" -> {
+                if (petHidden) return
+                evalJs("window.KuroAndroid && window.KuroAndroid.startFishing();")
+            }
+            "stop" -> {
+                evalJs("window.KuroAndroid && window.KuroAndroid.stopFishing();")
+            }
+            "set-rule-mode" -> {
+                val safe = JSONObject.quote(if (arg == "focus") "focus" else "casual")
+                evalJs("window.KuroAndroid && window.KuroAndroid.setFishingRuleMode($safe);")
+            }
+            "set-play-mode" -> {
+                val safe = JSONObject.quote(if (arg == "manual") "manual" else "companion")
+                evalJs("window.KuroAndroid && window.KuroAndroid.setFishingPlayMode($safe);")
+            }
+            "set-typing-count" -> {
+                val enabled = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setFishingTypingCount($enabled);")
+            }
+            "toggle-crown" -> {
+                val wear = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setWearCrown($wear);")
+            }
+            "toggle-gold-rod" -> {
+                val use = arg == "true"
+                evalJs("window.KuroAndroid && window.KuroAndroid.setUseGoldRod($use);")
+            }
+        }
     }
 }

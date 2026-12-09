@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="website/public/assets/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
+  <img src="docs/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
   <h1>KuroCat — 多角色扩展衍生版</h1>
   <p>
-    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.1.7</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
-    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 13 款高清 Q 版大头带尾巴（第三只手）角色（含 9 款 AI 拟人同人）· Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
+    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.2.2</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
+    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 奶蛙 3D + 13 款高清 Q 版大头带尾巴角色（全员适配帆船钓鱼与皮肤广场）· Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
   </p>
 
   <p>
@@ -29,14 +29,14 @@
 <table>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="docs/wake-pet-demo.webp" alt="KuroCat 3D 小黑猫实机演示" width="320" />
+      <img src="docs/hero-demo.webp" alt="KuroCat 3D 小黑猫实机演示" width="320" />
       <br />
-      <strong>🐈‍⬛ 3D / 2D 官方猫咪（含名牌、耳机与午睡互动）</strong>
+      <strong>🐈‍⬛ 3D / 2D 官方猫咪 &amp; 奶蛙 3D（含皮肤广场、名牌、耳机与午睡互动）</strong>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="docs/whale-demo.webp" alt="KuroCat 4× 高清大肥鱼鲸鱼娘实机演示" width="320" />
+      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 款高清 Q 版伴侣帆船钓鱼实机演示" width="320" />
       <br />
-      <strong>🐳 大肥鱼（4× AI 超分辨率高清重制 · 鲸鱼尾第三只手）</strong>
+      <strong>⛵ 全员适配上游 v5.2.2 帆船钓鱼（草帽/皇冠 + Live2D 盯漂 + 专属尾巴摇摆）</strong>
     </td>
   </tr>
 </table>
@@ -76,7 +76,7 @@
 | **🪟 Windows (x64)** | Windows 10 / 11（65% / 98% / 108% / MacBook 布局） | `*-x64-setup.exe` · `*-win-x64-*.zip` 便携版 |
 | **🍎 macOS (Universal)** | Apple Silicon + Intel 双架构（原生支持白/黑 MacBook 键盘与触控板） | `*-macos-universal.dmg` · `*.app.tar.gz` |
 | **🐧 Linux (AMD64 / ARM64)** | Ubuntu / Debian / 树莓派 / 飞腾 / 鲲鹏 | `*-linux-amd64.deb` / `.AppImage` · `arm64` |
-| **🐉 银河麒麟 V10 SP1** | 原生 GTK3 + WebKitGTK-4.0 专版（GLIBC 2.31） | `*-kylin-v10-amd64.deb` · `arm64.deb` |
+| **🐉 银河麒麟 V10 / UOS 20** | 原生 GTK3 + WebKitGTK-4.0 专版（GLIBC 2.28，`amd64` / `arm64` / `loongarch64`） | `*-kylin-v10-*.deb` · `*-uos20-kylin-*.tar.gz` |
 
 <details>
 <summary>🍎 <b>macOS 首次启动与权限提示</b></summary>
@@ -91,9 +91,10 @@
 
 ## ✨ 衍生版优化与核心特性
 
-在完整继承上游 KuroCat `v5.1.7`（3D/2D 猫咪、大肥鱼、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、多会话 AI 状态气泡、双语鱼形名牌、全屏避让、低内存运行时、跨平台原生优化）的基础上，本衍生版重点增强：
+在完整继承上游 KuroCat `v5.2.2`（帆船钓鱼与 1% 黄金皇冠、皮肤与饰品广场开放角色原生渲染、3D 奶蛙、圣诞织帽、AI 思考姿态与 Token/费用气泡、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、Debian 10 / UOS 20 / 银河麒麟 V10 / LoongArch64 原生包）的基础上，本衍生版重点增强：
 
-- **🎨 13 款统一高清 Q 版多皮肤伴侣（含 9 款 AI 拟人同人）**：大肥鱼 4 套表情升级为 `896×1112` 高清重制，并与铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版，以及全新加入的 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳实时眼球追踪）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 共享同一套轻量原生 2D 高清 Q 版渲染引擎，全部支持 Live2D 视线追踪、专属袖口/企鹅软爪、键鼠+尾巴三肢并发、输密码遮眼与贴边偷看。
+- **⛵ 全员适配上游帆船钓鱼 & 皮肤衣橱**：全部 13 款高清 Q 版大头角色（大肥鱼、铃兰·时光花园、疯帽子/经典奶龙及 9 款 AI 拟人角色）均原生接入 `v5.2.2` 帆船钓鱼场景（逐角色校准草帽与 1% 黄金皇冠锚点、Live2D 盯浮漂、自定义袖口/软爪握竿摇轮、专属尾巴船侧摆动）与皮肤衣橱高清缩略图预览。
+- **🎨 13 款统一高清 Q 版多皮肤伴侣（精修全员眼眶）**：大肥鱼 4 套表情升级为 `896×1112` 高清重制，并与铃兰·时光花园、奶龙·疯帽子、奶龙·经典原版，以及 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳实时眼球追踪）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 共享同一套轻量原生 2D 高清 Q 版渲染引擎，全部支持非对称精准眼眶 Live2D 视线追踪、2× HiDPI 刘海遮罩、AI 思考托腮姿态、键鼠+尾巴三肢并发、输密码遮眼与贴边偷看。
 - **🐾 12 种角色专属「尾巴第三只手」**：大肥鱼鲸鱼尾、铃兰全新**蓝金蕾丝蝴蝶结长飘带尾**、奶龙 Q 弹恐龙尾、豆包红针织围巾流苏长飘带、GPT 珍珠白银鳞龙尾、Gemini 蓝紫星光蓬松猫尾、咕咕嘎嘎圆润黑灰企鹅小肥尾、Grok 黑金暗红哥特恶魔箭尾、Qwen 青紫云纹丝绸流苏飘带、Kimi 银紫新月星纱长飘带、GLM 玄黑雪尖蓬松狐尾、MiniMax 珊瑚橘海螺珠光缎带尾，打字连击或键鼠并发时自动甩尾拍键。
 - **💬 贴头居中 AI 状态气泡**：为全部 13 款高清 Q 版角色（含龙角、猫耳、狐耳、贝雷帽、皇冠与疯帽子高礼帽高度补偿及 OBS 场景）精准校准 `Codex` / `Claude` / `MCP` 状态提示框位置。
 - **⚡ 轻量全平台流水线同步**：完整继承上游 Windows / macOS Universal / Linux (`amd64` + `arm64`) / 银河麒麟 V10 多平台 GitHub Actions 自动构建与单元测试。

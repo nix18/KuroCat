@@ -185,8 +185,13 @@ test('catSkins & agentCompanion unify all 13 illustrated chibi breeds cleanly', 
   ];
   for (const id of all13) {
     assert.equal(catSkins.isIllustratedBreed(id), true, `Expected isIllustratedBreed(${id})=true`);
+    assert.equal(catSkins.isNonCatBreedId(id), true, `Expected isNonCatBreedId(${id})=true`);
+    assert.equal(catSkins.supportsAnyPlazaAccessories(id), false, `${id} should disable cat/plaza accessories`);
+    assert.equal(catSkins.isPlazaAccessorySlotSupportedForBreed(id, 'headTop'), false);
   }
-  assert.equal(catSkins.DEFAULT_BUILTIN_CATS.length, 15);
+  assert.equal(catSkins.DEFAULT_BUILTIN_CATS.length, 16);
+  assert.equal(catSkins.isNonCatBreedId('naiwa'), true);
+  assert.equal(catSkins.isPlazaAccessorySlotSupportedForBreed('naiwa', 'headTop'), true);
   assert.equal(catSkins.isIllustratedBreed('black'), false);
   assert.equal(catSkins.isIllustratedBreed('ragdoll'), false);
   assert.equal(catSkins.isNailongFamily('nailong'), true);
@@ -287,6 +292,26 @@ test('DaFeiYuRenderer renders body, third-hand tail slap, privacy, and edge-peek
     renderer.update(0.016, now + 120, privLayout);
     renderer.renderBody(ctx, now + 120, privLayout, 0);
     renderer.renderForeground(ctx, 0.016, now + 120, privLayout);
+
+    // 2D Fishing mode: step, computeFishingMetrics, renderFishingBody, drawFishingArm & crown anchor
+    const deskCrown = renderer.getDesktopCrownAnchor(now + 130, layout);
+    assert.ok(Number.isFinite(deskCrown.x) && Number.isFinite(deskCrown.y));
+
+    const fishPose = { headTilt: 0.08, eyeLookX: 0.45, eyeLookY: 0.35, happy: false, curious: 0.6, tailBoost: 0.5 };
+    renderer.stepFishing(0.016, now + 140, fishPose);
+    const fishMetrics = renderer.computeFishingMetrics(now + 140, layout, fishPose, 210, 352);
+    assert.ok(fishMetrics.leftShoulder.x < fishMetrics.rightShoulder.x, `${id} fishing shoulders ordered`);
+    assert.ok(fishMetrics.crownY < fishMetrics.headY, `${id} fishing crown must sit above eyes`);
+    const fishCtx = makeMockCtx();
+    renderer.renderFishingBody(fishCtx.ctx, now + 140, layout, fishPose, 210, 352);
+    renderer.drawFishingArm(fishCtx.ctx, 'left', fishMetrics.leftShoulder.x, fishMetrics.leftShoulder.y, 240, 290, 0.2);
+    renderer.drawFishingArm(fishCtx.ctx, 'right', fishMetrics.rightShoulder.x, fishMetrics.rightShoulder.y, 255, 296, 0.2);
+    assert.ok(fishCtx.calls.includes('drawImage'), `${id} fishing should draw chibi sprite`);
+    assert.ok(fishCtx.calls.includes('fill'), `${id} fishing should draw signature tail & sleeves`);
+
+    // Happy catch + privacy mode during fishing
+    renderer.renderFishingBody(fishCtx.ctx, now + 160, layout, { happy: true }, 210, 352);
+    renderer.renderFishingBody(fishCtx.ctx, now + 180, privLayout, null, 210, 352);
 
     renderer.onKeyUp(0x41);
     renderer.onKeyUp(0x0d);

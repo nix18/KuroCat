@@ -352,7 +352,7 @@ pub fn classify_windows_foreground(
         return None;
     }
 
-    if EXCLUDED_EXES.contains(&exe_name) || is_heavy_gpu_workstation_exe(exe_name) {
+    if EXCLUDED_EXES.contains(&exe_name) || classify_windows_heavy_gpu_app(&path_lower) {
         return None;
     }
 
@@ -403,6 +403,13 @@ pub fn classify_macos_foreground(bundle_id: &str, app_name: &str) -> Option<Stri
         return None;
     }
 
+    // Exclude drawing apps and heavy CAD/3D tools first (matching Windows & Linux)
+    if classify_macos_drawing_app(bundle_id, app_name).is_some()
+        || classify_macos_heavy_gpu_app(bundle_id, app_name)
+    {
+        return None;
+    }
+
     // Exclude system/browsers/media/productivity
     if bid.starts_with("com.apple.")
         || bid.contains("google.chrome")
@@ -430,6 +437,8 @@ pub fn classify_macos_foreground(bundle_id: &str, app_name: &str) -> Option<Stri
         "hoyoverse",
         "genshin",
         "starrail",
+        "zenless",
+        "wuthering",
         "minecraft",
         "roblox",
         "dota2",
@@ -444,6 +453,19 @@ pub fn classify_macos_foreground(bundle_id: &str, app_name: &str) -> Option<Stri
         "rimworld",
         "civilization",
         "osu!",
+        "cyberpunk",
+        "residentevil",
+        "deathstranding",
+        "nomanssky",
+        "liesofp",
+        "palworld",
+        "valheim",
+        "terraria",
+        "celeste",
+        "slaythespire",
+        "deadcells",
+        "crossover",
+        "whisky",
         "unity.player",
         "unrealengine",
         "valvesoftware.source",
@@ -499,16 +521,27 @@ pub fn classify_windows_drawing_app(exe_path: &str) -> Option<&'static str> {
     None
 }
 
-/// Heavy DirectX/OpenGL CAD, BIM, and 3D DCC viewport applications that benefit from KuroCat's
-/// automatic 30 FPS GPU/DWM-saving Eco Mode without triggering gaming headphones.
+/// Heavy DirectX/OpenGL CAD, BIM, MCAD, CAE, CAM, EDA, 3D DCC, Slicer, and Game Engine viewport
+/// applications that benefit from KuroCat's automatic 30 FPS GPU/DWM-saving Eco Mode, passive
+/// Raw Input mouse, and UIA-skip without triggering gaming headphones.
+/// Note: 2D drawing apps (`photoshop.exe`, `illustrator.exe`, `clipstudiopaint.exe`, `sai.exe`,
+/// `sai2.exe`, `krita.exe`, `cubismeditor.exe`) are intentionally kept OUT of this list because
+/// they rely on `KNOWN_DRAWING_EXES` and 60 FPS pen ink tracking.
 const HEAVY_GPU_WORKSTATION_EXES: &[&str] = &[
+    // AutoCAD / Autodesk / 2D & 3D CAD / Viewers
     "acad.exe",
     "acadlt.exe",
     "acwebbrowser.exe",
     "adcefwebbrowser.exe",
+    "dwgtrueview.exe",
+    "dwgviewr.exe",
+    "roamer.exe",
+    "dwgfastview.exe",
     "zwcad.exe",
     "zwcadm.exe",
     "zw3d.exe",
+    "zwviewer.exe",
+    "cadbro.exe",
     "gcad.exe",
     "gstarcad.exe",
     "bricscad.exe",
@@ -520,13 +553,31 @@ const HEAVY_GPU_WORKSTATION_EXES: &[&str] = &[
     "caxadraft.exe",
     "cutecad.exe",
     "cutocad.exe",
+    "crowncad.exe",
+    "sinovation.exe",
+    "thsware.exe",
+    "microstation.exe",
+    "ustation.exe",
+    // BIM / Architecture / Structural / Cost Engineering
     "revit.exe",
     "navisworks.exe",
     "archicad.exe",
     "sketchup.exe",
     "civil3d.exe",
     "tarch.exe",
+    "pkpm.exe",
+    "pmcad.exe",
+    "satwe.exe",
+    "yjk.exe",
+    "yjks.exe",
+    "yjkdesign.exe",
+    "glodon.exe",
+    "bimmake.exe",
+    "tekla.exe",
+    // MCAD / CAE / CAM
     "sldworks.exe",
+    "edrawings.exe",
+    "emodelviewer.exe",
     "inventor.exe",
     "ugraf.exe",
     "cnext.exe",
@@ -535,6 +586,39 @@ const HEAVY_GPU_WORKSTATION_EXES: &[&str] = &[
     "solidedge.exe",
     "fusion360.exe",
     "rhino.exe",
+    "ironcad.exe",
+    "powermill.exe",
+    "ansys.exe",
+    "abaqus.exe",
+    "comsol.exe",
+    "mastercam.exe",
+    "openscad.exe",
+    "plasticity.exe",
+    "shapr3d.exe",
+    // EDA / PCB / Circuit Simulation
+    "altium.exe",
+    "dxp.exe",
+    "kicad.exe",
+    "pcbnew.exe",
+    "eeschema.exe",
+    "gerbview.exe",
+    "allegro.exe",
+    "pads.exe",
+    "powerpcb.exe",
+    "protel.exe",
+    "lceda.exe",
+    "multisim.exe",
+    "ltspice.exe",
+    // 3D Printing Slicers
+    "bambu-studio.exe",
+    "bambustudio.exe",
+    "orca-slicer.exe",
+    "orcaslicer.exe",
+    "prusa-slicer.exe",
+    "prusaslicer.exe",
+    "ultimaker-cura.exe",
+    "cura.exe",
+    // 3D DCC / Rendering / Video Grading / Game Engines
     "3dsmax.exe",
     "maya.exe",
     "blender.exe",
@@ -542,17 +626,27 @@ const HEAVY_GPU_WORKSTATION_EXES: &[&str] = &[
     "houdini.exe",
     "houdinifx.exe",
     "zbrush.exe",
+    "d5_render.exe",
+    "d5render.exe",
+    "enscape.exe",
+    "substance painter.exe",
+    "adobe substance 3d painter.exe",
+    "adobe substance 3d designer.exe",
+    "marmoset.exe",
+    "resolve.exe",
     "unrealeditor.exe",
     "ue4editor.exe",
     "unity.exe",
+    "godot.exe",
 ];
 
-/// Distinctive CAD/BIM product family prefixes whose versioned binaries (e.g. `zwcad2024.exe`,
-/// `gstarcad2024.exe`, `bricscadv24.exe`, `caxa2024.exe`, `revit2024.exe`) cannot collide with
-/// ordinary desktop apps or browsers.
+/// Distinctive CAD/BIM/CAE/EDA/3D product family prefixes whose versioned binaries (e.g.
+/// `zwcad2024.exe`, `gstarcad2024.exe`, `bricscadv24.exe`, `caxa2024.exe`, `revit2024.exe`,
+/// `glodon_bim5d.exe`, `t20arch_v9.exe`) cannot collide with ordinary desktop apps or browsers.
 const HEAVY_GPU_WORKSTATION_PREFIXES: &[&str] = &[
     "zwcad",
     "zw3d",
+    "zwviewer",
     "gstarcad",
     "bricscad",
     "draftsight",
@@ -560,20 +654,68 @@ const HEAVY_GPU_WORKSTATION_PREFIXES: &[&str] = &[
     "caxa",
     "cutecad",
     "cutocad",
+    "cadreader",
+    "minicad",
+    "mxcad",
+    "xjcad",
+    "yccad",
+    "kmcad",
     "revit",
     "archicad",
     "sketchup",
     "civil3d",
+    "pkpm",
+    "glodon",
+    "bimmake",
+    "bim5d",
+    "tekla",
+    "freecad",
+    "qcad",
+    "librecad",
+    "altium",
+    "kicad",
+    "lceda",
+    "easyeda",
+    "orcad",
+    "ansys",
+    "abaqus",
+    "comsol",
+    "mastercam",
+    "vectorworks",
+    "allplan",
+    "lumion",
+    "twinmotion",
+    "keyshot",
+    "solidworks",
+    "t20arch",
+    "t20elec",
+    "t20hvac",
+    "t20wt",
+    "t20stru",
+    "t20cad",
 ];
 
-/// Shorter or word-prefix CAD stems that require a version/edition/separator suffix so ordinary
-/// apps such as `academy.exe`, `inventory.exe`, `gcadapter.exe`, or `tarchive.exe` never match.
+/// Shorter or word-prefix CAD/BIM/EDA stems that require a version/edition/separator suffix so
+/// ordinary apps such as `academy.exe`, `inventory.exe`, `gcadapter.exe`, or `tarchive.exe`
+/// never match.
 const HEAVY_GPU_VERSIONED_PREFIXES: &[&str] = &[
     "acad",
     "gcad",
     "tarch",
     "inventor",
     "rhino",
+    "yjk",
+    "gtj",
+    "gcl",
+    "ggj",
+    "gqi",
+    "gccp",
+    "t20",
+    "tssd",
+    "tsdp",
+    "pads",
+    "godot",
+    "sldworks",
 ];
 
 fn is_cad_version_suffix(rest: &str) -> bool {
@@ -634,7 +776,11 @@ pub fn is_heavy_gpu_workstation_exe(exe_name: &str) -> bool {
 pub fn classify_windows_heavy_gpu_app(exe_path: &str) -> bool {
     let path_lower = exe_path.trim().replace('/', "\\").to_ascii_lowercase();
     let exe_name = path_lower.rsplit('\\').next().unwrap_or("");
-    is_heavy_gpu_workstation_exe(exe_name)
+    if is_heavy_gpu_workstation_exe(exe_name) {
+        return true;
+    }
+    // Path-guarded match for Altium Designer's generic binary name `X2.EXE`
+    exe_name == "x2.exe" && path_lower.contains("\\altium")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -673,6 +819,7 @@ pub fn classify_macos_heavy_gpu_app(bundle_id: &str, app_name: &str) -> bool {
         "org.blenderfoundation.blender",
         "com.autodesk.maya",
         "com.autodesk.autocad",
+        "com.autodesk.fusion",
         "com.maxon.cinema4d",
         "com.sidefx.houdini",
         "com.pixologic.zbrush",
@@ -680,9 +827,34 @@ pub fn classify_macos_heavy_gpu_app(bundle_id: &str, app_name: &str) -> bool {
         "com.unity3d.unityeditor",
         "com.blackmagic-design.davinciresolve",
         "org.godotengine.godot",
+        "com.mcneel.rhinoceros",
+        "com.sketchup",
+        "com.graphisoft.archicad",
+        "net.vectorworks",
+        "com.shapr3d",
+        "com.bambulab.bambu-studio",
+        "com.softfever3d.orca-slicer",
+        "com.prusa3d.slic3r",
+        "org.freecad",
+        "org.kicad",
+        "com.zwsoft.zwcad",
         "blender",
         "cinema 4d",
         "davinci resolve",
+        "rhinoceros",
+        "rhino",
+        "sketchup",
+        "archicad",
+        "fusion 360",
+        "freecad",
+        "kicad",
+        "vectorworks",
+        "shapr3d",
+        "bambu studio",
+        "orcaslicer",
+        "prusaslicer",
+        "zwcad",
+        "plasticity",
     ];
     MAC_HEAVY_GPU_MARKERS
         .iter()
@@ -757,7 +929,12 @@ pub fn classify_linux_drawing_app(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn classify_linux_heavy_gpu_app(wm_class: &str, exe_path: &str) -> bool {
+pub fn classify_linux_heavy_gpu_app(wm_class: &str, exe_path: &str, cmdline: &str) -> bool {
+    if let Some(win_exe) = extract_wine_or_proton_exe(cmdline) {
+        if classify_windows_heavy_gpu_app(&win_exe) {
+            return true;
+        }
+    }
     let cls = wm_class.trim().to_ascii_lowercase();
     let exe_name = exe_path
         .trim()
@@ -781,6 +958,14 @@ pub fn classify_linux_heavy_gpu_app(wm_class: &str, exe_path: &str) -> bool {
         "bambu-studio",
         "orca-slicer",
         "prusa-slicer",
+        "zwcad",
+        "bricscad",
+        "draftsight",
+        "plasticity",
+        "shapr3d",
+        "rhino",
+        "sketchup",
+        "archicad",
     ];
     LINUX_HEAVY_GPU_MARKERS
         .iter()
@@ -804,7 +989,7 @@ pub fn classify_linux_foreground(
 
     // 1) Never classify drawing apps, CAD/3D tools, browsers, terminals, IDEs, chat, video, or KuroCat as PC games
     if classify_linux_drawing_app(wm_class, exe_path, cmdline).is_some()
-        || classify_linux_heavy_gpu_app(wm_class, exe_path)
+        || classify_linux_heavy_gpu_app(wm_class, exe_path, cmdline)
     {
         return None;
     }
@@ -1044,6 +1229,193 @@ pub fn decide_auto_tablet_active(
     None
 }
 
+/// Pure policy for deciding when to run the OS HID drawing-tablet hardware probe (#161):
+/// `decide_auto_tablet_active()` only consults `hid_tablet_present` when a drawing app is active,
+/// so probing every 6s while no drawing app is foreground wastes IOKit/RawInput cycles (and on
+/// macOS repeatedly opened/closed `IOHIDManager` 6,000+ times over 10h of idle).
+/// - When no drawing app is foreground: skip (0 probes).
+/// - On initial entry into a drawing app: probe immediately.
+/// - While remaining inside a drawing app: re-probe every 75 ticks (~30s at 400ms tick).
+pub(crate) fn should_probe_hid_drawing_tablet(
+    drawing_app_active: bool,
+    was_drawing_app: bool,
+    ticks_since_last_probe: u32,
+) -> bool {
+    if !drawing_app_active {
+        return false;
+    }
+    !was_drawing_app || ticks_since_last_probe >= 75
+}
+
+/// Pure policy for switching Windows global mouse capture to zero-blocking passive Raw Input
+/// (`RIDEV_INPUTSINK`) whenever either a PC game OR a heavy DirectX/OpenGL CAD/3D app is active,
+/// preventing `WH_MOUSE_LL` from blocking `RawInputThread` on 1000–8000Hz mice.
+pub(crate) fn should_use_passive_raw_mouse(game_active: bool, heavy_gpu_active: bool) -> bool {
+    game_active || heavy_gpu_active
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+struct CadPidRehookState {
+    pid: u32,
+    last_hwnd: isize,
+    rehooks_done: u8,
+    last_rehook_at: std::time::Instant,
+    stage_anchor: std::time::Instant,
+    next_settle_stage: usize,
+    kb_tick_in_cad: u32,
+    confirmed_kb_alive: bool,
+}
+
+/// Piggybacks on the existing 400ms foreground window watcher (zero extra threads or process
+/// scans) to move KuroCat's `WH_KEYBOARD_LL` back to the head of Windows' LIFO hook chain when
+/// a heavy CAD/3D app (e.g. AutoCAD 2020 + slow ARX/LISP/command-line plugins) is launched *after*
+/// KuroCat and installs a swallowing keyboard hook ahead of ours (#185).
+///
+/// Re-hooks up to 10 times per CAD PID:
+/// 1. First time the CAD PID enters the foreground (after `WH_KEYBOARD_LL` is ready).
+/// 2. When that CAD PID switches to a new top-level window (e.g. splash screen -> main MDI frame)
+///    or re-enters foreground after >= 2s while still unconfirmed (refreshing `stage_anchor`).
+/// 3. Staged settle schedule anchored at `stage_anchor` (`4s -> 10s -> 20s -> 35s -> 60s`) for
+///    slow ARX / BIM plugin initialization.
+/// Stops immediately as soon as any real confirming typing keystroke arrives while the main CAD
+/// window (`allow_confirm == true`, excluding `#32770` Open/Save dialogs) stays foreground.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct CadKeyboardRehookGuard {
+    active_cad_pid: Option<u32>,
+    entries: Vec<CadPidRehookState>,
+}
+
+#[cfg(any(windows, test))]
+impl CadKeyboardRehookGuard {
+    const MAX_TRACKED_PIDS: usize = 16;
+    const MAX_REHOOKS_PER_PID: u8 = 10;
+    const REENTRY_MIN_GAP: Duration = Duration::from_secs(2);
+    const SETTLE_DELAYS: &'static [Duration] = &[
+        Duration::from_secs(4),
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(35),
+        Duration::from_secs(60),
+    ];
+
+    pub(crate) fn on_paused(&mut self) {
+        self.active_cad_pid = None;
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        is_heavy_cad_fg: bool,
+        fg_pid: u32,
+        fg_hwnd: isize,
+        last_typing_kb_tick: u32,
+        allow_confirm: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if !is_heavy_cad_fg || fg_pid == 0 || fg_hwnd == 0 {
+            self.active_cad_pid = None;
+            return false;
+        }
+
+        let stayed_in_same_cad = self.active_cad_pid == Some(fg_pid);
+        self.active_cad_pid = Some(fg_pid);
+
+        if let Some(pos) = self.entries.iter().position(|e| e.pid == fg_pid) {
+            let entry = &mut self.entries[pos];
+            // Only confirm alive when WH_KEYBOARD_LL delivered a genuine typing keystroke *while*
+            // this CAD PID stayed in the foreground on a non-dialog window (`allow_confirm`).
+            if stayed_in_same_cad
+                && allow_confirm
+                && last_typing_kb_tick != 0
+                && last_typing_kb_tick != entry.kb_tick_in_cad
+            {
+                entry.confirmed_kb_alive = true;
+                entry.kb_tick_in_cad = last_typing_kb_tick;
+                entry.last_hwnd = fg_hwnd;
+                return false;
+            }
+            // Absorb external typing (Alt-Tab back) OR Win32 `#32770` Open/Save dialog typing into
+            // the baseline so returning to the main CAD viewport cannot falsely confirm alive.
+            if !stayed_in_same_cad || !allow_confirm {
+                entry.kb_tick_in_cad = last_typing_kb_tick;
+            }
+            if entry.confirmed_kb_alive {
+                entry.last_hwnd = fg_hwnd;
+                return false;
+            }
+            if entry.rehooks_done >= Self::MAX_REHOOKS_PER_PID {
+                entry.last_hwnd = fg_hwnd;
+                return false;
+            }
+
+            let elapsed = now.saturating_duration_since(entry.last_rehook_at);
+            let hwnd_changed = fg_hwnd != entry.last_hwnd;
+            entry.last_hwnd = fg_hwnd;
+
+            if !stayed_in_same_cad || hwnd_changed {
+                entry.stage_anchor = now;
+                entry.next_settle_stage = 0;
+                if elapsed >= Self::REENTRY_MIN_GAP {
+                    entry.rehooks_done = entry.rehooks_done.saturating_add(1);
+                    entry.last_rehook_at = now;
+                    entry.kb_tick_in_cad = last_typing_kb_tick;
+                    return true;
+                }
+                return false;
+            }
+
+            let stage_elapsed = now.saturating_duration_since(entry.stage_anchor);
+            if entry.next_settle_stage < Self::SETTLE_DELAYS.len()
+                && stage_elapsed >= Self::SETTLE_DELAYS[entry.next_settle_stage]
+            {
+                while entry.next_settle_stage < Self::SETTLE_DELAYS.len()
+                    && stage_elapsed >= Self::SETTLE_DELAYS[entry.next_settle_stage]
+                {
+                    entry.next_settle_stage += 1;
+                }
+                entry.rehooks_done = entry.rehooks_done.saturating_add(1);
+                entry.last_rehook_at = now;
+                entry.kb_tick_in_cad = last_typing_kb_tick;
+                return true;
+            }
+
+            return false;
+        }
+
+        if self.entries.len() >= Self::MAX_TRACKED_PIDS {
+            self.entries.remove(0);
+        }
+        self.entries.push(CadPidRehookState {
+            pid: fg_pid,
+            last_hwnd: fg_hwnd,
+            rehooks_done: 1,
+            last_rehook_at: now,
+            stage_anchor: now,
+            next_settle_stage: 0,
+            kb_tick_in_cad: last_typing_kb_tick,
+            confirmed_kb_alive: false,
+        });
+        true
+    }
+}
+
+#[cfg(any(windows, test))]
+const FAILED_FOREGROUND_LOOKUP_TTL: Duration = Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_lookup_failure_expired(
+    failed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    failed_at.is_some_and(|at| now.saturating_duration_since(at) >= FAILED_FOREGROUND_LOOKUP_TTL)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_win32_standard_dialog_class(class_name: &str) -> bool {
+    class_name == "#32770"
+}
+
 /// Starts a super-lightweight background watcher that detects active PC games for BOTH
 /// automatic Game Eco Mode (30 FPS GPU-saving pacing) and optional auto gaming headphones,
 /// emitting `kuro-game-active` to the frontend and OBS.
@@ -1059,6 +1431,7 @@ pub fn start_game_detection_watcher(
         let mut clear_streak: u8 = 0;
         let mut gpu_eco = false;
         let mut gpu_eco_clear_streak: u8 = 0;
+        let mut last_passive_mouse = false;
         // ~8s Alt-Tab grace window (4 ticks * 2000ms) so quick Alt-Tabs don't flicker Eco Mode / headphones
         const CLEAR_GRACE_TICKS: u8 = 4;
 
@@ -1069,21 +1442,38 @@ pub fn start_game_detection_watcher(
         const TABLET_CLEAR_GRACE_TICKS: u8 = 5;
         let mut cached_drawing_app: Option<&'static str> = None;
         let mut cached_hid_tablet = false;
+        let mut was_drawing_app = false;
+        let mut ticks_since_hid_probe: u32 = 0;
         let mut has_scanned_fg = false;
-        let mut has_scanned_hid = false;
         let mut tick: u32 = 0;
+        let mut first_iter = true;
 
         #[cfg(windows)]
         let mut fg_cache = win_impl::ForegroundCache::default();
+        #[cfg(windows)]
+        let mut cad_kb_rehook = CadKeyboardRehookGuard::default();
+        #[cfg(windows)]
+        let mut cad_rehook_deferred = false;
+        #[cfg(target_os = "macos")]
+        let mut last_mac_fg_pid: i32 = 0;
 
         loop {
-            std::thread::sleep(Duration::from_millis(400));
+            if first_iter {
+                first_iter = false;
+            } else {
+                std::thread::sleep(Duration::from_millis(400));
+            }
             tick = tick.wrapping_add(1);
 
             let watcher_enabled = !paused_guard.load(Ordering::Relaxed);
 
             if !watcher_enabled {
                 has_scanned_fg = false;
+                #[cfg(windows)]
+                {
+                    cad_kb_rehook.on_paused();
+                    cad_rehook_deferred = false;
+                }
                 if active || gpu_eco {
                     active = false;
                     active_name = None;
@@ -1091,6 +1481,7 @@ pub fn start_game_detection_watcher(
                     clear_streak = 0;
                     gpu_eco = false;
                     gpu_eco_clear_streak = 0;
+                    last_passive_mouse = false;
                     GAME_ACTIVE.store(false, Ordering::Relaxed);
                     GPU_ECO_ACTIVE.store(false, Ordering::Relaxed);
                     crate::input_hook::set_passive_raw_input_mode(false);
@@ -1103,6 +1494,9 @@ pub fn start_game_detection_watcher(
                             gpu_eco: false,
                         },
                     );
+                } else if last_passive_mouse {
+                    last_passive_mouse = false;
+                    crate::input_hook::set_passive_raw_input_mode(false);
                 }
                 if tablet_active {
                     tablet_active = false;
@@ -1120,32 +1514,17 @@ pub fn start_game_detection_watcher(
                 continue;
             }
 
-            // Every 5 ticks (~2000ms) OR immediately on tick 1 / Windows foreground HWND switch:
+            // Every 5 ticks (~2000ms) OR immediately on tick 1 / foreground app switch:
             // refresh foreground game + drawing app + heavy CAD/3D GPU classification;
-            // every 15 ticks (~6000ms): refresh plugged-in HID drawing tablet hardware probe.
+            // only probe plugged-in HID drawing tablet hardware while a drawing app is active (#161).
             let periodic_fg_tick = !has_scanned_fg || tick % 5 == 0;
             #[cfg(windows)]
             let fg_changed = win_impl::foreground_hwnd_changed(&fg_cache);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let fg_changed = mac_impl::foreground_pid_changed(&mut last_mac_fg_pid);
+            #[cfg(all(not(windows), not(target_os = "macos")))]
             let fg_changed = false;
             let run_fg_scan = periodic_fg_tick || fg_changed;
-            let run_hid_scan = !has_scanned_hid || tick % 15 == 0;
-
-            if run_hid_scan {
-                has_scanned_hid = true;
-                #[cfg(windows)]
-                {
-                    cached_hid_tablet = win_impl::has_hid_drawing_tablet();
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    cached_hid_tablet = linux_impl::has_hid_drawing_tablet();
-                }
-                #[cfg(all(not(windows), not(target_os = "linux")))]
-                {
-                    cached_hid_tablet = false;
-                }
-            }
 
             if run_fg_scan {
                 let is_initial_fg_scan = !has_scanned_fg;
@@ -1198,13 +1577,11 @@ pub fn start_game_detection_watcher(
                     }
                 }
 
-                let mut gpu_eco_changed = false;
                 if heavy_gpu {
                     gpu_eco_clear_streak = 0;
                     if !gpu_eco {
                         gpu_eco = true;
                         GPU_ECO_ACTIVE.store(true, Ordering::Relaxed);
-                        gpu_eco_changed = true;
                         emit_game_update = true;
                     }
                 } else if gpu_eco && periodic_fg_tick {
@@ -1213,13 +1590,50 @@ pub fn start_game_detection_watcher(
                         gpu_eco = false;
                         gpu_eco_clear_streak = 0;
                         GPU_ECO_ACTIVE.store(false, Ordering::Relaxed);
-                        gpu_eco_changed = true;
                         emit_game_update = true;
                     }
                 }
 
-                if is_initial_fg_scan || gpu_eco_changed {
-                    crate::input_hook::set_passive_raw_input_mode(gpu_eco);
+                let want_passive_mouse = should_use_passive_raw_mouse(active, gpu_eco);
+                if is_initial_fg_scan || want_passive_mouse != last_passive_mouse {
+                    last_passive_mouse = want_passive_mouse;
+                    crate::input_hook::set_passive_raw_input_mode(want_passive_mouse);
+                }
+
+                #[cfg(windows)]
+                {
+                    if heavy_gpu {
+                        if crate::input_hook::is_windows_kb_hook_ready() {
+                            cad_rehook_deferred = false;
+                            let (fg_pid, fg_hwnd) = fg_cache.foreground_identity();
+                            let allow_confirm = !fg_cache.foreground_is_dialog();
+                            if cad_kb_rehook.evaluate(
+                                true,
+                                fg_pid,
+                                fg_hwnd,
+                                crate::input_hook::last_windows_typing_kb_hook_tick(),
+                                allow_confirm,
+                                std::time::Instant::now(),
+                            ) {
+                                crate::input_hook::request_windows_kb_rehook();
+                            }
+                        } else {
+                            // Defer until WIN_HOOK_TID finishes installing the initial WH_KEYBOARD_LL
+                            // so T≈0ms startup never wastes rehook #1 before the hook exists.
+                            cad_rehook_deferred = true;
+                        }
+                    } else {
+                        cad_rehook_deferred = false;
+                        let (fg_pid, fg_hwnd) = fg_cache.foreground_identity();
+                        let _ = cad_kb_rehook.evaluate(
+                            false,
+                            fg_pid,
+                            fg_hwnd,
+                            crate::input_hook::last_windows_typing_kb_hook_tick(),
+                            false,
+                            std::time::Instant::now(),
+                        );
+                    }
                 }
 
                 if emit_game_update {
@@ -1232,6 +1646,57 @@ pub fn start_game_detection_watcher(
                             gpu_eco: active || gpu_eco,
                         },
                     );
+                }
+            }
+
+            #[cfg(windows)]
+            if !run_fg_scan && cad_rehook_deferred && crate::input_hook::is_windows_kb_hook_ready()
+            {
+                cad_rehook_deferred = false;
+                let (fg_pid, fg_hwnd) = fg_cache.foreground_identity();
+                let allow_confirm = !fg_cache.foreground_is_dialog();
+                if cad_kb_rehook.evaluate(
+                    fg_cache.foreground_is_heavy_gpu(),
+                    fg_pid,
+                    fg_hwnd,
+                    crate::input_hook::last_windows_typing_kb_hook_tick(),
+                    allow_confirm,
+                    std::time::Instant::now(),
+                ) {
+                    crate::input_hook::request_windows_kb_rehook();
+                }
+            }
+
+            let drawing_now = cached_drawing_app.is_some();
+            if !drawing_now {
+                cached_hid_tablet = false;
+                was_drawing_app = false;
+                ticks_since_hid_probe = 0;
+            } else {
+                ticks_since_hid_probe = ticks_since_hid_probe.saturating_add(1);
+                if should_probe_hid_drawing_tablet(
+                    drawing_now,
+                    was_drawing_app,
+                    ticks_since_hid_probe,
+                ) {
+                    ticks_since_hid_probe = 0;
+                    was_drawing_app = true;
+                    #[cfg(windows)]
+                    {
+                        cached_hid_tablet = win_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        cached_hid_tablet = mac_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        cached_hid_tablet = linux_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+                    {
+                        cached_hid_tablet = false;
+                    }
                 }
             }
 
@@ -1277,9 +1742,11 @@ pub fn start_game_detection_watcher(
 mod win_impl {
     use super::{
         classify_windows_drawing_app, classify_windows_foreground,
-        classify_windows_heavy_gpu_app, should_suggest_admin_elevation,
+        classify_windows_heavy_gpu_app, is_lookup_failure_expired,
+        is_win32_standard_dialog_class, should_suggest_admin_elevation,
     };
     use std::ffi::c_void;
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::{
         BOOL, CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE,
     };
@@ -1290,7 +1757,7 @@ mod win_impl {
         SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+        GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     };
 
     #[link(name = "user32")]
@@ -1449,13 +1916,30 @@ mod win_impl {
     #[derive(Default)]
     pub struct ForegroundCache {
         last_fg: isize,
+        last_pid: u32,
         last_d3d_fs: bool,
+        last_fg_is_dialog: bool,
+        last_lookup_failed_at: Option<Instant>,
         last_result: (Option<String>, bool, Option<&'static str>, bool),
+    }
+
+    impl ForegroundCache {
+        pub fn foreground_identity(&self) -> (u32, isize) {
+            (self.last_pid, self.last_fg)
+        }
+
+        pub fn foreground_is_dialog(&self) -> bool {
+            self.last_fg_is_dialog
+        }
+
+        pub fn foreground_is_heavy_gpu(&self) -> bool {
+            self.last_result.3
+        }
     }
 
     pub fn foreground_hwnd_changed(cache: &ForegroundCache) -> bool {
         let fg = unsafe { GetForegroundWindow() } as isize;
-        fg != cache.last_fg
+        fg != cache.last_fg || is_lookup_failure_expired(cache.last_lookup_failed_at, Instant::now())
     }
 
     pub fn detect_foreground_cached(
@@ -1465,7 +1949,10 @@ mod win_impl {
             let fg = GetForegroundWindow();
             if fg.is_null() {
                 cache.last_fg = 0;
+                cache.last_pid = 0;
                 cache.last_d3d_fs = false;
+                cache.last_fg_is_dialog = false;
+                cache.last_lookup_failed_at = None;
                 cache.last_result = (None, false, None, false);
                 return (None, false, None, false);
             }
@@ -1474,7 +1961,9 @@ mod win_impl {
             let is_d3d_fs = SHQueryUserNotificationState(&mut quns) == 0
                 && quns == QUNS_RUNNING_D3D_FULL_SCREEN;
             let fg_id = fg as isize;
-            if fg_id == cache.last_fg && is_d3d_fs == cache.last_d3d_fs {
+            let now = Instant::now();
+            let lookup_expired = is_lookup_failure_expired(cache.last_lookup_failed_at, now);
+            if fg_id == cache.last_fg && is_d3d_fs == cache.last_d3d_fs && !lookup_expired {
                 return cache.last_result.clone();
             }
 
@@ -1482,7 +1971,10 @@ mod win_impl {
             GetWindowThreadProcessId(fg, &mut pid);
             if pid == 0 {
                 cache.last_fg = fg_id;
+                cache.last_pid = 0;
                 cache.last_d3d_fs = is_d3d_fs;
+                cache.last_fg_is_dialog = false;
+                cache.last_lookup_failed_at = Some(now);
                 cache.last_result = (None, false, None, false);
                 return (None, false, None, false);
             }
@@ -1490,7 +1982,10 @@ mod win_impl {
             let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if hproc.is_null() {
                 cache.last_fg = fg_id;
+                cache.last_pid = pid;
                 cache.last_d3d_fs = is_d3d_fs;
+                cache.last_fg_is_dialog = false;
+                cache.last_lookup_failed_at = Some(now);
                 cache.last_result = (None, false, None, false);
                 return (None, false, None, false);
             }
@@ -1501,11 +1996,23 @@ mod win_impl {
             if ok == 0 || path_len == 0 {
                 CloseHandle(hproc);
                 cache.last_fg = fg_id;
+                cache.last_pid = pid;
                 cache.last_d3d_fs = is_d3d_fs;
+                cache.last_fg_is_dialog = false;
+                cache.last_lookup_failed_at = Some(now);
                 cache.last_result = (None, false, None, false);
                 return (None, false, None, false);
             }
             let exe_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+
+            let mut cls_buf = [0u16; 32];
+            let cls_len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let fg_is_dialog = if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                is_win32_standard_dialog_class(&cls)
+            } else {
+                false
+            };
 
             let mut title_buf = [0u16; 160];
             let title_len = GetWindowTextW(fg, title_buf.as_mut_ptr(), title_buf.len() as i32);
@@ -1534,7 +2041,10 @@ mod win_impl {
             );
 
             cache.last_fg = fg_id;
+            cache.last_pid = pid;
             cache.last_d3d_fs = is_d3d_fs;
+            cache.last_fg_is_dialog = fg_is_dialog;
+            cache.last_lookup_failed_at = None;
             cache.last_result = (result.clone(), needs_admin, drawing_app, heavy_gpu);
             (result, needs_admin, drawing_app, heavy_gpu)
         }
@@ -1546,41 +2056,150 @@ mod mac_impl {
     use super::{
         classify_macos_drawing_app, classify_macos_foreground, classify_macos_heavy_gpu_app,
     };
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
+    use std::ffi::c_void;
+
+    type CFAllocatorRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFSetRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type IOHIDManagerRef = *mut c_void;
+    type IOOptionBits = u32;
+    type IOReturn = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_IO_HID_OPTIONS_TYPE_NONE: IOOptionBits = 0;
+    const K_HID_PAGE_DIGITIZER: i32 = 0x0D;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_rep: u8,
+        ) -> CFStringRef;
+        fn CFNumberCreate(
+            allocator: CFAllocatorRef,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> CFNumberRef;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFSetGetCount(the_set: CFSetRef) -> isize;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOHIDManagerCreate(allocator: CFAllocatorRef, options: IOOptionBits) -> IOHIDManagerRef;
+        fn IOHIDManagerSetDeviceMatching(manager: IOHIDManagerRef, matching: CFDictionaryRef);
+        fn IOHIDManagerOpen(manager: IOHIDManagerRef, options: IOOptionBits) -> IOReturn;
+        fn IOHIDManagerClose(manager: IOHIDManagerRef, options: IOOptionBits) -> IOReturn;
+        fn IOHIDManagerCopyDevices(manager: IOHIDManagerRef) -> CFSetRef;
+    }
+
+    /// Cheap lock-free frontmost PID change probe reading our main-thread `NSWorkspace` event cache
+    /// (~0% CPU, zero background Objective-C / LaunchServices IPC) (#161).
+    pub fn foreground_pid_changed(last_pid: &mut i32) -> bool {
+        let cur = crate::macos_window::cached_frontmost_pid();
+        if cur != *last_pid {
+            *last_pid = cur;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking IOKit HID probe for connected pen/stylus digitizers (UsagePage `0x0D`) so
+    /// macOS drawing tablets auto-switch KuroCat into Tablet Mode in Photoshop/CSP/Krita/Blender.
+    /// Wrapped in an explicit `autoreleasepool` so modern ObjC-backed HID elements never leak on
+    /// this plain Rust worker thread (#161).
+    pub fn has_hid_drawing_tablet() -> bool {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let mgr = IOHIDManagerCreate(std::ptr::null(), K_IO_HID_OPTIONS_TYPE_NONE);
+            if mgr.is_null() {
+                return false;
+            }
+            let key_bytes = b"DeviceUsagePage";
+            let key = CFStringCreateWithBytes(
+                std::ptr::null(),
+                key_bytes.as_ptr(),
+                key_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            let page = K_HID_PAGE_DIGITIZER;
+            let val = CFNumberCreate(
+                std::ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                &page as *const i32 as *const c_void,
+            );
+            let mut found = false;
+            if !key.is_null() && !val.is_null() {
+                let keys = [key as *const c_void];
+                let vals = [val as *const c_void];
+                let dict = CFDictionaryCreate(
+                    std::ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
+                );
+                if !dict.is_null() {
+                    IOHIDManagerSetDeviceMatching(mgr, dict);
+                    let open_ret = IOHIDManagerOpen(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
+                    if !matches!(
+                        crate::input_hook::classify_hid_manager_open_result(open_ret),
+                        crate::input_hook::HidManagerOpenDisposition::Failed
+                    ) {
+                        let devs = IOHIDManagerCopyDevices(mgr);
+                        if !devs.is_null() {
+                            found = CFSetGetCount(devs) > 0;
+                            CFRelease(devs);
+                        }
+                    }
+                    // Always close even if IOHIDManagerOpen returned a partial error so no
+                    // IOHIDLibUserClient handle leaks (#212), then detach matching before release (#161).
+                    let _ = IOHIDManagerClose(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
+                    IOHIDManagerSetDeviceMatching(mgr, std::ptr::null());
+                    CFRelease(dict);
+                }
+            }
+            if !key.is_null() {
+                CFRelease(key);
+            }
+            if !val.is_null() {
+                CFRelease(val);
+            }
+            CFRelease(mgr as CFTypeRef);
+            found
+        })
+    }
 
     pub fn detect_foreground() -> (Option<String>, Option<&'static str>, bool) {
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-                return (None, None, false);
-            };
-            let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
-            if ws.is_null() {
-                return (None, None, false);
-            }
-            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-            if app.is_null() {
-                return (None, None, false);
-            }
-            let bid_obj: *const NSString = msg_send![app, bundleIdentifier];
-            let name_obj: *const NSString = msg_send![app, localizedName];
-            let bid = if !bid_obj.is_null() {
-                (*bid_obj).to_string()
-            } else {
-                String::new()
-            };
-            let name = if !name_obj.is_null() {
-                (*name_obj).to_string()
-            } else {
-                String::new()
-            };
-            (
-                classify_macos_foreground(&bid, &name),
-                classify_macos_drawing_app(&bid, &name),
-                classify_macos_heavy_gpu_app(&bid, &name),
-            )
-        })
+        let front = crate::macos_window::cached_frontmost_app();
+        if front.pid <= 0 {
+            return (None, None, false);
+        }
+        (
+            classify_macos_foreground(&front.bundle_id, &front.localized_name),
+            classify_macos_drawing_app(&front.bundle_id, &front.localized_name),
+            classify_macos_heavy_gpu_app(&front.bundle_id, &front.localized_name),
+        )
     }
 }
 
@@ -1636,7 +2255,7 @@ mod linux_impl {
             info.is_fullscreen,
         );
         let drawing = classify_linux_drawing_app(&info.wm_class, &exe_path, &cmdline);
-        let heavy_gpu = classify_linux_heavy_gpu_app(&info.wm_class, &exe_path);
+        let heavy_gpu = classify_linux_heavy_gpu_app(&info.wm_class, &exe_path, &cmdline);
         (game, drawing, heavy_gpu)
     }
 }
@@ -1769,24 +2388,100 @@ mod tests {
     fn detects_cad_workstation_exes_and_versioned_families() {
         use super::{classify_windows_heavy_gpu_app, is_heavy_gpu_workstation_exe};
 
-        // Exact CAD / companion binaries
+        // Exact CAD / BIM / MCAD / CAE / CAM / EDA / Slicer / DCC / Engine binaries
         assert!(is_heavy_gpu_workstation_exe("acwebbrowser.exe"));
         assert!(is_heavy_gpu_workstation_exe("adcefwebbrowser.exe"));
         assert!(is_heavy_gpu_workstation_exe("cutecad.exe"));
         assert!(is_heavy_gpu_workstation_exe("cutocad.exe"));
         assert!(is_heavy_gpu_workstation_exe("caxadraft.exe"));
+        for exe in [
+            "dwgtrueview.exe",
+            "dwgviewr.exe",
+            "roamer.exe",
+            "dwgfastview.exe",
+            "zwviewer.exe",
+            "cadbro.exe",
+            "pmcad.exe",
+            "satwe.exe",
+            "yjks.exe",
+            "yjkdesign.exe",
+            "crowncad.exe",
+            "sinovation.exe",
+            "thsware.exe",
+            "microstation.exe",
+            "ustation.exe",
+            "edrawings.exe",
+            "emodelviewer.exe",
+            "ironcad.exe",
+            "powermill.exe",
+            "dxp.exe",
+            "pcbnew.exe",
+            "eeschema.exe",
+            "gerbview.exe",
+            "allegro.exe",
+            "powerpcb.exe",
+            "protel.exe",
+            "multisim.exe",
+            "ltspice.exe",
+            "openscad.exe",
+            "plasticity.exe",
+            "shapr3d.exe",
+            "bambu-studio.exe",
+            "bambustudio.exe",
+            "orca-slicer.exe",
+            "orcaslicer.exe",
+            "prusa-slicer.exe",
+            "prusaslicer.exe",
+            "ultimaker-cura.exe",
+            "cura.exe",
+            "d5_render.exe",
+            "d5render.exe",
+            "enscape.exe",
+            "substance painter.exe",
+            "adobe substance 3d painter.exe",
+            "adobe substance 3d designer.exe",
+            "marmoset.exe",
+            "resolve.exe",
+            "pkpm.exe",
+            "yjk.exe",
+            "glodon.exe",
+            "bimmake.exe",
+            "tekla.exe",
+            "ansys.exe",
+            "abaqus.exe",
+            "comsol.exe",
+            "mastercam.exe",
+            "altium.exe",
+            "pads.exe",
+            "kicad.exe",
+            "lceda.exe",
+            "godot.exe",
+        ] {
+            assert!(
+                classify_windows_heavy_gpu_app(exe),
+                "expected heavy GPU workstation exe to match: {exe}"
+            );
+        }
 
-        // Versioned / family CAD binaries (case-insensitive & full paths)
+        // Versioned / family CAD, BIM, EDA, and DCC binaries (case-insensitive & full paths)
         assert!(classify_windows_heavy_gpu_app(
             r"C:\Program Files\Autodesk\AutoCAD 2024\acad2024.exe"
         ));
         assert!(classify_windows_heavy_gpu_app("ACADLT2024.EXE"));
         assert!(classify_windows_heavy_gpu_app("zwcad2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("zwviewer2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("cadreaderpro.exe"));
+        assert!(classify_windows_heavy_gpu_app("minicad_x64.exe"));
         assert!(classify_windows_heavy_gpu_app("gcad2024.exe"));
         assert!(classify_windows_heavy_gpu_app("gcad2025.exe"));
         assert!(classify_windows_heavy_gpu_app("gstarcad2024.exe"));
         assert!(classify_windows_heavy_gpu_app("tarch2014.exe"));
         assert!(classify_windows_heavy_gpu_app("tarch9.exe"));
+        assert!(classify_windows_heavy_gpu_app("t20arch_v9.exe"));
+        assert!(classify_windows_heavy_gpu_app("t20elec2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("t20v10.exe"));
+        assert!(classify_windows_heavy_gpu_app("tssd2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("tsdp2024.exe"));
         assert!(classify_windows_heavy_gpu_app("caxa2024.exe"));
         assert!(classify_windows_heavy_gpu_app("bricscadv24.exe"));
         assert!(classify_windows_heavy_gpu_app("draftsight2024.exe"));
@@ -1794,14 +2489,70 @@ mod tests {
         assert!(classify_windows_heavy_gpu_app("revit2024.exe"));
         assert!(classify_windows_heavy_gpu_app("inventor2024.exe"));
         assert!(classify_windows_heavy_gpu_app("inventorview.exe"));
+        assert!(classify_windows_heavy_gpu_app("yjk2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("gtj2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("gcl2013.exe"));
+        assert!(classify_windows_heavy_gpu_app("ggj2013.exe"));
+        assert!(classify_windows_heavy_gpu_app("gqi2021.exe"));
+        assert!(classify_windows_heavy_gpu_app("gccp6.exe"));
+        assert!(classify_windows_heavy_gpu_app("glodon_bim5d.exe"));
+        assert!(classify_windows_heavy_gpu_app("bim5d_2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("pkpm2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("teklastructures.exe"));
+        assert!(classify_windows_heavy_gpu_app("freecadcmd.exe"));
+        assert!(classify_windows_heavy_gpu_app("qcadpro.exe"));
+        assert!(classify_windows_heavy_gpu_app("librecad2.exe"));
+        assert!(classify_windows_heavy_gpu_app("easyedapro.exe"));
+        assert!(classify_windows_heavy_gpu_app("orcadcapture.exe"));
+        assert!(classify_windows_heavy_gpu_app("pads9.5.exe"));
+        assert!(classify_windows_heavy_gpu_app("godot_v4.3_win64.exe"));
+        assert!(classify_windows_heavy_gpu_app("sldworks2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("solidworks_2025.exe"));
+        assert!(classify_windows_heavy_gpu_app("lumion2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("twinmotion2024.exe"));
+        assert!(classify_windows_heavy_gpu_app("keyshot12.exe"));
 
-        // Versioned CAD apps must never trigger gaming headphones even in fullscreen
+        // Path-guarded Altium Designer (`X2.EXE`) matches ONLY under an `\altium` path
+        assert!(classify_windows_heavy_gpu_app(
+            r"C:\Program Files\Altium\AD24\X2.EXE"
+        ));
+        assert!(classify_windows_heavy_gpu_app(
+            "D:/Altium Designer 23/X2.EXE"
+        ));
+        assert!(!classify_windows_heavy_gpu_app("X2.EXE"));
+        assert!(!classify_windows_heavy_gpu_app(
+            r"C:\Games\SpaceSim\X2.EXE"
+        ));
+
+        // Versioned CAD & path-guarded Altium apps must never trigger gaming headphones even in fullscreen
         assert!(
             classify_windows_foreground(r"C:\CAD\acad2024.exe", "Drawing1.dwg", true).is_none()
         );
         assert!(
             classify_windows_foreground(r"C:\CAD\cutecad.exe", "Floorplan.dwg", true).is_none()
         );
+        assert!(classify_windows_foreground(
+            r"C:\Program Files\Altium\AD24\X2.EXE",
+            "Board.PcbDoc",
+            true
+        )
+        .is_none());
+
+        // 2D drawing apps MUST stay out of heavy-GPU 30fps Eco Mode (they use KNOWN_DRAWING_EXES + 60fps ink)
+        for drawing_exe in [
+            "photoshop.exe",
+            "illustrator.exe",
+            "clipstudiopaint.exe",
+            "sai.exe",
+            "sai2.exe",
+            "krita.exe",
+            "cubismeditor.exe",
+        ] {
+            assert!(
+                !classify_windows_heavy_gpu_app(drawing_exe),
+                "2D drawing app {drawing_exe} must not be classified as heavy GPU workstation"
+            );
+        }
 
         // Negative tests: ordinary apps, browsers, and false-positive word traps
         assert!(!classify_windows_heavy_gpu_app("chrome.exe"));
@@ -1813,6 +2564,9 @@ mod tests {
         assert!(!classify_windows_heavy_gpu_app("gcadapter.exe"));
         assert!(!classify_windows_heavy_gpu_app("tarchive.exe"));
         assert!(!classify_windows_heavy_gpu_app("rhinorush.exe"));
+        assert!(!classify_windows_heavy_gpu_app("padstone.exe"));
+        assert!(!classify_windows_heavy_gpu_app("godotgame.exe"));
+        assert!(!classify_windows_heavy_gpu_app("t20cricket.exe"));
         assert!(!classify_windows_heavy_gpu_app(""));
     }
 
@@ -1875,11 +2629,25 @@ mod tests {
         );
         assert!(classify_linux_drawing_app("firefox", "/usr/bin/firefox", "").is_none());
 
-        // Linux heavy GPU CAD/3D Eco Mode
-        assert!(classify_linux_heavy_gpu_app("Blender", "/usr/bin/blender"));
-        assert!(classify_linux_heavy_gpu_app("FreeCAD", "/usr/bin/freecad"));
-        assert!(classify_linux_heavy_gpu_app("kicad", "/usr/bin/pcbnew"));
-        assert!(!classify_linux_heavy_gpu_app("firefox", "/usr/bin/firefox"));
+        // Linux heavy GPU CAD/3D Eco Mode (native + Wine/Proton)
+        assert!(classify_linux_heavy_gpu_app("Blender", "/usr/bin/blender", ""));
+        assert!(classify_linux_heavy_gpu_app("FreeCAD", "/usr/bin/freecad", ""));
+        assert!(classify_linux_heavy_gpu_app("kicad", "/usr/bin/pcbnew", ""));
+        assert!(classify_linux_heavy_gpu_app("zwcad", "/opt/zwcad/zwcad", ""));
+        assert!(classify_linux_heavy_gpu_app(
+            "wine",
+            "/usr/bin/wine64",
+            "Z:\\Program Files\\Autodesk\\AutoCAD 2025\\acad.exe\0"
+        ));
+        assert!(!classify_linux_heavy_gpu_app("firefox", "/usr/bin/firefox", ""));
+
+        // macOS expanded heavy GPU CAD/3D Eco Mode + foreground exclusion
+        use super::classify_macos_heavy_gpu_app;
+        assert!(classify_macos_heavy_gpu_app("com.mcneel.rhinoceros.8", "Rhino 8"));
+        assert!(classify_macos_heavy_gpu_app("com.autodesk.fusion360", "Fusion 360"));
+        assert!(classify_macos_heavy_gpu_app("com.bambulab.bambu-studio", "Bambu Studio"));
+        assert!(classify_macos_foreground("com.mcneel.rhinoceros.8", "Rhino 8").is_none());
+        assert!(classify_macos_foreground("com.autodesk.autocad", "AutoCAD").is_none());
 
         // Linux /sys/class/input pen tablet hardware detection
         assert!(looks_like_linux_pen_tablet_name("Wacom Intuos Pro S Pen"));
@@ -1889,5 +2657,128 @@ mod tests {
         assert!(!looks_like_linux_pen_tablet_name("SynPS/2 Synaptics TouchPad"));
         assert!(!looks_like_linux_pen_tablet_name("ELAN Touchscreen"));
         assert!(!looks_like_linux_pen_tablet_name("Logitech Wireless Mouse"));
+    }
+
+    #[test]
+    fn passive_raw_mouse_enables_for_games_and_heavy_gpu_apps() {
+        use super::should_use_passive_raw_mouse;
+
+        // Neither game nor heavy CAD/3D app -> normal WH_MOUSE_LL
+        assert!(!should_use_passive_raw_mouse(false, false));
+        // Active PC game -> zero-blocking passive Raw Input for 1000-8000Hz mice
+        assert!(should_use_passive_raw_mouse(true, false));
+        // Heavy CAD/3D app only -> passive Raw Input
+        assert!(should_use_passive_raw_mouse(false, true));
+        // Both active simultaneously (e.g. during Alt-Tab grace window) -> stay passive
+        assert!(should_use_passive_raw_mouse(true, true));
+    }
+
+    #[test]
+    fn cad_keyboard_rehook_handles_startup_order_staged_settle_dialogs_and_confirmation() {
+        use super::{
+            is_lookup_failure_expired, is_win32_standard_dialog_class, CadKeyboardRehookGuard,
+        };
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut guard = CadKeyboardRehookGuard::default();
+
+        // ForegroundCache lookup failure expiry & #32770 dialog helper checks
+        assert!(!is_lookup_failure_expired(None, t0));
+        assert!(!is_lookup_failure_expired(Some(t0), t0 + Duration::from_millis(1999)));
+        assert!(is_lookup_failure_expired(Some(t0), t0 + Duration::from_secs(2)));
+        assert!(is_win32_standard_dialog_class("#32770"));
+        assert!(!is_win32_standard_dialog_class("AfxMDIFrame140u"));
+
+        // Non-CAD foreground never triggers re-hook
+        assert!(!guard.evaluate(false, 50, 1001, 10, true, t0));
+
+        // 1) AutoCAD launches AFTER KuroCat (splash screen HWND=2001) -> immediate re-hook #1
+        assert!(guard.evaluate(true, 4242, 2001, 10, true, t0));
+        // Rapid poll on same HWND before 4s settle -> no churn
+        assert!(!guard.evaluate(true, 4242, 2001, 10, true, t0 + Duration::from_secs(1)));
+
+        // 2) AutoCAD switches from splash HWND=2001 to main MDI frame HWND=2002 after 3s -> re-hook #2
+        //    (and refreshes stage_anchor to t0+3s)
+        assert!(guard.evaluate(true, 4242, 2002, 10, true, t0 + Duration::from_secs(3)));
+        // 3s after refreshed anchor (t0+6s) is still < 4s settle -> no churn
+        assert!(!guard.evaluate(true, 4242, 2002, 10, true, t0 + Duration::from_secs(6)));
+        // 4s after refreshed anchor (t0+7s) -> settle stage 0 fires re-hook #3!
+        assert!(guard.evaluate(true, 4242, 2002, 10, true, t0 + Duration::from_secs(7)));
+
+        // 3) User Alt-Tabs to Notepad, types (typing tick advances 10 -> 99), and switches back to CAD:
+        //    Notepad typing must NOT falsely confirm CAD keyboard alive!
+        assert!(!guard.evaluate(false, 77, 3001, 99, true, t0 + Duration::from_secs(8)));
+        assert!(guard.evaluate(true, 4242, 2002, 99, true, t0 + Duration::from_secs(10))); // re-hook #4
+
+        // 4) Non-confirming shortcuts (e.g. Alt+Q) never advance `last_typing_kb_tick` (stays 99),
+        //    so CAD remains unconfirmed and staged settle schedule keeps running cleanly!
+        assert!(!guard.evaluate(true, 4242, 2002, 99, true, t0 + Duration::from_secs(13)));
+        assert!(guard.evaluate(true, 4242, 2002, 99, true, t0 + Duration::from_secs(14))); // +4s settle -> re-hook #5
+
+        // 5) Typing a filename inside a Win32 `#32770` Open/Save dialog (`allow_confirm = false`)
+        //    advances typing tick (99 -> 150) yet MUST NOT confirm the main CAD viewport alive,
+        //    neither while the dialog is open nor right after returning to the main CAD HWND!
+        assert!(!guard.evaluate(true, 4242, 2099, 150, false, t0 + Duration::from_secs(15)));
+        // Closing the dialog and returning to main HWND=2002 at t0+17s (elapsed 3s >= 2s) triggers re-hook #6
+        assert!(guard.evaluate(true, 4242, 2002, 150, true, t0 + Duration::from_secs(17)));
+
+        // 6) Exhaust MAX_REHOOKS_PER_PID (10) -> once 10 re-hooks done, cap stops further churn
+        assert!(guard.evaluate(true, 4242, 2003, 150, true, t0 + Duration::from_secs(20))); // #7
+        assert!(guard.evaluate(true, 4242, 2004, 150, true, t0 + Duration::from_secs(23))); // #8
+        assert!(guard.evaluate(true, 4242, 2005, 150, true, t0 + Duration::from_secs(26))); // #9
+        assert!(guard.evaluate(true, 4242, 2006, 150, true, t0 + Duration::from_secs(29))); // #10
+        assert!(!guard.evaluate(true, 4242, 2007, 150, true, t0 + Duration::from_secs(40))); // capped!
+
+        // 7) New CAD instance (PID 5000): once WH_KEYBOARD_LL receives a genuine typing keystroke
+        //    while PID 5000 main window (`allow_confirm = true`) stays foreground, confirm alive
+        //    and suppress all staged settle & HWND-switch re-hooks immediately!
+        assert!(guard.evaluate(true, 5000, 4001, 200, true, t0 + Duration::from_secs(50)));
+        assert!(!guard.evaluate(true, 5000, 4001, 225, true, t0 + Duration::from_secs(52)));
+        assert!(!guard.evaluate(true, 5000, 4001, 225, true, t0 + Duration::from_secs(55)));
+        assert!(!guard.evaluate(true, 5000, 4002, 225, true, t0 + Duration::from_secs(70)));
+
+        // 8) Slow ARX plugin loading (PID 6000 stays on same HWND with zero typing for 60s+)
+        //    fires full staged settle schedule anchored at entry: 4s, 10s, 20s, 35s, 60s, then stops.
+        let t_slow = t0 + Duration::from_secs(100);
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow)); // #1 entry
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(3)));
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(4))); // #2 @ 4s
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(9)));
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(10))); // #3 @ 10s
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(19)));
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(20))); // #4 @ 20s
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(34)));
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(35))); // #5 @ 35s
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(59)));
+        assert!(guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(60))); // #6 @ 60s
+        assert!(!guard.evaluate(true, 6000, 5001, 300, true, t_slow + Duration::from_secs(120))); // done
+
+        // 9) Pausing clears active CAD tracking cleanly so resume re-evaluates fresh.
+        guard.on_paused();
+        assert!(guard.evaluate(
+            true,
+            6000,
+            5001,
+            350,
+            true,
+            t_slow + Duration::from_secs(125)
+        ));
+    }
+
+    #[test]
+    fn hid_drawing_tablet_probe_skips_when_idle_and_probes_on_drawing_app_entry() {
+        use super::should_probe_hid_drawing_tablet;
+
+        // No drawing app foreground -> never open IOHIDManager / RawInput tablet probe
+        assert!(!should_probe_hid_drawing_tablet(false, false, 0));
+        assert!(!should_probe_hid_drawing_tablet(false, true, 100));
+        // Entering a drawing app -> probe immediately on tick 1
+        assert!(should_probe_hid_drawing_tablet(true, false, 1));
+        // Remaining inside a drawing app -> throttle to every 75 ticks (~30s)
+        assert!(!should_probe_hid_drawing_tablet(true, true, 1));
+        assert!(!should_probe_hid_drawing_tablet(true, true, 74));
+        assert!(should_probe_hid_drawing_tablet(true, true, 75));
+        assert!(should_probe_hid_drawing_tablet(true, true, 120));
     }
 }

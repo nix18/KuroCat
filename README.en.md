@@ -1,9 +1,9 @@
 <div align="center">
-  <img src="website/public/assets/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
+  <img src="docs/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
   <h1>KuroCat — Multi-Character Derivative Edition</h1>
   <p>
-    <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.1.7</code>)</strong><br />
-    <sub>Rust + Tauri v2 · Official 3D/2D Cats + 13 HD Chibi Big-Head Companions with Third-Hand Tails (incl. 9 AI Gijinka Characters) · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
+    <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.2.2</code>)</strong><br />
+    <sub>Rust + Tauri v2 · Official 3D/2D Cats + Naiwa 3D + 13 HD Chibi Companions (Sailboat Fishing &amp; Skins Plaza Ready) · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
   </p>
 
   <p>
@@ -29,14 +29,14 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 uni
 <table>
   <tr>
     <td align="center" width="50%" valign="top">
-      <img src="docs/wake-pet-demo-en.webp" alt="KuroCat 3D Black Cat demo" width="320" />
+      <img src="docs/hero-demo-en.webp" alt="KuroCat 3D Black Cat demo" width="320" />
       <br />
-      <strong>🐈‍⬛ Official 3D / 2D Cats (Name Tags, Headset &amp; Nap Interactions)</strong>
+      <strong>🐈‍⬛ Official 3D / 2D Cats &amp; Naiwa 3D (Skins Plaza, Name Tags, Headset &amp; Naps)</strong>
     </td>
     <td align="center" width="50%" valign="top">
-      <img src="docs/whale-demo-en.webp" alt="KuroCat 4x HD BigFish demo" width="320" />
+      <img src="docs/chibi-fishing-demo.webp" alt="KuroCat 13 HD Chibi Companions Sailboat Fishing demo" width="320" />
       <br />
-      <strong>🐳 BigFish (4× AI HD Remaster &amp; Whale-Tail Third Hand)</strong>
+      <strong>⛵ Full v5.2.2 Sailboat Fishing Support for All 13 HD Chibis (Sunhat/Crown &amp; Signature Tails)</strong>
     </td>
   </tr>
 </table>
@@ -76,7 +76,7 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 | **🪟 Windows (x64)** | Windows 10 / 11 (65% / 98% / 108% / MacBook layouts) | `*-x64-setup.exe` · `*-win-x64-*.zip` portable |
 | **🍎 macOS (Universal)** | Apple Silicon + Intel (native MacBook white/black keyboard &amp; Magic Trackpad) | `*-macos-universal.dmg` · `*.app.tar.gz` |
 | **🐧 Linux (AMD64 / ARM64)** | Ubuntu / Debian / ARM64 desktops | `*-linux-amd64.deb` / `.AppImage` · `arm64` |
-| **🐉 KylinOS V10 SP1** | Native GTK3 + WebKitGTK-4.0 build (GLIBC 2.31) | `*-kylin-v10-amd64.deb` · `arm64.deb` |
+| **🐉 KylinOS V10 / UOS 20** | Native GTK3 + WebKitGTK-4.0 build (GLIBC 2.28, `amd64` / `arm64` / `loongarch64`) | `*-kylin-v10-*.deb` · `*-uos20-kylin-*.tar.gz` |
 
 <details>
 <summary>🍎 <b>macOS First-Launch &amp; Permissions</b></summary>
@@ -91,9 +91,10 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 ## ✨ Derivative Highlights
 
-Built on top of upstream KuroCat `v5.1.7` (3D/2D cats, BigFish, password privacy guard, OBS transparent & Live Chroma capture, multi-session AI status bubbles, fish name tags, fullscreen yield, and low-memory runtime):
+Built on top of upstream KuroCat `v5.2.2` (Sailboat Fishing & 1% Golden Crown, Skins & Accessories Plaza native Open Characters, 3D Naiwa frog, Santa Hat knitting, AI Thinking pose & usage bubble, password privacy guard, OBS transparent & Live Chroma capture, and Debian 10 / UOS 20 / Kylin V10 / LoongArch64 builds):
 
-- **🎨 13 Unified HD Chibi Companions (incl. 9 AI Gijinka Characters)**: 4× AI super-resolved BigFish (`896×1112`), Rosewatch, Mad Hatter & Classic Nailong, plus **Doubao, GPT White Dragon, Gemini Star Idol (live crimson-pink / golden-amber heterochromia eye gaze), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch** all run on the unified lightweight native 2D big-head chibi engine with custom sleeves/plush paws, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
+- **⛵ Sailboat Fishing & Skins Wardrobe for All 13 HD Chibis**: Every illustrated chibi companion (`dafeiyu`, `rosewatch`, `nailong`, `nailong_classic`, and all 9 AI gijinka characters) natively joins 2D Sailboat Fishing with per-character sunhat/Golden Crown anchors, Live2D bobber gaze, custom sleeves gripping the cork rod & spinning reel, signature tail wagging along the boat deck, and HD Wardrobe thumbnails.
+- **🎨 13 Unified HD Chibi Companions (Precision Eye-Region Polish)**: 4× AI super-resolved BigFish (`896×1112`), Rosewatch, Mad Hatter & Classic Nailong, plus **Doubao, GPT White Dragon, Gemini Star Idol (live crimson-pink / golden-amber heterochromia eye gaze), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch** all run on the unified lightweight native 2D big-head chibi engine with asymmetric eye sockets, 2× HiDPI bangs compositing, AI Thinking chin-rest pose, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
 - **🐾 12 Signature Procedural "Third Hand" Tails**: BigFish whale tail, Rosewatch's new **royal-blue & antique-gold scalloped lace bow ribbon streamer**, Nailong bouncy dino tail, Doubao crimson knit scarf fringe streamer, GPT pearl-white scaled dragon tail, Gemini lavender-pink starry cat tail, Gugugaga chubby penguin tail, Grok obsidian-gold-crimson gothic demon arrow tail, Qwen azure silk tassel streamer, Kimi starry crescent moon prism ribbon, GLM jet-black snow-tipped fluffy fox tail, and MiniMax coral-pearl conch ribbon.
 - **💬 Head-Centered AI Status Bubbles**: Calibrated vertical headroom above all 13 chibi companions (clearing horns, cat/fox ears, crowns, berets, and Mad Hatter's tall top hat) across normal scale and OBS mode.
 - **⚡ Upstream Multi-Platform CI**: Unified GitHub Actions pipeline building Windows, macOS Universal, Linux (`amd64` / `arm64`), and KylinOS V10 with automated Rust & Node unit tests.
