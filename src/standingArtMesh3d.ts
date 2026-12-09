@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { SculptMaterialProfile, SculptPresetKey } from './standingContactShadow';
 import {
   createStandingReliefController,
   RELIEF_KIND,
@@ -7,7 +8,7 @@ import {
   type StandingReliefDeformParams,
 } from './standingReliefShader3d';
 
-export { RELIEF_KIND, type ReliefKind, type StandingReliefDeformParams };
+export { RELIEF_KIND, type ReliefKind, type StandingReliefDeformParams, type SculptMaterialProfile, type SculptPresetKey };
 
 const CAMERA_FOV_DEG = 22;
 const HALF_FOV_TAN = Math.tan(((CAMERA_FOV_DEG * 0.5) * Math.PI) / 180);
@@ -27,6 +28,9 @@ export interface ArtSpritePartConfig {
   shadeStrength?: number;
   snoutDepth?: number;
   snoutCenterY?: number;
+  volumeMap?: THREE.Texture;
+  sculptPreset?: SculptPresetKey | SculptMaterialProfile;
+  deskBounceColor?: THREE.ColorRepresentation;
 }
 
 /** Wraps a subdivided `THREE.Mesh` and its `StandingReliefController` for a character layer. */
@@ -42,6 +46,7 @@ export class ArtSpritePart3D {
       focalLength: cfg.focalLength, rimColor: cfg.rimColor, shadowTint: cfg.shadowTint,
       rimStrength: cfg.rimStrength, shadeStrength: cfg.shadeStrength,
       snoutDepth: cfg.snoutDepth, snoutCenterY: cfg.snoutCenterY,
+      volumeMap: cfg.volumeMap, sculptPreset: cfg.sculptPreset, deskBounceColor: cfg.deskBounceColor,
     });
     this.mesh = new THREE.Mesh(this.geometry, this.ctrl.material);
     this.mesh.frustumCulled = false;
@@ -131,7 +136,8 @@ const PLUSH_FRAG = /* glsl */ `
     float halfLambert = dot(n, keyDir) * 0.5 + 0.5;
     vec3 col = vColor;
     col = mix(mix(col * uShadowTint * 1.45, col * 0.84, 0.55), min(vec3(1.0), col * 1.06 + vec3(0.03, 0.025, 0.01)), smoothstep(0.22, 0.88, halfLambert));
-    float rim = pow(1.0 - clamp(abs(n.z), 0.0, 1.0), 2.4) * 0.34;
+    float edge = 1.0 - clamp(abs(n.z), 0.0, 1.0);
+    float rim = (edge > 1e-5 ? pow(edge, 2.4) : 0.0) * 0.34;
     col = mix(col, uRimColor, rim * 0.45) + uRimColor * (rim * 0.14);
     col = mix(col, uShadowTint, clamp(uDepthShade, 0.0, 1.0) * 0.24);
     gl_FragColor = vec4(col, 1.0);

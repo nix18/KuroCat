@@ -19,6 +19,9 @@ let motionMod;
 let flatMod;
 let skinnedMod;
 let schedulerMod;
+let volumeMod;
+let bioMod;
+let contactMod;
 
 function assertFinitePoint3(pt, label) {
   assert.ok(Number.isFinite(pt.x), `${label}.x 应为有限数，实际为 ${pt.x}`);
@@ -48,6 +51,9 @@ before(async () => {
       path.join(projectRoot, 'src/standingFlatSpace.ts'),
       path.join(projectRoot, 'src/standingSkinnedMesh3d.ts'),
       path.join(projectRoot, 'src/standingActivityScheduler.ts'),
+      path.join(projectRoot, 'src/standingVolumeField.ts'),
+      path.join(projectRoot, 'src/standingBioVitality.ts'),
+      path.join(projectRoot, 'src/standingContactShadow.ts'),
     ],
     outdir: tmpDir,
     bundle: true,
@@ -76,6 +82,9 @@ before(async () => {
   flatMod = await import(pathToFileURL(path.join(tmpDir, 'standingFlatSpace.mjs')).href);
   skinnedMod = await import(pathToFileURL(path.join(tmpDir, 'standingSkinnedMesh3d.mjs')).href);
   schedulerMod = await import(pathToFileURL(path.join(tmpDir, 'standingActivityScheduler.mjs')).href);
+  volumeMod = await import(pathToFileURL(path.join(tmpDir, 'standingVolumeField.mjs')).href);
+  bioMod = await import(pathToFileURL(path.join(tmpDir, 'standingBioVitality.mjs')).href);
+  contactMod = await import(pathToFileURL(path.join(tmpDir, 'standingContactShadow.mjs')).href);
 });
 
 after(() => {
@@ -1395,5 +1404,804 @@ describe('src/standingActivityScheduler.ts', () => {
     // 主动抚摸 4 次（每次 +2 点，间隔 >= 450ms）停手 1.8s 后触发
     for (let i = 0; i < 4; i++) sched.recordPet(34000 + i * 500); // last = 35500
     assert.equal(sched.shouldTrigger(37400, false, false), true, '累计 4 次抚摸停手 1.8s 且过冷却应触发');
+  });
+});
+
+describe('src/standingVolumeField.ts', () => {
+  it('computeSquaredEDT2D 在非对称形状与贴画布边缘图形上与暴力欧氏距离逐像素精确匹配（验证四周 1px 虚拟透明边界倒角）', () => {
+    const { computeSquaredEDT2D } = volumeMod;
+
+    const bruteForceSquaredEDT2D = (inside, w, h) => {
+      const out = new Float32Array(w * h);
+      const outsidePts = [];
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (inside[y * w + x] === 0) outsidePts.push([x, y]);
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (inside[i] === 0) {
+            out[i] = 0;
+            continue;
+          }
+          // 四周 1px 虚拟透明边界：(-1, y), (w, y), (x, -1), (x, h)
+          let best = Math.min(
+            (x + 1) * (x + 1),
+            (w - x) * (w - x),
+            (y + 1) * (y + 1),
+            (h - y) * (h - y),
+          );
+          for (let k = 0; k < outsidePts.length; k++) {
+            const dx = x - outsidePts[k][0];
+            const dy = y - outsidePts[k][1];
+            const d2 = dx * dx + dy * dy;
+            if (d2 < best) best = d2;
+          }
+          out[i] = best;
+        }
+      }
+      return out;
+    };
+
+    // 1. 非对称非方形掩膜：含贴顶/贴左/贴右 L 形主体、内部镂空孔洞、斜角凸耳与孤立像素
+    const w1 = 23;
+    const h1 = 19;
+    const asymMask = new Uint8Array(w1 * h1);
+    for (let y = 0; y < h1; y++) {
+      for (let x = 0; x < w1; x++) {
+        const inVertBar = x <= 8 && y <= 14;
+        const inHorizBar = y >= 7 && y <= 13 && x <= 22;
+        const inDiagonalEar = x >= 11 && x <= 17 && y >= 2 && y <= 7 && x - y <= 11;
+        const inHole = x >= 3 && x <= 5 && y >= 9 && y <= 11;
+        if ((inVertBar || inHorizBar || inDiagonalEar) && !inHole) {
+          asymMask[y * w1 + x] = 1;
+        }
+      }
+    }
+    asymMask[16 * w1 + 19] = 1; // 孤立不透明像素
+
+    const gotAsym = computeSquaredEDT2D(asymMask, w1, h1);
+    const expAsym = bruteForceSquaredEDT2D(asymMask, w1, h1);
+    assert.equal(gotAsym.length, expAsym.length);
+    for (let i = 0; i < expAsym.length; i++) {
+      assert.equal(
+        gotAsym[i],
+        expAsym[i],
+        `非对称掩膜像素 ${i} (x=${i % w1}, y=${Math.floor(i / w1)}) EDT² 不匹配: got=${gotAsym[i]}, exp=${expAsym[i]}`,
+      );
+    }
+
+    // 2. 贴满四周画布边缘的全不透明矩形：验证四周 1px 虚拟透明边界产生精确倒角距离
+    const w2 = 15;
+    const h2 = 11;
+    const fullMask = new Uint8Array(w2 * h2).fill(1);
+    const gotFull = computeSquaredEDT2D(fullMask, w2, h2);
+    const expFull = bruteForceSquaredEDT2D(fullMask, w2, h2);
+    for (let y = 0; y < h2; y++) {
+      for (let x = 0; x < w2; x++) {
+        const i = y * w2 + x;
+        assert.equal(gotFull[i], expFull[i], `贴边图形 (${x},${y}) EDT² 应精确匹配`);
+        if (x === 0 || x === w2 - 1 || y === 0 || y === h2 - 1) {
+          assert.equal(gotFull[i], 1, `贴画布边缘像素 (${x},${y}) 距虚拟透明边界距离平方应为 1`);
+        }
+      }
+    }
+    // 中心点 (7, 5) 距上下边界距离为 6 -> d² = 36
+    assert.equal(gotFull[5 * w2 + 7], 36);
+
+    // 3. 退化零尺寸返回空数组
+    assert.equal(computeSquaredEDT2D(new Uint8Array(0), 0, 10).length, 0);
+    assert.equal(computeSquaredEDT2D(new Uint8Array(0), 10, 0).length, 0);
+  });
+
+  it('bakeVolumeFieldRGBA 法线方向对称性、AO 落于 [0.48, 1.0]、2px Voronoi 外扩、excludeRects 屏蔽与中性纹理单例', () => {
+    const { bakeVolumeFieldRGBA, getNeutralVolumeTexture } = volumeMod;
+
+    const readPx = (buf, w, x, y) => {
+      const o = (y * w + x) * 4;
+      const r = buf[o];
+      const g = buf[o + 1];
+      const b = buf[o + 2];
+      const a = buf[o + 3];
+      return {
+        r,
+        g,
+        b,
+        a,
+        nx: (r / 255) * 2 - 1,
+        ny: (g / 255) * 2 - 1,
+        h: b / 255,
+        ao: a / 255,
+      };
+    };
+
+    // 1. 对称圆盘：验证 OpenGL 切空间法线方向对称性（左 nx<0、右 nx>0、上 ny>0、下 ny<0、中心近似 (0,0,1)）与 AO 范围
+    const size = 65;
+    const cx = 32;
+    const cy = 32;
+    const radius = 24;
+    const discRgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (Math.hypot(x - cx, y - cy) <= radius) {
+          const o = (y * size + x) * 4;
+          discRgba[o] = 210;
+          discRgba[o + 1] = 190;
+          discRgba[o + 2] = 175;
+          discRgba[o + 3] = 255;
+        }
+      }
+    }
+
+    const vol = bakeVolumeFieldRGBA(discRgba, size, size, {
+      macroRadius: 20,
+      limbRadius: 7,
+      detailStrength: 0,
+    });
+    const left = readPx(vol, size, cx - 20, cy);
+    const right = readPx(vol, size, cx + 20, cy);
+    const top = readPx(vol, size, cx, cy - 20);
+    const bottom = readPx(vol, size, cx, cy + 20);
+    const center = readPx(vol, size, cx, cy);
+
+    assert.ok(left.nx < -0.15, `左侧法线 nx 应 < -0.15，实际 ${left.nx}`);
+    assert.ok(right.nx > 0.15, `右侧法线 nx 应 > 0.15，实际 ${right.nx}`);
+    assert.ok(Math.abs(left.nx + right.nx) <= 2 / 255, `左右法线 nx 应反号对称: left=${left.nx}, right=${right.nx}`);
+    assert.ok(Math.abs(left.ny) < 0.03 && Math.abs(right.ny) < 0.03, '水平轴上 ny 应接近 0');
+
+    assert.ok(top.ny > 0.15, `上方法线 ny 应 > 0.15 (OpenGL +Y 向上)，实际 ${top.ny}`);
+    assert.ok(bottom.ny < -0.15, `下方法线 ny 应 < -0.15，实际 ${bottom.ny}`);
+    assert.ok(Math.abs(top.ny + bottom.ny) <= 2 / 255, `上下法线 ny 应反号对称: top=${top.ny}, bottom=${bottom.ny}`);
+    assert.ok(Math.abs(top.nx) < 0.03 && Math.abs(bottom.nx) < 0.03, '垂直轴上 nx 应接近 0');
+
+    const centerNz = Math.sqrt(Math.max(0, 1 - center.nx * center.nx - center.ny * center.ny));
+    assert.ok(Math.abs(center.nx) <= 1 / 255 && Math.abs(center.ny) <= 1 / 255, `中心法线应近似 (0,0,1)，实际 (${center.nx}, ${center.ny})`);
+    assert.ok(centerNz > 0.999, `中心法线 nz 应接近 1，实际 ${centerNz}`);
+    assert.ok(center.h > left.h, `圆盘中心高度 (${center.h}) 应高于斜坡 (${left.h})`);
+
+    // AO 范围检查（含极端 aoStrength=3.0 压测下限 0.48 钳制；uint8 量化容差 0.5/255）
+    const volStrongAo = bakeVolumeFieldRGBA(discRgba, size, size, {
+      macroRadius: 20,
+      limbRadius: 7,
+      detailStrength: 0,
+      aoStrength: 3.0,
+    });
+    const minAoByteFloor = Math.round(0.48 * 255); // 122
+    let minAoSeen = 1;
+    for (const buf of [vol, volStrongAo]) {
+      for (let i = 0; i < size * size; i++) {
+        const aByte = buf[i * 4 + 3];
+        assert.ok(
+          aByte >= minAoByteFloor && aByte <= 255,
+          `AO 通道应落在 [0.48, 1.0] (uint8 [${minAoByteFloor}, 255])，像素 ${i} 实际 ${aByte}`,
+        );
+        const aoVal = aByte / 255;
+        if (aoVal < minAoSeen) minAoSeen = aoVal;
+      }
+    }
+    assert.ok(minAoSeen < 0.96, `边界/凹谷处 AO 应产生有效压暗，实际最小值 ${minAoSeen}`);
+
+    // 2. 2px Voronoi 轮廓外扩填充透明邻接像素，3px 以外保持中性透明底值
+    const rw = 32;
+    const rh = 32;
+    const rectRgba = new Uint8Array(rw * rh * 4);
+    for (let y = 10; y <= 21; y++) {
+      for (let x = 10; x <= 21; x++) {
+        const o = (y * rw + x) * 4;
+        rectRgba[o] = 200;
+        rectRgba[o + 1] = 200;
+        rectRgba[o + 2] = 200;
+        rectRgba[o + 3] = 255;
+      }
+    }
+    const rectVol = bakeVolumeFieldRGBA(rectRgba, rw, rh, { detailStrength: 0 });
+    const slice4 = (buf, w, x, y) => {
+      const o = (y * w + x) * 4;
+      return [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]];
+    };
+    const rightEdgePx = slice4(rectVol, rw, 21, 15);
+    const cornerEdgePx = slice4(rectVol, rw, 21, 21);
+    assert.ok(rightEdgePx[0] > 128 && rightEdgePx[2] > 0, `右轮廓像素应具有非中性法线与正高度，实际 [${rightEdgePx}]`);
+    assert.deepEqual(slice4(rectVol, rw, 22, 15), rightEdgePx, '轮廓外 1px 透明像素应复制最近实心像素');
+    assert.deepEqual(slice4(rectVol, rw, 23, 15), rightEdgePx, '轮廓外 2px 透明像素应由 Voronoi 精确外扩填充');
+    assert.deepEqual(slice4(rectVol, rw, 23, 23), cornerEdgePx, '轮廓外 (2,2) 对角 2px 透明像素应由最近角点填充');
+    assert.deepEqual(slice4(rectVol, rw, 24, 15), [128, 128, 0, 255], '轮廓外 3px 透明像素不得被外扩覆盖');
+    assert.deepEqual(slice4(rectVol, rw, 5, 5), [128, 128, 0, 255], '远处背景像素应保持中性 [128, 128, 0, 255]');
+
+    // 3. excludeRects 正确屏蔽动态脸部区域微细节，区域外微细节正常生效
+    const pw = 48;
+    const ph = 48;
+    const patRgba = new Uint8Array(pw * ph * 4);
+    for (let y = 4; y <= 43; y++) {
+      for (let x = 4; x <= 43; x++) {
+        const o = (y * pw + x) * 4;
+        const lum = ((x >> 1) & 1) === 0 ? 245 : 120; // 均高于线稿保护阈值 0.38
+        patRgba[o] = lum;
+        patRgba[o + 1] = lum;
+        patRgba[o + 2] = lum;
+        patRgba[o + 3] = 255;
+      }
+    }
+    const noDetail = bakeVolumeFieldRGBA(patRgba, pw, ph, { macroRadius: 8, detailStrength: 0 });
+    const withDetail = bakeVolumeFieldRGBA(patRgba, pw, ph, { macroRadius: 8, detailStrength: 0.45 });
+    const excluded = bakeVolumeFieldRGBA(patRgba, pw, ph, {
+      macroRadius: 8,
+      detailStrength: 0.45,
+      excludeRects: [[0.35, 0.35, 0.65, 0.65]],
+    });
+
+    // 屏蔽框核心 [20..27, 20..27] 距框边界 >= 3px：与 detailStrength=0 完全一致，且与未屏蔽版本有显著差异
+    let insideDiffFromWithDetail = 0;
+    for (let y = 20; y <= 27; y++) {
+      for (let x = 20; x <= 27; x++) {
+        const o = (y * pw + x) * 4;
+        for (let c = 0; c < 4; c++) {
+          assert.equal(
+            excluded[o + c],
+            noDetail[o + c],
+            `excludeRects 内部 (${x},${y}) 通道 ${c} 应严格屏蔽高通微细节`,
+          );
+          insideDiffFromWithDetail += Math.abs(withDetail[o + c] - noDetail[o + c]);
+        }
+      }
+    }
+    assert.ok(insideDiffFromWithDetail > 200, `对照验证：未启用 excludeRects 时该区域应注入明显微细节，实际差值 ${insideDiffFromWithDetail}`);
+
+    // 屏蔽框外侧 [10..13, 20..27] 距框边界 >= 4px：与未屏蔽版本一致，且与无细节基线存在明显差异
+    let outsideDiffFromNoDetail = 0;
+    for (let y = 20; y <= 27; y++) {
+      for (let x = 10; x <= 13; x++) {
+        const o = (y * pw + x) * 4;
+        for (let c = 0; c < 4; c++) {
+          assert.equal(
+            excluded[o + c],
+            withDetail[o + c],
+            `excludeRects 外部 (${x},${y}) 通道 ${c} 微细节不应被屏蔽`,
+          );
+          outsideDiffFromNoDetail += Math.abs(excluded[o + c] - noDetail[o + c]);
+        }
+      }
+    }
+    assert.ok(outsideDiffFromNoDetail > 100, `excludeRects 外部区域应保留明显微细节，实际差值 ${outsideDiffFromNoDetail}`);
+
+    // 4. getNeutralVolumeTexture() 返回单例 [128, 128, 128, 255]
+    const neutralA = getNeutralVolumeTexture();
+    const neutralB = getNeutralVolumeTexture();
+    assert.equal(neutralA, neutralB, 'getNeutralVolumeTexture 必须返回单例实例');
+    assert.ok(neutralA instanceof THREE.DataTexture);
+    assert.equal(neutralA.image.width, 1);
+    assert.equal(neutralA.image.height, 1);
+    assert.deepEqual(Array.from(neutralA.image.data), [128, 128, 128, 255]);
+    assert.equal(neutralA.colorSpace, THREE.NoColorSpace);
+  });
+});
+
+describe('src/standingBioVitality.ts', () => {
+  const makeBioInput = (overrides = {}) => ({
+    dt: 1 / 60,
+    now: 0,
+    targetGazeX: 0,
+    targetGazeY: 0,
+    headYaw: 0,
+    headPitch: 0,
+    actionWeight: 0,
+    working: 0,
+    arousal: 0,
+    sleep: 0,
+    hovered: false,
+    ...overrides,
+  });
+
+  it('sampleAsymmetricBreath 峰值落在 [0.36, 0.44]（40% 吸气 / 60% 吐气）且值域 [-1, 1] 无 NaN', () => {
+    const { sampleAsymmetricBreath } = bioMod;
+    const steps = 1000;
+    let maxVal = -Infinity;
+    let minVal = Infinity;
+    let peakPhase = -1;
+
+    for (let i = 0; i < steps; i++) {
+      const p = i / steps;
+      const val = sampleAsymmetricBreath(p);
+      assert.ok(Number.isFinite(val), `phase=${p} 呼吸值应为有限数，实际 ${val}`);
+      assert.ok(val >= -1 - 1e-12 && val <= 1 + 1e-12, `phase=${p} 值域应落在 [-1, 1]，实际 ${val}`);
+      if (val > maxVal) {
+        maxVal = val;
+        peakPhase = p;
+      }
+      if (val < minVal) minVal = val;
+    }
+
+    assert.ok(peakPhase >= 0.36 && peakPhase <= 0.44, `吸气峰值相位应落在 [0.36, 0.44]，实际 ${peakPhase}`);
+    assert.ok(maxVal >= 0.999, `吸气峰值应达到 +1，实际 ${maxVal}`);
+    assert.ok(minVal <= -0.999, `吐气谷值应达到 -1，实际 ${minVal}`);
+    assert.equal(sampleAsymmetricBreath(0), -1);
+    assert.ok(Math.abs(sampleAsymmetricBreath(0.4) - 1) < 1e-12, `phase=0.4 应近似 +1，实际 ${sampleAsymmetricBreath(0.4)}`);
+    assert.equal(sampleAsymmetricBreath(0.95), -1);
+
+    // 吸气段 [0, 0.4] 单调递增、吐气段 [0.4, 0.92] 单调递减
+    for (let i = 1; i <= 40; i++) {
+      assert.ok(
+        sampleAsymmetricBreath(i / 100) >= sampleAsymmetricBreath((i - 1) / 100) - 1e-12,
+        `吸气段 phase=${i / 100} 应单调递增`,
+      );
+    }
+    for (let i = 41; i <= 92; i++) {
+      assert.ok(
+        sampleAsymmetricBreath(i / 100) <= sampleAsymmetricBreath((i - 1) / 100) + 1e-12,
+        `吐气段 phase=${i / 100} 应单调递减`,
+      );
+    }
+
+    // 周期回绕与非有限边界输入无 NaN
+    assert.ok(Math.abs(sampleAsymmetricBreath(-0.6) - sampleAsymmetricBreath(0.4)) < 1e-9);
+    assert.ok(Math.abs(sampleAsymmetricBreath(2.4) - sampleAsymmetricBreath(0.4)) < 1e-9);
+    assert.equal(sampleAsymmetricBreath(Number.NaN), -1);
+    assert.equal(sampleAsymmetricBreath(Number.POSITIVE_INFINITY), -1);
+    assert.equal(sampleAsymmetricBreath(Number.NEGATIVE_INFINITY), -1);
+  });
+
+  it('StandingBioVitality 固定 seed 下 reset() 逐帧确定性复现，且输出 4 级呼吸滞后链 (chest -> shoulder -> head -> trail)', () => {
+    const { StandingBioVitality } = bioMod;
+
+    // 1. 固定 seed 下 reset() 前后与新实例逐帧完全一致
+    const runSequence = (engine) => {
+      const trace = [];
+      for (let f = 0; f < 180; f++) {
+        if (f === 45) engine.triggerBlink(false);
+        const t = f / 60;
+        const out = engine.step(makeBioInput({
+          dt: 1 / 60,
+          now: f * (1000 / 60),
+          targetGazeX: Math.sin(t * 1.3) * 1.8,
+          targetGazeY: Math.cos(t * 0.9) * 1.1,
+          headYaw: Math.sin(t * 0.7) * 0.18,
+          headPitch: Math.cos(t * 0.5) * 0.09,
+          actionWeight: f > 120 ? 0.6 : 0,
+          working: f > 80 ? 0.5 : 0,
+          arousal: 0.25,
+          hovered: f >= 90 && f <= 115,
+        }));
+        for (const [k, v] of Object.entries(out)) {
+          assert.ok(Number.isFinite(v), `帧 ${f} 字段 ${k} 非有限数: ${v}`);
+        }
+        trace.push(out);
+      }
+      return trace;
+    };
+
+    const bio = new StandingBioVitality('rosewatch', 135791);
+    const firstRun = runSequence(bio);
+    bio.reset();
+    const afterResetRun = runSequence(bio);
+    const freshCloneRun = runSequence(new StandingBioVitality('rosewatch', 135791));
+    assert.deepEqual(afterResetRun, firstRun, '固定 seed 下 reset() 后逐帧输出必须完全确定性复现');
+    assert.deepEqual(freshCloneRun, firstRun, '相同 seed 的独立实例逐帧输出必须完全一致');
+
+    // 2. 4 级呼吸滞后链：chest (0ms) -> shoulder (140ms) -> head (280ms) -> trail (420ms)
+    const lagBio = new StandingBioVitality('rosewatch', 104729);
+    const dt = 1 / 120;
+    let peakChest = -Infinity;
+    let peakShoulder = -Infinity;
+    let peakHead = -Infinity;
+    let peakTrail = -Infinity;
+    let tPeakChest = 0;
+    let tPeakShoulder = 0;
+    let tPeakHead = 0;
+    let tPeakTrail = 0;
+    let midInhaleSample = null;
+
+    for (let stepIdx = 1; stepIdx <= 360; stepIdx++) {
+      const t = stepIdx * dt;
+      const out = lagBio.step(makeBioInput({ dt, now: t * 1000 }));
+      if (stepIdx === 108) midInhaleSample = out; // t = 0.90s（吸气上升中段）
+      if (out.breathChest > peakChest) { peakChest = out.breathChest; tPeakChest = t; }
+      if (out.breathShoulder > peakShoulder) { peakShoulder = out.breathShoulder; tPeakShoulder = t; }
+      if (out.breathHead > peakHead) { peakHead = out.breathHead; tPeakHead = t; }
+      if (out.breathTrail > peakTrail) { peakTrail = out.breathTrail; tPeakTrail = t; }
+    }
+
+    assert.ok(midInhaleSample !== null);
+    assert.ok(
+      midInhaleSample.breathChest > midInhaleSample.breathShoulder &&
+      midInhaleSample.breathShoulder > midInhaleSample.breathHead &&
+      midInhaleSample.breathHead > midInhaleSample.breathTrail,
+      `吸气上升期应严格满足 chest > shoulder > head > trail，实际 ${JSON.stringify({
+        chest: midInhaleSample.breathChest,
+        shoulder: midInhaleSample.breathShoulder,
+        head: midInhaleSample.breathHead,
+        trail: midInhaleSample.breathTrail,
+      })}`,
+    );
+    assert.ok(
+      tPeakChest < tPeakShoulder && tPeakShoulder < tPeakHead && tPeakHead < tPeakTrail,
+      `呼吸达峰时刻应严格逐级滞后: chest=${tPeakChest}, shoulder=${tPeakShoulder}, head=${tPeakHead}, trail=${tPeakTrail}`,
+    );
+    for (const [label, delta] of [
+      ['shoulder - chest', tPeakShoulder - tPeakChest],
+      ['head - shoulder', tPeakHead - tPeakShoulder],
+      ['trail - head', tPeakTrail - tPeakHead],
+    ]) {
+      assert.ok(delta >= 0.09 && delta <= 0.19, `滞后间隔 ${label} 应接近 0.14s，实际 ${delta.toFixed(4)}s`);
+    }
+  });
+
+  it('快闭慢睁、左右眼微异步、triggerBlink(true) 双连眨与 hovered 首次悬停触发眨眼', () => {
+    const { StandingBioVitality } = bioMod;
+
+    // 1. triggerBlink(true) 验证快闭慢睁、左右眼微异步与双连眨
+    const bio = new StandingBioVitality('rosewatch', 202601);
+    bio.triggerBlink(true);
+    const dt = 0.005;
+    const samples = [];
+    let maxLrDiff = 0;
+
+    for (let i = 1; i <= 140; i++) {
+      const t = i * dt;
+      const out = bio.step(makeBioInput({ dt, now: t * 1000 }));
+      samples.push({ t, L: out.eyeClosureL, R: out.eyeClosureR });
+      const diff = Math.abs(out.eyeClosureL - out.eyeClosureR);
+      if (diff > maxLrDiff) maxLrDiff = diff;
+    }
+
+    assert.ok(maxLrDiff > 0.08, `左右眼应具微异步错峰 (|L-R| > 0.08)，实际最大差 ${maxLrDiff}`);
+
+    // 提取左眼连续闭合片段，验证出现 2 次完整眨眼（双连眨）
+    const segments = [];
+    let curSeg = null;
+    for (const sp of samples) {
+      if (sp.L > 0) {
+        if (!curSeg) curSeg = [];
+        curSeg.push(sp);
+      } else if (curSeg) {
+        segments.push(curSeg);
+        curSeg = null;
+      }
+    }
+    if (curSeg) segments.push(curSeg);
+
+    assert.equal(segments.length, 2, `triggerBlink(true) 应产生 2 段独立眨眼，实际 ${segments.length}`);
+    const firstSeg = segments[0];
+    const secondSeg = segments[1];
+    const gapSec = secondSeg[0].t - firstSeg[firstSeg.length - 1].t;
+    assert.ok(gapSec >= 0.04 && gapSec <= 0.12, `双连眨间隔应落在 [0.04, 0.12]s，实际 ${gapSec.toFixed(4)}s`);
+
+    // 第一段眨眼验证快闭慢睁（闭合 ~50ms，睁眼 ~125ms）
+    const tStart = firstSeg[0].t - dt;
+    const peakSamples = firstSeg.filter((sp) => sp.L >= 0.99);
+    assert.ok(peakSamples.length >= 1, '首段眨眼应达到完全闭合峰值 (L >= 0.99)');
+    const closeDur = peakSamples[0].t - tStart;
+    const openDur = firstSeg[firstSeg.length - 1].t + dt - peakSamples[peakSamples.length - 1].t;
+    assert.ok(closeDur > 0.02 && closeDur < 0.075, `快速闭眼时长应约 50ms，实际 ${closeDur.toFixed(4)}s`);
+    assert.ok(
+      openDur > closeDur * 1.8,
+      `慢睁时长 (${openDur.toFixed(4)}s) 应显著长于快闭时长 (${closeDur.toFixed(4)}s)`,
+    );
+
+    // 2. hovered 首次悬停触发眨眼
+    const hoverBio = new StandingBioVitality('nailong', 98765);
+    for (let i = 0; i < 3; i++) {
+      const idleOut = hoverBio.step(makeBioInput({ dt: 0.016, now: i * 16, hovered: false }));
+      assert.equal(idleOut.eyeClosureL, 0);
+      assert.equal(idleOut.eyeClosureR, 0);
+    }
+    const hoveredOut = hoverBio.step(makeBioInput({ dt: 0.02, now: 68, hovered: true }));
+    assert.ok(
+      Math.max(hoveredOut.eyeClosureL, hoveredOut.eyeClosureR) > 0.2,
+      `hovered 首次从 false 变为 true 应立即触发招呼眨眼，实际 L=${hoveredOut.eyeClosureL}, R=${hoveredOut.eyeClosureR}`,
+    );
+  });
+
+  it('VOR 前庭眼反射与头部角速度反向、upperLidOffset 随下看视线增加、pupilScale 落于 [0.94, 1.10]、actionWeight=1 微漂移衰减让位', () => {
+    const { StandingBioVitality } = bioMod;
+
+    // 1. VOR 前庭眼反射方向与头部角速度严格反向
+    const measureVor = (dYaw, dPitch) => {
+      const eng = new StandingBioVitality('rosewatch', 55555);
+      eng.step(makeBioInput({ dt: 0.016, now: 0, headYaw: 0, headPitch: 0 }));
+      return eng.step(makeBioInput({ dt: 0.05, now: 50, headYaw: dYaw, headPitch: dPitch }));
+    };
+    const vorYawPos = measureVor(0.15, 0);
+    const vorYawNeg = measureVor(-0.15, 0);
+    assert.ok(vorYawPos.saccadeX < -0.5, `头向右转 (+yawVel) 时 VOR 眼动应向左 (< -0.5)，实际 ${vorYawPos.saccadeX}`);
+    assert.ok(vorYawNeg.saccadeX > 0.5, `头向左转 (-yawVel) 时 VOR 眼动应向右 (> 0.5)，实际 ${vorYawNeg.saccadeX}`);
+
+    const vorPitchPos = measureVor(0, 0.15);
+    const vorPitchNeg = measureVor(0, -0.15);
+    assert.ok(vorPitchPos.saccadeY < -0.25, `头向下点 (+pitchVel) 时 VOR 眼动应向上 (< -0.25)，实际 ${vorPitchPos.saccadeY}`);
+    assert.ok(vorPitchNeg.saccadeY > 0.25, `头向上抬 (-pitchVel) 时 VOR 眼动应向下 (> 0.25)，实际 ${vorPitchNeg.saccadeY}`);
+
+    // 2. upperLidOffset 随下看视线 (targetGazeY 增大) 单调增加
+    const sampleLid = (gazeY) => {
+      const eng = new StandingBioVitality('rosewatch', 77777);
+      let out = null;
+      for (let i = 0; i < 45; i++) {
+        out = eng.step(makeBioInput({ dt: 1 / 60, now: i * (1000 / 60), targetGazeY: gazeY }));
+      }
+      return out.upperLidOffset;
+    };
+    const lidLookUp = sampleLid(-2.0);
+    const lidLookCenter = sampleLid(0);
+    const lidLookDown = sampleLid(2.5);
+    assert.ok(
+      lidLookDown > lidLookCenter && lidLookCenter > lidLookUp,
+      `upperLidOffset 应随下看视线递增: up=${lidLookUp}, center=${lidLookCenter}, down=${lidLookDown}`,
+    );
+    assert.ok(lidLookDown - lidLookUp > 0.15, '下看与上看上眼睑位移差应显著 (> 0.15)');
+
+    // 3. pupilScale 在全部预设及极端唤醒/睡眠状态下均严格落在 [0.94, 1.10]
+    for (const preset of ['rosewatch', 'nailong', 'nailong_classic']) {
+      const highEng = new StandingBioVitality(preset, 11111);
+      const lowEng = new StandingBioVitality(preset, 11111);
+      let lastHigh = 1;
+      let lastLow = 1;
+      for (let i = 0; i < 180; i++) {
+        const hi = highEng.step(makeBioInput({ dt: 1 / 30, now: i * 33, arousal: 1, hovered: true, sleep: 0 }));
+        const lo = lowEng.step(makeBioInput({ dt: 1 / 30, now: i * 33, arousal: 0, hovered: false, sleep: 1 }));
+        assert.ok(
+          Number.isFinite(hi.pupilScale) && hi.pupilScale >= 0.94 - 1e-9 && hi.pupilScale <= 1.10 + 1e-9,
+          `${preset} 高唤醒 pupilScale 越界: ${hi.pupilScale}`,
+        );
+        assert.ok(
+          Number.isFinite(lo.pupilScale) && lo.pupilScale >= 0.94 - 1e-9 && lo.pupilScale <= 1.10 + 1e-9,
+          `${preset} 睡眠 pupilScale 越界: ${lo.pupilScale}`,
+        );
+        lastHigh = hi.pupilScale;
+        lastLow = lo.pupilScale;
+      }
+      assert.ok(lastHigh > lastLow + 0.04, `${preset} 高唤醒悬停瞳孔 (${lastHigh}) 应大于睡眠瞳孔 (${lastLow})`);
+    }
+
+    // 4. actionWeight=1 时有机微漂移显著衰减让位
+    const idleEng = new StandingBioVitality('nailong_classic', 33333);
+    const actEng = new StandingBioVitality('nailong_classic', 33333);
+    let idleEnergy = 0;
+    let actEnergy = 0;
+    for (let f = 0; f < 180; f++) {
+      const idleOut = idleEng.step(makeBioInput({ dt: 1 / 60, now: f * (1000 / 60), actionWeight: 0 }));
+      const actOut = actEng.step(makeBioInput({ dt: 1 / 60, now: f * (1000 / 60), actionWeight: 1 }));
+      if (f >= 60) {
+        idleEnergy += Math.abs(idleOut.driftYaw) + Math.abs(idleOut.driftPitch) + Math.abs(idleOut.driftRoll) + Math.abs(idleOut.driftSwayX);
+        actEnergy += Math.abs(actOut.driftYaw) + Math.abs(actOut.driftPitch) + Math.abs(actOut.driftRoll) + Math.abs(actOut.driftSwayX);
+      }
+    }
+    assert.ok(idleEnergy > 1, `待机微漂移能量应非平凡 (> 1)，实际 ${idleEnergy}`);
+    assert.ok(
+      actEnergy < idleEnergy * 0.15,
+      `actionWeight=1 时微漂移应大幅衰减让位 (<15%)，实际比值 ${(actEnergy / idleEnergy).toFixed(4)}`,
+    );
+  });
+});
+
+describe('src/standingContactShadow.ts & 立体着色器新契约', () => {
+  it('evalContourWarpU 在任意 vx ∈ [-2, 2], asym ∈ [-1, 1] 下端点 u=±1 精确不动且全局单调递增（零翻折）', () => {
+    const { evalContourWarpU, VIRTUAL_PERSP } = flatMod;
+    const vxValues = [-2, -1.5, -1, -0.5, -0.1, 0, 0.1, 0.5, 1, 1.5, 2];
+    const asymValues = [-1, -0.75, -0.35, 0, 0.35, 0.75, 1];
+
+    for (const vx of vxValues) {
+      for (const asym of asymValues) {
+        assert.equal(evalContourWarpU(-1, vx, asym), -1, `左端点 u=-1 应精确不动 (vx=${vx}, asym=${asym})`);
+        assert.equal(evalContourWarpU(1, vx, asym), 1, `右端点 u=+1 应精确不动 (vx=${vx}, asym=${asym})`);
+
+        let prev = -Infinity;
+        for (let i = 0; i <= 200; i++) {
+          const u = -1 + i * 0.01;
+          const warped = evalContourWarpU(u, vx, asym);
+          assert.ok(Number.isFinite(warped), `warped 应为有限数 (u=${u}, vx=${vx}, asym=${asym})`);
+          assert.ok(warped >= -1 - 1e-12 && warped <= 1 + 1e-12, `warped 应保持在 [-1, 1]，实际 ${warped}`);
+          if (i > 0) {
+            assert.ok(warped > prev, `必须全局严格单调递增零翻折: prev=${prev}, cur=${warped} (vx=${vx}, asym=${asym})`);
+          }
+          prev = warped;
+        }
+      }
+    }
+
+    assert.equal(evalContourWarpU(0, 2, 1), VIRTUAL_PERSP.contourAsymMax);
+    assert.equal(evalContourWarpU(0, -2, 1), -VIRTUAL_PERSP.contourAsymMax);
+  });
+
+  it('SCULPT_PRESETS 8 组材质预设与 packSculptParams 原地更新无 NaN、无越界', () => {
+    const { SCULPT_PRESETS, packSculptParams } = contactMod;
+    const expectedKeys = [
+      'neutral',
+      'rosewatch_skin',
+      'rosewatch_silk',
+      'rosewatch_chiffon',
+      'rosewatch_hair',
+      'rosewatch_brass',
+      'nailong_hatter',
+      'nailong_classic',
+    ];
+    const keys = Object.keys(SCULPT_PRESETS);
+    assert.equal(keys.length, 8, `SCULPT_PRESETS 应包含 8 组材质预设，实际 ${keys.length}`);
+    assert.deepEqual([...keys].sort(), [...expectedKeys].sort());
+
+    const assertPackedMatches = (packed, profile, label) => {
+      for (const vec of [packed.uSculptA, packed.uSculptB, packed.uSculptC]) {
+        for (const v of vec.toArray()) {
+          assert.ok(Number.isFinite(v), `${label} 打包 Vector4 分量不得为 NaN/Infinity`);
+        }
+      }
+      assert.deepEqual(packed.uSculptA.toArray(), [profile.wrap, profile.baseLightAmp, profile.sssStrength, profile.rimBase]);
+      assert.deepEqual(packed.uSculptB.toArray(), [profile.rimDynamic, profile.specStrength, profile.specPower, profile.velvetSheen]);
+      assert.deepEqual(packed.uSculptC.toArray(), [profile.parallaxScale, profile.normalStrength, profile.anisoHair, 0]);
+
+      const expColor = new THREE.Color(profile.sssColor);
+      for (const ch of ['r', 'g', 'b']) {
+        assert.ok(
+          Number.isFinite(packed.uSssColor[ch]) && packed.uSssColor[ch] >= 0 && packed.uSssColor[ch] <= 1,
+          `${label} uSssColor.${ch} 越界: ${packed.uSssColor[ch]}`,
+        );
+        assert.ok(Math.abs(packed.uSssColor[ch] - expColor[ch]) < 1e-6, `${label} uSssColor.${ch} 不匹配`);
+      }
+    };
+
+    const target = packSculptParams('neutral');
+    const refA = target.uSculptA;
+    const refB = target.uSculptB;
+    const refC = target.uSculptC;
+    const refColor = target.uSssColor;
+
+    for (const key of expectedKeys) {
+      const p = SCULPT_PRESETS[key];
+      assert.ok(p.wrap >= 0 && p.wrap <= 1, `${key}.wrap 越界`);
+      assert.ok(p.baseLightAmp >= 0 && p.baseLightAmp <= 1, `${key}.baseLightAmp 越界`);
+      assert.ok(p.sssStrength >= 0 && p.sssStrength <= 1, `${key}.sssStrength 越界`);
+      assert.ok(p.rimBase >= 0 && p.rimBase <= 1, `${key}.rimBase 越界`);
+      assert.ok(p.rimDynamic >= 0 && p.rimDynamic <= 1, `${key}.rimDynamic 越界`);
+      assert.ok(p.specStrength >= 0 && p.specStrength <= 1, `${key}.specStrength 越界`);
+      assert.ok(p.specPower >= 2 && p.specPower <= 128, `${key}.specPower 越界`);
+      assert.ok(p.velvetSheen >= 0 && p.velvetSheen <= 1, `${key}.velvetSheen 越界`);
+      assert.ok(p.parallaxScale >= 0 && p.parallaxScale <= 0.05, `${key}.parallaxScale 越界`);
+      assert.ok(p.normalStrength >= 0 && p.normalStrength <= 1, `${key}.normalStrength 越界`);
+      assert.ok(p.anisoHair >= 0 && p.anisoHair <= 1, `${key}.anisoHair 越界`);
+
+      const fresh = packSculptParams(key);
+      assertPackedMatches(fresh, p, `fresh(${key})`);
+
+      const updated = packSculptParams(key, target);
+      assert.equal(updated, target, '原地更新应返回同一 target 引用');
+      assert.equal(updated.uSculptA, refA, '原地更新应复写原 uSculptA 实例');
+      assert.equal(updated.uSculptB, refB, '原地更新应复写原 uSculptB 实例');
+      assert.equal(updated.uSculptC, refC, '原地更新应复写原 uSculptC 实例');
+      assert.equal(updated.uSssColor, refColor, '原地更新应复写原 uSssColor 实例');
+      assertPackedMatches(updated, p, `inPlace(${key})`);
+    }
+
+    const customProfile = {
+      sssColor: '#ffd2a8',
+      wrap: 0.52,
+      baseLightAmp: 0.27,
+      sssStrength: 0.19,
+      rimBase: 0.21,
+      rimDynamic: 0.44,
+      specStrength: 0.15,
+      specPower: 30,
+      velvetSheen: 0.13,
+      parallaxScale: 0.005,
+      normalStrength: 0.66,
+      anisoHair: 0.18,
+    };
+    const customUpdated = packSculptParams(customProfile, target);
+    assert.equal(customUpdated, target);
+    assertPackedMatches(customUpdated, customProfile, 'customProfile');
+  });
+
+  it('createStandingReliefController 与 SkinnedArtMesh3D 新增方法更新 uniform 且着色器包含新契约符号', () => {
+    const { createStandingReliefController, RELIEF_KIND } = reliefMod;
+    const { SkinnedArtMesh3D } = skinnedMod;
+    const { SCULPT_PRESETS } = contactMod;
+    const { getNeutralVolumeTexture } = volumeMod;
+
+    const baseTex = new THREE.Texture();
+    const customVolTex = new THREE.DataTexture(new Uint8Array([140, 112, 220, 200]), 1, 1, THREE.RGBAFormat);
+
+    // 1. createStandingReliefController 新增方法与 RELIEF_FRAGMENT_SHADER 契约
+    const ctrl = createStandingReliefController({
+      map: baseTex,
+      reliefKind: RELIEF_KIND.ELLIPSOID,
+      reliefDepth: 32,
+      halfSize: [80, 100],
+    });
+    const ru = ctrl.material.uniforms;
+    assert.ok(
+      ctrl.material.fragmentShader.includes('applySculptLighting'),
+      'RELIEF_FRAGMENT_SHADER 必须包含 applySculptLighting',
+    );
+    assert.ok(
+      ctrl.material.fragmentShader.includes('evalAnalyticOccluders'),
+      'RELIEF_FRAGMENT_SHADER 必须包含 evalAnalyticOccluders',
+    );
+    assert.equal(ru.uVolumeMap.value, getNeutralVolumeTexture(), '默认体积图应为中性单例纹理');
+
+    ctrl.setVolumeMap(customVolTex);
+    assert.equal(ru.uVolumeMap.value, customVolTex);
+
+    const hairPreset = SCULPT_PRESETS.rosewatch_hair;
+    const prevSculptARef = ru.uSculptA.value;
+    ctrl.setSculptProfile('rosewatch_hair');
+    assert.equal(ru.uSculptA.value, prevSculptARef, 'setSculptProfile 应原地更新 uniform 向量');
+    assert.deepEqual(ru.uSculptA.value.toArray(), [hairPreset.wrap, hairPreset.baseLightAmp, hairPreset.sssStrength, hairPreset.rimBase]);
+    assert.deepEqual(ru.uSculptB.value.toArray(), [hairPreset.rimDynamic, hairPreset.specStrength, hairPreset.specPower, hairPreset.velvetSheen]);
+    assert.deepEqual(ru.uSculptC.value.toArray(), [hairPreset.parallaxScale, hairPreset.normalStrength, hairPreset.anisoHair, 0]);
+    const expHairColor = new THREE.Color(hairPreset.sssColor);
+    assert.ok(Math.abs(ru.uSssColor.value.r - expHairColor.r) < 1e-6);
+    assert.ok(Math.abs(ru.uSssColor.value.g - expHairColor.g) < 1e-6);
+    assert.ok(Math.abs(ru.uSssColor.value.b - expHairColor.b) < 1e-6);
+
+    ctrl.setPerspWarp(0.45, -0.2, 0.8, 0.12);
+    assert.deepEqual(ru.uPerspWarp.value.toArray(), [0.45, -0.2, 0.8, 0.12]);
+    ctrl.setPerspWarp(-0.3, 0.1, 0.5);
+    assert.deepEqual(ru.uPerspWarp.value.toArray(), [-0.3, 0.1, 0.5, 0]);
+
+    ctrl.setOccluders(
+      [[0.2, 0.3, 0.15, 0.1], [0.7, 0.6, 0.2, 0.25]],
+      [0.65, 0.4, 0.9, 0.8],
+    );
+    assert.deepEqual(ru.uOccRect.value[0].toArray(), [0.2, 0.3, 0.15, 0.1]);
+    assert.deepEqual(ru.uOccRect.value[1].toArray(), [0.7, 0.6, 0.2, 0.25]);
+    assert.deepEqual(ru.uOccRect.value[2].toArray(), [0, 0, 0, 0]);
+    assert.deepEqual(ru.uOccRect.value[3].toArray(), [0, 0, 0, 0]);
+    assert.deepEqual(ru.uOccStrength.value.toArray(), [0.65, 0.4, 0, 0]);
+
+    ctrl.setLightingFX(0.75, 0.08, -0.05, 0.42);
+    assert.equal(ru.uBreathInflate.value, 0.75);
+    assert.deepEqual(ru.uLightShift.value.toArray(), [0.08, -0.05]);
+    assert.equal(ru.uDeskBounceAmt.value, 0.42);
+    ctrl.dispose();
+
+    // 2. SkinnedArtMesh3D 新增方法与 SKIN_VERT / SKIN_FRAG 契约（同步更新 bodyMat 与 fgMat）
+    const rig = new SkinnedArtMesh3D({
+      map: baseTex,
+      artRect: [0, 0, 400, 460],
+      segX: 6,
+      segY: 6,
+      bones: [{ name: 'root', parent: -1, pivotX: 200, pivotY: 230 }],
+      sampleWeights: () => [1],
+    });
+
+    for (const mat of [rig.mesh.material, rig.fgMesh.material]) {
+      assert.ok(mat.vertexShader.includes('vSkinRot'), 'SKIN_VERT 必须包含 vSkinRot');
+      assert.ok(mat.fragmentShader.includes('applySculptLighting'), 'SKIN_FRAG 必须包含 applySculptLighting');
+      assert.ok(mat.fragmentShader.includes('evalAnalyticOccluders'), 'SKIN_FRAG 必须包含 evalAnalyticOccluders');
+      assert.equal(mat.uniforms.uVolumeMap.value, getNeutralVolumeTexture());
+    }
+
+    rig.setVolumeMap(customVolTex);
+    rig.setSculptProfile('nailong_classic');
+    rig.setOccluders(
+      [[180, 210, 45, 32], [240, 290, 60, 40]],
+      [0.55, 0.35, 0.9, 0.7],
+    );
+    rig.setLightingFX(0.6, -0.06, 0.04, 0.38, 0.12, -0.09);
+
+    const classicPreset = SCULPT_PRESETS.nailong_classic;
+    const expClassicColor = new THREE.Color(classicPreset.sssColor);
+    for (const mat of [rig.mesh.material, rig.fgMesh.material]) {
+      const u = mat.uniforms;
+      assert.equal(u.uVolumeMap.value, customVolTex);
+      assert.deepEqual(u.uSculptA.value.toArray(), [classicPreset.wrap, classicPreset.baseLightAmp, classicPreset.sssStrength, classicPreset.rimBase]);
+      assert.deepEqual(u.uSculptB.value.toArray(), [classicPreset.rimDynamic, classicPreset.specStrength, classicPreset.specPower, classicPreset.velvetSheen]);
+      assert.deepEqual(u.uSculptC.value.toArray(), [classicPreset.parallaxScale, classicPreset.normalStrength, classicPreset.anisoHair, 0]);
+      assert.ok(Math.abs(u.uSssColor.value.r - expClassicColor.r) < 1e-6);
+      assert.ok(Math.abs(u.uSssColor.value.g - expClassicColor.g) < 1e-6);
+      assert.ok(Math.abs(u.uSssColor.value.b - expClassicColor.b) < 1e-6);
+      assert.deepEqual(u.uOccRect.value[0].toArray(), [180, 210, 45, 32]);
+      assert.deepEqual(u.uOccRect.value[1].toArray(), [240, 290, 60, 40]);
+      assert.deepEqual(u.uOccRect.value[2].toArray(), [0, 0, 1, 1]);
+      assert.deepEqual(u.uOccRect.value[3].toArray(), [0, 0, 1, 1]);
+      assert.deepEqual(u.uOccStrength.value.toArray(), [0.55, 0.35, 0, 0]);
+      assert.equal(u.uBreathInflate.value, 0.6);
+      assert.deepEqual(u.uLightShift.value.toArray(), [-0.06, 0.04]);
+      assert.equal(u.uDeskBounceAmt.value, 0.38);
+      assert.deepEqual(u.uVirtualTilt.value.toArray(), [0.12, -0.09]);
+    }
+
+    rig.dispose();
+    customVolTex.dispose();
+    baseTex.dispose();
   });
 });

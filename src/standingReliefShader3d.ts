@@ -1,4 +1,11 @@
 import * as THREE from 'three';
+import {
+  packSculptParams,
+  SCULPT_GLSL_HELPERS,
+  type SculptMaterialProfile,
+  type SculptPresetKey,
+} from './standingContactShadow';
+import { getNeutralVolumeTexture } from './standingVolumeField';
 
 /** Analytic 3D relief surface families for standing plush/vinyl characters. */
 export const RELIEF_KIND = {
@@ -42,6 +49,9 @@ export interface StandingReliefMaterialOptions {
   shadeStrength?: number;
   snoutDepth?: number;
   snoutCenterY?: number;
+  volumeMap?: THREE.Texture;
+  sculptPreset?: SculptPresetKey | SculptMaterialProfile;
+  deskBounceColor?: THREE.ColorRepresentation;
 }
 
 /** Dynamic per-frame spring deformation, pleat wave, shading, and UV mirror parameters. */
@@ -58,6 +68,7 @@ export interface StandingReliefDeformParams {
   depthShade?: number;
   opacity?: number;
   mirrorU?: boolean;
+  pinBottom?: boolean;
 }
 
 /** Runtime controller wrapping a standing relief `THREE.ShaderMaterial`. */
@@ -70,6 +81,14 @@ export interface StandingReliefController {
   setHalfSize(halfW: number, halfH: number): void;
   setPoseHint(yaw: number, pitch: number): void;
   setDeform(params: StandingReliefDeformParams): void;
+  setVolumeMap(tex: THREE.Texture): void;
+  setSculptProfile(profile: SculptPresetKey | SculptMaterialProfile): void;
+  setPerspWarp(vx: number, vy: number, asym: number, trapShear?: number): void;
+  setOccluders(
+    rects: readonly (readonly [number, number, number, number])[],
+    strengths: readonly [number, number, number, number],
+  ): void;
+  setLightingFX(breathInflate: number, lightShiftX: number, lightShiftY: number, deskBounceAmt: number): void;
   dispose(): void;
 }
 
@@ -77,6 +96,7 @@ const DEFAULT_FOCAL_LENGTH = 680;
 const WARM_KEY_HEX = '#fff6e8';
 const DEFAULT_RIM_HEX = '#fff6e8';
 const DEFAULT_SHADOW_HEX = '#4a5578';
+const DEFAULT_DESK_BOUNCE_HEX = '#e8edf8';
 const NORMAL_DIFF_EPS = 1e-3;
 
 const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -197,13 +217,13 @@ export function projectCurvedPoint(
 }
 
 const RELIEF_VERTEX_SHADER = /* glsl */ `
-  uniform vec4 uUvRect;
+  uniform vec4 uUvRect, uPerspWarp;
   uniform vec2 uHalfSize;
   uniform int uReliefKind;
   uniform float uReliefDepth, uFocal, uSnoutDepth, uSnoutCenterY;
   uniform float uMidShift, uTipShift, uWaveAmp, uWavePhase;
-  uniform float uPleatAmp, uPleatFreq, uPleatPhase, uFlare, uLengthScale, uMirrorU;
-  varying vec2 vSampleUv;
+  uniform float uPleatAmp, uPleatFreq, uPleatPhase, uFlare, uLengthScale, uMirrorU, uBreathInflate, uPinBottom;
+  varying vec2 vSampleUv, vLocalUv;
   varying vec3 vNormalWorld, vNormalRest;
   const float PI = 3.141592653589793;
 
@@ -228,15 +248,17 @@ const RELIEF_VERTEX_SHADER = /* glsl */ `
       float brim = v < 0.76 ? 1.0 : 1.0 + 0.35 * ((v - 0.76) / 0.24);
       return vec2(uReliefDepth * brim * sqrt(max(0.0, 1.0 - 0.80 * u * u)), 0.0);
     }
-    float v2 = v * v;
+    float fb = uPinBottom > 0.5 ? (1.0 - v) : v;
+    float v2 = fb * fb;
     float z = uReliefDepth * sqrt(max(0.0, 1.0 - 0.86 * u * u)) - 0.22 * uTipShift * v2;
-    float dx = uMidShift * (2.0 * v2 * (1.0 - v)) + uTipShift * (0.45 * v2 + 0.55 * v2 * v)
-      + uWaveAmp * sin(uWavePhase - v * 3.8) * v2 + u * uHalfSize.x * uFlare * v2;
+    float dx = uMidShift * (2.0 * v2 * (1.0 - fb)) + uTipShift * (0.45 * v2 + 0.55 * v2 * fb)
+      + uWaveAmp * sin(uWavePhase - fb * 3.8) * v2 + u * uHalfSize.x * uFlare * v2;
     return vec2(z, dx);
   }
 
   void main() {
     float u = uv.x * 2.0 - 1.0, v = 1.0 - uv.y;
+    vLocalUv = uv;
     vSampleUv = vec2(uUvRect.x + (uMirrorU > 0.5 ? 1.0 - uv.x : uv.x) * uUvRect.z, uUvRect.y + uv.y * uUvRect.w);
     vec2 surf = evalHeightShift(u, v);
     float safeW = max(1e-4, abs(uHalfSize.x));
@@ -255,46 +277,72 @@ const RELIEF_VERTEX_SHADER = /* glsl */ `
       if (lenN > 1e-7) nLocal = (rawN.z < 0.0 ? -rawN : rawN) / lenN;
     }
     vNormalRest = nLocal;
-    mat3 m = mat3(modelMatrix);
+    mat3 m = mat3(modelMatrix[0].xyz, modelMatrix[1].xyz, modelMatrix[2].xyz);
     vec3 worldN = mat3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])) * nLocal;
     vNormalWorld = length(worldN) > 1e-7 ? normalize(worldN) : nLocal;
-    float baseX = u * uHalfSize.x + surf.y;
+    float kWarp = clamp(uPerspWarp.x * uPerspWarp.z, -0.24, 0.24);
+    float uWarp = u + kWarp * (1.0 - u * u);
+    float trap = clamp(uPerspWarp.w, -0.35, 0.35);
+    float baseX = (uWarp + trap * u * (v - 0.5)) * uHalfSize.x + surf.y;
     float baseY = uHalfSize.y * (1.0 - 2.0 * v * uLengthScale);
-    float restFactor = uFocal > 1e-3 ? clamp((uFocal - surf.x) / uFocal, 0.25, 2.0) : 1.0;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(baseX * restFactor, baseY * restFactor, surf.x, 1.0);
+    float depthZ = surf.x * max(0.2, 1.0 + uBreathInflate * 0.14);
+    float restFactor = uFocal > 1e-3 ? clamp((uFocal - depthZ) / uFocal, 0.25, 2.0) : 1.0;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(baseX * restFactor, baseY * restFactor, depthZ, 1.0);
   }
 `;
 
 const RELIEF_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uMap;
-  uniform float uMapIsLinear, uRimStrength, uShadeStrength, uYawHint, uPitchHint, uDepthShade, uOpacity;
-  uniform vec3 uWarmKey, uRimColor, uShadowTint;
-  varying vec2 vSampleUv;
+  uniform sampler2D uVolumeMap;
+  uniform vec4 uUvRect, uSculptA, uSculptB, uSculptC, uOccStrength;
+  uniform vec4 uOccRect[4];
+  uniform vec2 uLightShift;
+  uniform float uMapIsLinear, uMirrorU, uRimStrength, uShadeStrength, uYawHint, uPitchHint, uDepthShade, uOpacity, uDeskBounceAmt;
+  uniform vec3 uWarmKey, uRimColor, uShadowTint, uSssColor, uDeskBounceColor;
+  varying vec2 vSampleUv, vLocalUv;
   varying vec3 vNormalWorld, vNormalRest;
 
   vec3 decodeSrgb(vec3 c) {
     vec3 hi = pow(c * 0.9478672986 + vec3(0.0521327014), vec3(2.4));
     return mix(hi, c * 0.0773993808, vec3(lessThanEqual(c, vec3(0.04045))));
   }
-
+${SCULPT_GLSL_HELPERS}
   void main() {
-    vec4 texel = texture2D(uMap, vSampleUv);
+    float mirrorSign = uMirrorU > 0.5 ? -1.0 : 1.0;
+    vec4 vol0 = texture2D(uVolumeMap, vSampleUv);
+    float edgeSafe = smoothstep(0.08, 0.28, vol0.b);
+    vec2 pxOff = vec2(-uYawHint * mirrorSign, uPitchHint) * ((vol0.b - 0.5) * edgeSafe * uSculptC.x) * uUvRect.zw;
+    vec2 sampleUv = vSampleUv;
+    bool hasParallax = dot(pxOff, pxOff) > 1e-10;
+    if (hasParallax) {
+      vec2 uvMin = min(uUvRect.xy, uUvRect.xy + uUvRect.zw);
+      vec2 uvMax = max(uUvRect.xy, uUvRect.xy + uUvRect.zw);
+      vec2 pad = (uvMax - uvMin) * 0.002;
+      sampleUv = clamp(vSampleUv + pxOff, uvMin + pad, uvMax - pad);
+    }
+
+    vec4 texel = texture2D(uMap, sampleUv);
     if (texel.a < 0.008) discard;
     float alpha = texel.a * uOpacity;
     if (alpha < 0.004) discard;
+    vec4 vol = hasParallax ? texture2D(uVolumeMap, sampleUv) : vol0;
 
     vec3 col = uMapIsLinear > 0.5 ? texel.rgb : decodeSrgb(texel.rgb);
     vec3 nWorld = normalize(vNormalWorld), nRest = normalize(vNormalRest);
-    vec3 keyDir = normalize(vec3(-0.42, 0.56, 0.71));
+    vec3 volN = normalize(vec3((vol.rg * 2.0 - 1.0) * vec2(mirrorSign, 1.0) * uSculptC.y, 1.0));
+    vec3 nBlended = normalize(vec3(nWorld.xy + volN.xy * 0.85, max(0.15, nWorld.z * volN.z)));
+    vec3 keyDir = normalize(vec3(-0.42 + uLightShift.x, 0.56 + uLightShift.y, 0.71));
     float deltaL = (dot(nWorld, keyDir) - dot(nRest, keyDir)) * uShadeStrength;
-    col = mix(col, min(vec3(1.0), col * 1.12 + uWarmKey * 0.16), clamp(deltaL, 0.0, 1.0) * 0.52);
-    col = mix(col, mix(col * uShadowTint * 1.35, uShadowTint, 0.38), clamp(-deltaL, 0.0, 1.0) * 0.46);
-
-    float edge = max(0.0, 1.0 - clamp(abs(nWorld.z), 0.0, 1.0));
     float poseTurn = clamp(abs(uYawHint) * 2.4 + abs(uPitchHint) * 1.8, 0.0, 1.0);
-    float rim = (edge > 1e-5 ? pow(edge, 2.6) : 0.0) * poseTurn * uRimStrength;
-    col = mix(col, uRimColor, clamp(rim * 0.60, 0.0, 0.75)) + uRimColor * (rim * 0.18);
-    col = mix(col, uShadowTint, clamp(uDepthShade, 0.0, 1.0) * 0.24);
+    float occlude = evalAnalyticOccluders(vLocalUv, uOccRect, uOccStrength);
+    float rimScale = max(0.0, uRimStrength) * (1.0 / 0.62);
+    vec4 scA = vec4(uSculptA.xyz, uSculptA.w * rimScale);
+    vec4 scB = vec4(uSculptB.x * rimScale, uSculptB.yzw);
+    col = applySculptLighting(
+      col, nBlended, keyDir, vol.b, vol.a, deltaL, poseTurn, occlude, uDepthShade,
+      uWarmKey, uRimColor, uShadowTint, uSssColor, scA, scB, uSculptC,
+      uDeskBounceColor, uDeskBounceAmt, vLocalUv.y
+    );
 
     gl_FragColor = vec4(col, alpha);
     #include <colorspace_fragment>
@@ -315,21 +363,31 @@ export function createStandingReliefController(
   opts: StandingReliefMaterialOptions,
 ): StandingReliefController {
   let atlas: { sx: number; sy: number; sw: number; sh: number; texW: number; texH: number } | null = null;
+  const sculpt = packSculptParams(opts.sculptPreset ?? 'neutral');
   const uniforms = {
-    uMap: { value: opts.map }, uMapIsLinear: { value: isLinearTex(opts.map) },
+    uMap: { value: opts.map }, uVolumeMap: { value: opts.volumeMap ?? getNeutralVolumeTexture() },
+    uMapIsLinear: { value: isLinearTex(opts.map) },
     uUvRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+    uPerspWarp: { value: new THREE.Vector4(0, 0, 0, 0) },
     uHalfSize: { value: new THREE.Vector2(opts.halfSize[0], opts.halfSize[1]) },
     uReliefKind: { value: opts.reliefKind as number }, uReliefDepth: { value: opts.reliefDepth },
     uFocal: { value: opts.focalLength ?? DEFAULT_FOCAL_LENGTH },
     uSnoutDepth: { value: opts.snoutDepth ?? 0 }, uSnoutCenterY: { value: opts.snoutCenterY ?? 0.55 },
     uMidShift: { value: 0 }, uTipShift: { value: 0 }, uWaveAmp: { value: 0 }, uWavePhase: { value: 0 },
     uPleatAmp: { value: 0 }, uPleatFreq: { value: 7 }, uPleatPhase: { value: 0 }, uFlare: { value: 0 },
-    uLengthScale: { value: 1 }, uMirrorU: { value: 0 },
+    uLengthScale: { value: 1 }, uMirrorU: { value: 0 }, uBreathInflate: { value: 0 }, uPinBottom: { value: 0 },
     uWarmKey: { value: new THREE.Color(WARM_KEY_HEX) },
     uRimColor: { value: new THREE.Color(opts.rimColor ?? DEFAULT_RIM_HEX) },
     uShadowTint: { value: new THREE.Color(opts.shadowTint ?? DEFAULT_SHADOW_HEX) },
+    uSssColor: { value: sculpt.uSssColor },
+    uDeskBounceColor: { value: new THREE.Color(opts.deskBounceColor ?? DEFAULT_DESK_BOUNCE_HEX) },
+    uSculptA: { value: sculpt.uSculptA }, uSculptB: { value: sculpt.uSculptB }, uSculptC: { value: sculpt.uSculptC },
+    uOccRect: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
+    uOccStrength: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uLightShift: { value: new THREE.Vector2(0, 0) },
     uRimStrength: { value: opts.rimStrength ?? 0.62 }, uShadeStrength: { value: opts.shadeStrength ?? 1.0 },
     uYawHint: { value: 0 }, uPitchHint: { value: 0 }, uDepthShade: { value: 0 }, uOpacity: { value: 1 },
+    uDeskBounceAmt: { value: 0 },
   };
 
   const syncUvRect = (): void => {
@@ -399,6 +457,38 @@ export function createStandingReliefController(
       if (params.depthShade !== undefined) uniforms.uDepthShade.value = params.depthShade;
       if (params.opacity !== undefined) uniforms.uOpacity.value = params.opacity;
       if (params.mirrorU !== undefined) uniforms.uMirrorU.value = params.mirrorU ? 1 : 0;
+      if (params.pinBottom !== undefined) uniforms.uPinBottom.value = params.pinBottom ? 1 : 0;
+    },
+    setVolumeMap(tex: THREE.Texture): void {
+      uniforms.uVolumeMap.value = tex;
+    },
+    setSculptProfile(profile: SculptPresetKey | SculptMaterialProfile): void {
+      packSculptParams(profile, sculpt);
+    },
+    setPerspWarp(vx: number, vy: number, asym: number, trapShear = 0): void {
+      uniforms.uPerspWarp.value.set(vx, vy, asym, trapShear);
+    },
+    setOccluders(
+      rects: readonly (readonly [number, number, number, number])[],
+      strengths: readonly [number, number, number, number],
+    ): void {
+      const dst = uniforms.uOccRect.value;
+      for (let i = 0; i < 4; i++) {
+        const r = rects[i];
+        if (r) dst[i].set(r[0], r[1], r[2], r[3]);
+        else dst[i].set(0, 0, 0, 0);
+      }
+      uniforms.uOccStrength.value.set(
+        rects[0] ? strengths[0] : 0,
+        rects[1] ? strengths[1] : 0,
+        rects[2] ? strengths[2] : 0,
+        rects[3] ? strengths[3] : 0,
+      );
+    },
+    setLightingFX(breathInflate: number, lightShiftX: number, lightShiftY: number, deskBounceAmt: number): void {
+      uniforms.uBreathInflate.value = breathInflate;
+      uniforms.uLightShift.value.set(lightShiftX, lightShiftY);
+      uniforms.uDeskBounceAmt.value = deskBounceAmt;
     },
     dispose(): void {
       material.dispose();

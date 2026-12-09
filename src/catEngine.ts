@@ -5122,7 +5122,11 @@ export class KuroCatEngine {
       if (isStanding) {
         this.standingAvatar?.setSharedRenderer(this.rosewatchDesk?.getSharedRenderer() ?? null);
       }
-      const deskOpacity = isStanding ? 1 - Math.min(1, this.scruffAmount) * 0.82 : 1;
+      const stageClear = isStanding ? Math.max(0, Math.min(1, this.standingAvatar?.getDeskClearance() ?? 0)) : 0;
+      const deskOpacity = isStanding
+        ? (1 - Math.min(1, this.scruffAmount) * 0.82) * Math.max(0, 1 - stageClear * 1.15)
+        : 1;
+      const deskDropY = (peekP > 0.01 ? peekP * 54 : 0) + stageClear * 58;
 
       // Layer 1: BigFish sprite & Live2D eyes (rotated out cleanly from the screen border while peeking)
       ctx.save();
@@ -5135,12 +5139,14 @@ export class KuroCatEngine {
       sprite.renderBody(ctx, now, layout, peekP);
       ctx.restore();
 
-      // Layer 2: Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek Mode)
-      if (peekP < 0.78) {
+      // Layer 2: Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek & Idol Dance Stage)
+      if (peekP < 0.78 && deskOpacity > 0.01) {
         ctx.save();
         if (peekP > 0.01) {
           ctx.globalAlpha = Math.max(0, 1 - peekP * 1.35);
-          ctx.translate(0, peekP * 54);
+        }
+        if (deskDropY > 0.1) {
+          ctx.translate(0, deskDropY);
         }
         ctx.globalAlpha *= deskOpacity;
         if (this.rosewatchDesk) {
@@ -5156,10 +5162,12 @@ export class KuroCatEngine {
       // Layer 3: Keyboard arms & whale slap fade smoothly out as she hides on the screen edge
       if (peekP < 0.35) {
         ctx.save();
-        if (this.rosewatchDesk) {
-          this.rosewatchDesk.clipHardwareFronts(ctx, peekP > 0.01 ? peekP * 54 : 0);
-        } else if (isStanding) {
-          this.clipRosewatchKeyboardFront(ctx, peekP > 0.01 ? peekP * 54 : 0);
+        if (stageClear < 0.85) {
+          if (this.rosewatchDesk) {
+            this.rosewatchDesk.clipHardwareFronts(ctx, deskDropY);
+          } else if (isStanding) {
+            this.clipRosewatchKeyboardFront(ctx, deskDropY);
+          }
         }
         if (peekP > 0.004) {
           const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;

@@ -59,9 +59,9 @@ export const tapPulse = (beat: number): number => {
 const aptStackArm = (side: Side, top: number, hit: number): ArmIntent => {
   const pose = posedArm(
     side,
-    point(lerp(0.28, 0.38, top), lerp(0.95, 0.90, top), 0.12),
-    point(lerp(-0.70, -0.84, top), lerp(0.54 + hit * 0.10, 0.16 - hit * 0.16, top), 0.24),
-    point(lerp(-0.62, -0.78, top), lerp(0.46, 0.08 - hit * 0.12, top), 0.28),
+    point(lerp(0.28, 0.42, top), lerp(0.95, 0.86, top), 0.12),
+    point(lerp(-0.70, -0.86, top), lerp(0.58 + hit * 0.14, 0.04 - hit * 0.22, top), 0.24),
+    point(lerp(-0.62, -0.80, top), lerp(0.50, -0.04 - hit * 0.16, top), 0.28),
     top > 0.5 ? 'wave' : 'rest',
   );
   pose.palmRoll = lerp(-0.14, 0.24, top);
@@ -83,9 +83,9 @@ const shyWaveArm = (side: Side, fan: number): ArmIntent => {
 const cheekSweetArm = (side: Side, bob: number): ArmIntent => {
   const pose = posedArm(
     side,
-    point(0.92, 0.08 + bob * 0.05, -0.16),
-    point(-0.22, -0.94, 0.06),
-    point(-0.34, -0.90, 0.08),
+    point(0.88, -0.06 + bob * 0.05, -0.16),
+    point(-0.04, -0.96, 0.06),
+    point(-0.18, -0.94, 0.08),
     'chin',
   );
   pose.palmRoll = 0.12;
@@ -131,12 +131,12 @@ const heartTopArm = (side: Side, pulse: number): ArmIntent => {
 const starBloomArm = (side: Side, sway: number): ArmIntent => {
   const pose = posedArm(
     side,
-    point(0.74, -0.64, -0.10),
-    point(0.56 + sway * 0.16, -0.80, -0.06),
-    point(0.60 + sway * 0.22, -0.78, -0.04),
+    point(0.68, -0.72, -0.10),
+    point(0.56 + sway * 0.14, -0.82, -0.06),
+    point(0.60 + sway * 0.18, -0.78, -0.04),
     'wave',
   );
-  pose.palmRoll = 0.28 + sway * 0.22;
+  pose.palmRoll = 0.26 + sway * 0.20;
   return pose;
 };
 

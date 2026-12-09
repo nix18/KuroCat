@@ -1,25 +1,18 @@
 import * as THREE from 'three';
 import {
-  bakeGeodesicWeights,
-  pruneTransparentQuads,
-  ROSEWATCH_ARM_REST,
-  sampleAlphaGridFromCanvas,
-  solveRigidArm2D,
-  stepContinuousRigidArm,
-  type AlphaMaskGrid,
-  type ContinuousArmState,
-  type GeodesicBoneSeed,
+  packSculptParams, SCULPT_GLSL_HELPERS, type SculptMaterialProfile, type SculptPresetKey,
+} from './standingContactShadow';
+import {
+  bakeGeodesicWeights, pruneTransparentQuads, ROSEWATCH_ARM_REST, sampleAlphaGridFromCanvas,
+  solveRigidArm2D, stepContinuousRigidArm,
+  type AlphaMaskGrid, type ContinuousArmState, type GeodesicBoneSeed,
 } from './standingGeodesicWeights';
+import { getNeutralVolumeTexture } from './standingVolumeField';
 
 export {
-  bakeGeodesicWeights,
-  ROSEWATCH_ARM_REST,
-  sampleAlphaGridFromCanvas,
-  solveRigidArm2D,
-  stepContinuousRigidArm,
-  type AlphaMaskGrid,
-  type ContinuousArmState,
-  type GeodesicBoneSeed,
+  bakeGeodesicWeights, ROSEWATCH_ARM_REST, sampleAlphaGridFromCanvas,
+  solveRigidArm2D, stepContinuousRigidArm,
+  type AlphaMaskGrid, type ContinuousArmState, type GeodesicBoneSeed,
 };
 
 /** Maximum number of 2D Dual-Quaternion bones supported by the single-mesh shader. */
@@ -63,6 +56,14 @@ export interface SkinnedArtMeshConfig {
   leftSideSplit?: number;
   bodyRenderOrder?: number;
   fgRenderOrder?: number;
+  /** Optional Alpha-EDT volume field texture (`R/G` tangent normal, `B` cushion height, `A` cavity AO). */
+  volumeMap?: THREE.Texture;
+  /** Optional sculpted studio-lighting material preset or custom profile (default `'neutral'`). */
+  sculptPreset?: SculptPresetKey | SculptMaterialProfile;
+  /** Optional desk surface bounce color (default `'#f5c542'`). */
+  deskBounceColor?: THREE.ColorRepresentation;
+  /** Optional per-vertex anatomic relief profile `[localReliefScale, headWeight, snoutWeight, bellyWeight]`. */
+  sampleReliefProfile?: (artX: number, artY: number) => readonly [number, number, number, number];
 }
 
 /**
@@ -101,29 +102,23 @@ export function evalDQSkinPoint(
 }
 
 const SKIN_VERT = /* glsl */ `
-  attribute vec4 aBoneIdx;
-  attribute vec4 aBoneWgt;
+  attribute vec4 aBoneIdx, aBoneWgt, aReliefProfile;
   attribute float aFgMask;
 
   uniform vec4 uArtRect;
-  uniform vec2 uStageOrigin;
+  uniform vec2 uStageOrigin, uVirtualTilt;
   uniform vec4 uBoneDQ0[${MAX_SKIN_BONES}];
   uniform vec4 uBoneDQ1[${MAX_SKIN_BONES}];
-  uniform float uReliefDepth;
-  uniform float uBodyYaw;
-  uniform float uBodyPitch;
-  uniform float uFocal;
+  uniform float uReliefDepth, uBreathInflate, uBodyYaw, uBodyPitch, uFocal;
 
-  varying vec2 vUv;
-  varying vec3 vNormal;
-  varying float vFgMask;
+  varying vec2 vUv, vSkinRot, vArtPos;
+  varying vec3 vNormal, vRestNormal;
+  varying vec4 vReliefProf;
+  varying float vFgMask, vLocalY;
 
-  vec3 skinArtPointDQ(vec2 p, vec4 idx, vec4 wgt) {
-    vec2 qr = vec2(0.0);
-    vec2 qd = vec2(0.0);
-    float avgScale = 0.0;
-    float avgZ = 0.0;
-    vec2 refR = vec2(1.0, 0.0);
+  vec3 skinArtPointDQ(vec2 p, vec4 idx, vec4 wgt, out vec2 skinRot) {
+    vec2 qr = vec2(0.0), qd = vec2(0.0), refR = vec2(1.0, 0.0);
+    float avgScale = 0.0, avgZ = 0.0;
     bool hasRef = false;
     for (int k = 0; k < 4; k++) {
       float w = k == 0 ? wgt.x : (k == 1 ? wgt.y : (k == 2 ? wgt.z : wgt.w));
@@ -139,10 +134,10 @@ const SKIN_VERT = /* glsl */ `
       avgZ += ex.y * w;
     }
     float invLen = 1.0 / max(1e-5, length(qr));
-    qr *= invLen;
-    qd *= invLen;
+    qr *= invLen; qd *= invLen;
     float cosT = qr.x * qr.x - qr.y * qr.y;
     float sinT = 2.0 * qr.x * qr.y;
+    skinRot = vec2(cosT, sinT);
     float tx = 2.0 * (qd.x * qr.x - qd.y * qr.y);
     float ty = 2.0 * (qd.y * qr.x + qd.x * qr.y);
     vec2 sp = p * avgScale;
@@ -150,51 +145,71 @@ const SKIN_VERT = /* glsl */ `
   }
 
   void main() {
-    vUv = uv;
-    vFgMask = aFgMask;
+    vUv = uv; vFgMask = aFgMask; vReliefProf = aReliefProfile; vLocalY = uv.y;
     float artX = uArtRect.x + (position.x + 0.5) * uArtRect.z;
     float artY = uArtRect.y + (0.5 - position.y) * uArtRect.w;
-    vec3 skinned = skinArtPointDQ(vec2(artX, artY), aBoneIdx, aBoneWgt);
+    vec2 skinRot = vec2(1.0, 0.0);
+    vec3 skinned = skinArtPointDQ(vec2(artX, artY), aBoneIdx, aBoneWgt, skinRot);
+    vSkinRot = skinRot; vArtPos = skinned.xy;
 
-    float nx = clamp(position.x * 2.0, -1.0, 1.0);
-    float ny = clamp(position.y * 2.0, -1.0, 1.0);
-    float r2 = clamp(nx * nx * 0.85 + ny * ny * 0.65, 0.0, 1.0);
-    float reliefZ = uReliefDepth * sqrt(max(0.0, 1.0 - r2));
+    float nx = clamp(position.x * 2.0, -1.0, 1.0), ny = clamp(position.y * 2.0, -1.0, 1.0);
+    float dome = sqrt(max(0.0, 1.0 - clamp(nx * nx * 0.85 + ny * ny * 0.65, 0.0, 1.0)));
+    float reliefZ = uReliefDepth * dome * (aReliefProfile.x + uBreathInflate * aReliefProfile.w * 0.24);
 
-    float cx = skinned.x - uStageOrigin.x;
-    float cy = uStageOrigin.y - skinned.y;
-    float cz = skinned.z + reliefZ;
+    float cx = skinned.x - uStageOrigin.x, cy = uStageOrigin.y - skinned.y, cz = skinned.z + reliefZ;
     float rest = (uFocal - reliefZ) / max(200.0, uFocal);
-    cx *= rest;
-    cy *= rest;
+    cx *= rest; cy *= rest;
 
-    float sy = sin(uBodyYaw), cyaw = cos(uBodyYaw);
-    float sp = sin(uBodyPitch), cp = cos(uBodyPitch);
-    float rx = cx * cyaw + cz * sy;
-    float rz1 = -cx * sy + cz * cyaw;
-    float ry = cy * cp - rz1 * sp;
-    float rz = cy * sp + rz1 * cp;
+    // Order-preserving virtual micro-parallax across head/snout/belly domes
+    vec2 vTilt = clamp(uVirtualTilt, -0.35, 0.35);
+    float tiltAmp = max(0.0, reliefZ) * (aReliefProfile.y * 0.28 + aReliefProfile.z * 0.55 + aReliefProfile.w * 0.22);
+    cx += vTilt.x * tiltAmp;
+    cy -= vTilt.y * tiltAmp;
 
-    vNormal = normalize(vec3(nx * 0.42 + sy * 0.25, ny * 0.35 - sp * 0.2, 1.0));
+    float sy = sin(uBodyYaw), cyaw = cos(uBodyYaw), sp = sin(uBodyPitch), cp = cos(uBodyPitch);
+    float rx = cx * cyaw + cz * sy, rz1 = -cx * sy + cz * cyaw;
+    float ry = cy * cp - rz1 * sp, rz = cy * sp + rz1 * cp;
+
+    vec2 tiltN = vTilt * (0.18 + 0.22 * clamp(aReliefProfile.y + aReliefProfile.z + aReliefProfile.w * 0.5, 0.0, 1.5));
+    vec2 baseN = vec2(nx * 0.42, ny * 0.35);
+    vec2 rotBaseN = vec2(baseN.x * skinRot.x + baseN.y * skinRot.y, -baseN.x * skinRot.y + baseN.y * skinRot.x);
+    vec2 liveBaseN = mix(baseN, rotBaseN, 0.15);
+    vRestNormal = normalize(vec3(baseN, 1.0));
+    vNormal = normalize(vec3(liveBaseN.x + sy * 0.25 + tiltN.x, liveBaseN.y - sp * 0.2 - tiltN.y, 1.0));
     gl_Position = projectionMatrix * modelViewMatrix * vec4(rx, ry, rz, 1.0);
   }
 `;
 
 const SKIN_FRAG = /* glsl */ `
-  uniform sampler2D uMap;
-  uniform vec3 uRimColor;
-  uniform vec3 uShadowTint;
-  uniform float uDepthShade;
-  uniform float uFgOnly;
-  uniform vec2 uFgActive;
-  uniform float uLeftSideSplit;
+  uniform sampler2D uMap, uVolumeMap;
+  uniform vec3 uRimColor, uShadowTint, uSssColor, uDeskBounceColor;
+  uniform vec4 uSculptA, uSculptB, uSculptC, uOccStrength;
+  uniform vec4 uOccRect[4];
+  uniform vec2 uLightShift, uFgActive, uVirtualTilt;
+  uniform float uDeskBounceAmt, uDepthShade, uFgOnly, uLeftSideSplit, uBodyYaw, uBodyPitch;
 
-  varying vec2 vUv;
-  varying vec3 vNormal;
-  varying float vFgMask;
+  varying vec2 vUv, vSkinRot, vArtPos;
+  varying vec3 vNormal, vRestNormal;
+  varying vec4 vReliefProf;
+  varying float vFgMask, vLocalY;
+
+  ${SCULPT_GLSL_HELPERS}
 
   void main() {
-    vec4 tex = texture2D(uMap, vUv);
+    float rotLen = length(vSkinRot);
+    vec2 rotDir = rotLen > 1e-4 ? vSkinRot / rotLen : vec2(1.0, 0.0);
+    float cosT = rotDir.x, sinT = rotDir.y;
+
+    // Silhouette-safe tangent micro-parallax (clamped strictly inside edge mask)
+    vec4 vol0 = texture2D(uVolumeMap, vUv);
+    float edgeSafe = smoothstep(0.08, 0.28, vol0.b);
+    vec2 viewTilt = clamp(vec2(uBodyYaw + uVirtualTilt.x, uBodyPitch + uVirtualTilt.y), -0.45, 0.45);
+    float hDepth = clamp(vol0.b, 0.0, 1.0) * (0.6 + 0.4 * clamp(vReliefProf.x, 0.2, 1.8));
+    vec2 screenPx = vec2(-viewTilt.x, viewTilt.y) * (uSculptC.x * edgeSafe * hDepth);
+    vec2 pxOff = vec2(screenPx.x * cosT - screenPx.y * sinT, screenPx.x * sinT + screenPx.y * cosT);
+    vec2 sampleUv = clamp(vUv + pxOff, 0.004, 0.996);
+
+    vec4 tex = texture2D(uMap, sampleUv);
     if (tex.a < 0.02) discard;
     if (uFgOnly > 0.5) {
       float sideActive = vUv.x < uLeftSideSplit ? uFgActive.x : uFgActive.y;
@@ -202,13 +217,34 @@ const SKIN_FRAG = /* glsl */ `
       if (m < 0.02) discard;
       tex.a *= m;
     }
-    vec3 n = normalize(vNormal);
-    vec3 keyDir = normalize(vec3(-0.32, 0.52, 0.79));
-    float hl = dot(n, keyDir) * 0.5 + 0.5;
-    vec3 shaded = mix(tex.rgb * mix(vec3(0.9), uShadowTint * 1.45, 0.2), min(vec3(1.0), tex.rgb * 1.03), smoothstep(0.25, 0.85, hl));
-    float rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.8) * 0.2;
-    vec3 col = mix(shaded, uRimColor, rim * 0.32);
-    col = mix(col, uShadowTint, clamp(uDepthShade, 0.0, 1.0) * 0.24);
+
+    vec4 vol = dot(pxOff, pxOff) > 1e-10 ? texture2D(uVolumeMap, sampleUv) : vol0;
+    vec2 tN = (vol.rg * 2.0 - 1.0) * uSculptC.y;
+    // Screen Y-down clockwise rotation theta maps OpenGL (+Y up) normal via (cosT, sinT; -sinT, cosT)
+    float rotNx = tN.x * cosT + tN.y * sinT;
+    float rotNy = -tN.x * sinT + tN.y * cosT;
+    vec3 nRest = normalize(vec3(vRestNormal.xy + tN, max(0.2, vRestNormal.z)));
+    vec3 nWorld = normalize(vec3(vNormal.xy + vec2(rotNx, rotNy), max(0.2, vNormal.z)));
+    vec3 keyDir = normalize(vec3(-0.32 + uLightShift.x, 0.52 + uLightShift.y, 0.79));
+    float deltaL = clamp((dot(nWorld, keyDir) - dot(nRest, keyDir)) * 0.58, -0.20, 0.18);
+
+    // Band-limited anti-aliased plush/fabric micro-grain (<= 1.5%, zero shimmer)
+    vec3 baseCol = tex.rgb;
+    if (uSculptB.w > 0.12) {
+      float lumaTex = dot(baseCol, vec3(0.299, 0.587, 0.114));
+      float weaveA = sin(sampleUv.x * 168.0 + sin(sampleUv.y * 54.0) * 1.2) * cos(sampleUv.y * 164.0);
+      float weaveB = sin((sampleUv.x + sampleUv.y) * 116.0) * cos((sampleUv.x - sampleUv.y) * 112.0);
+      float grain = (weaveA * 0.55 + weaveB * 0.45) * clamp((uSculptB.w - 0.12) * 0.08, 0.0, 0.014);
+      baseCol = clamp(baseCol * (1.0 + grain * smoothstep(0.10, 0.35, lumaTex)), 0.0, 1.0);
+    }
+
+    float occlude = evalAnalyticOccluders(vArtPos, uOccRect, uOccStrength);
+    float poseTurn = clamp(abs(uBodyYaw + uVirtualTilt.x) * 2.4 + abs(uBodyPitch + uVirtualTilt.y) * 1.8 + abs(sinT) * 0.35, 0.0, 1.0);
+    vec3 col = applySculptLighting(
+      baseCol, nWorld, keyDir, vol.b, vol.a, deltaL, poseTurn, occlude, uDepthShade,
+      vec3(1.0, 0.965, 0.91), uRimColor, uShadowTint, uSssColor,
+      uSculptA, uSculptB, uSculptC, uDeskBounceColor, uDeskBounceAmt, vLocalY
+    );
     gl_FragColor = vec4(col, tex.a);
     #include <colorspace_fragment>
   }
@@ -227,6 +263,7 @@ export class SkinnedArtMesh3D {
   private readonly geometry: THREE.PlaneGeometry;
   private readonly bodyMat: THREE.ShaderMaterial;
   private readonly fgMat: THREE.ShaderMaterial;
+  private readonly mats: readonly [THREE.ShaderMaterial, THREE.ShaderMaterial];
   private readonly bones: readonly SkinBoneRest[];
   private readonly worldRot = new Float32Array(MAX_SKIN_BONES);
   private readonly worldScale = new Float32Array(MAX_SKIN_BONES);
@@ -245,6 +282,7 @@ export class SkinnedArtMesh3D {
     const boneIdx = new Float32Array(vCount * 4);
     const boneWgt = new Float32Array(vCount * 4);
     const fgMask = new Float32Array(vCount);
+    const reliefProfile = new Float32Array(vCount * 4);
     const [ax, ay, aw, ah] = cfg.artRect;
 
     for (let i = 0; i < vCount; i++) {
@@ -266,43 +304,56 @@ export class SkinnedArtMesh3D {
         boneWgt[i * 4 + k] = k < top.length ? top[k][1] / sum : 0;
       }
       fgMask[i] = cfg.sampleFgMask ? cfg.sampleFgMask(artX, artY) : 0;
+      const rp = cfg.sampleReliefProfile ? cfg.sampleReliefProfile(artX, artY) : null;
+      const ro = i * 4;
+      reliefProfile[ro] = rp ? rp[0] : 1;
+      reliefProfile[ro + 1] = rp ? rp[1] : 0;
+      reliefProfile[ro + 2] = rp ? rp[2] : 0;
+      reliefProfile[ro + 3] = rp ? rp[3] : 1;
     }
 
     this.geometry.setAttribute('aBoneIdx', new THREE.BufferAttribute(boneIdx, 4));
     this.geometry.setAttribute('aBoneWgt', new THREE.BufferAttribute(boneWgt, 4));
     this.geometry.setAttribute('aFgMask', new THREE.BufferAttribute(fgMask, 1));
+    this.geometry.setAttribute('aReliefProfile', new THREE.BufferAttribute(reliefProfile, 4));
 
     this.dq0 = Array.from({ length: MAX_SKIN_BONES }, () => new THREE.Vector4(1, 0, 0, 0));
     this.dq1 = Array.from({ length: MAX_SKIN_BONES }, () => new THREE.Vector4(1, 0, 0, 0));
 
-    const makeMat = (fgOnly: number) => new THREE.ShaderMaterial({
-      vertexShader: SKIN_VERT,
-      fragmentShader: SKIN_FRAG,
-      uniforms: {
-        uMap: { value: cfg.map },
-        uArtRect: { value: new THREE.Vector4(ax, ay, aw, ah) },
-        uStageOrigin: { value: new THREE.Vector2(ax + aw * 0.5, ay + ah * 0.5) },
-        uBoneDQ0: { value: this.dq0 },
-        uBoneDQ1: { value: this.dq1 },
-        uReliefDepth: { value: cfg.reliefDepth ?? 14 },
-        uBodyYaw: { value: 0 },
-        uBodyPitch: { value: 0 },
-        uFocal: { value: 1600 },
-        uRimColor: { value: new THREE.Color(cfg.rimColor ?? '#ffe694') },
-        uShadowTint: { value: new THREE.Color(cfg.shadowTint ?? '#7a4e18') },
-        uDepthShade: { value: 0 },
-        uFgOnly: { value: fgOnly },
-        uFgActive: { value: new THREE.Vector2(0, 0) },
-        uLeftSideSplit: { value: cfg.leftSideSplit ?? 0.5 },
-      },
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      side: THREE.FrontSide,
-    });
+    const initialVol = cfg.volumeMap ?? getNeutralVolumeTexture();
+    const initialPreset = cfg.sculptPreset ?? 'neutral';
+    const makeMat = (fgOnly: number) => {
+      const packed = packSculptParams(initialPreset);
+      return new THREE.ShaderMaterial({
+        vertexShader: SKIN_VERT,
+        fragmentShader: SKIN_FRAG,
+        uniforms: {
+          uMap: { value: cfg.map }, uVolumeMap: { value: initialVol },
+          uArtRect: { value: new THREE.Vector4(ax, ay, aw, ah) },
+          uStageOrigin: { value: new THREE.Vector2(ax + aw * 0.5, ay + ah * 0.5) },
+          uBoneDQ0: { value: this.dq0 }, uBoneDQ1: { value: this.dq1 },
+          uReliefDepth: { value: cfg.reliefDepth ?? 14 }, uBreathInflate: { value: 0 },
+          uVirtualTilt: { value: new THREE.Vector2(0, 0) }, uBodyYaw: { value: 0 }, uBodyPitch: { value: 0 },
+          uFocal: { value: 1600 },
+          uRimColor: { value: new THREE.Color(cfg.rimColor ?? '#ffe694') },
+          uShadowTint: { value: new THREE.Color(cfg.shadowTint ?? '#7a4e18') },
+          uSssColor: { value: packed.uSssColor },
+          uSculptA: { value: packed.uSculptA }, uSculptB: { value: packed.uSculptB }, uSculptC: { value: packed.uSculptC },
+          uOccRect: { value: Array.from({ length: 4 }, () => new THREE.Vector4(0, 0, 1, 1)) },
+          uOccStrength: { value: new THREE.Vector4(0, 0, 0, 0) },
+          uLightShift: { value: new THREE.Vector2(0, 0) },
+          uDeskBounceColor: { value: new THREE.Color(cfg.deskBounceColor ?? '#f5c542') },
+          uDeskBounceAmt: { value: 0 }, uDepthShade: { value: 0 },
+          uFgOnly: { value: fgOnly }, uFgActive: { value: new THREE.Vector2(0, 0) },
+          uLeftSideSplit: { value: cfg.leftSideSplit ?? 0.5 },
+        },
+        transparent: true, depthTest: false, depthWrite: false, side: THREE.FrontSide,
+      });
+    };
 
     this.bodyMat = makeMat(0);
     this.fgMat = makeMat(1);
+    this.mats = [this.bodyMat, this.fgMat];
     this.mesh = new THREE.Mesh(this.geometry, this.bodyMat);
     this.fgMesh = new THREE.Mesh(this.geometry, this.fgMat);
     this.mesh.frustumCulled = false;
@@ -355,13 +406,64 @@ export class SkinnedArtMesh3D {
       this.dq1[i].set(wScale, wZ, 0, 0);
     }
 
-    for (const mat of [this.bodyMat, this.fgMat]) {
+    for (const mat of this.mats) {
       mat.uniforms.uStageOrigin.value.set(stageCenterX, stageMidY);
       mat.uniforms.uFocal.value = focal;
       mat.uniforms.uBodyYaw.value = bodyYaw;
       mat.uniforms.uBodyPitch.value = bodyPitch;
       mat.uniforms.uDepthShade.value = depthShade;
       mat.uniforms.uFgActive.value.set(leftOverDesk ? 1 : 0, rightOverDesk ? 1 : 0);
+    }
+  }
+
+  /** Replaces the baked Alpha-EDT volume field texture on both body and foreground materials. */
+  public setVolumeMap(tex: THREE.Texture): void {
+    const next = tex ?? getNeutralVolumeTexture();
+    for (const mat of this.mats) mat.uniforms.uVolumeMap.value = next;
+  }
+
+  /** Updates the sculpted studio-lighting material preset or custom profile on both materials. */
+  public setSculptProfile(profile: SculptPresetKey | SculptMaterialProfile): void {
+    for (const mat of this.mats) {
+      const u = mat.uniforms;
+      packSculptParams(profile, {
+        uSculptA: u.uSculptA.value,
+        uSculptB: u.uSculptB.value,
+        uSculptC: u.uSculptC.value,
+        uSssColor: u.uSssColor.value,
+      });
+    }
+  }
+
+  /** Updates breath inflation, dynamic key-light shift, desk bounce, and virtual dome tilt. */
+  public setLightingFX(
+    breathInflate: number, lightShiftX: number, lightShiftY: number,
+    deskBounceAmt: number, virtualYaw = 0, virtualPitch = 0,
+  ): void {
+    for (const mat of this.mats) {
+      const u = mat.uniforms;
+      u.uBreathInflate.value = breathInflate;
+      u.uLightShift.value.set(lightShiftX, lightShiftY);
+      u.uDeskBounceAmt.value = deskBounceAmt;
+      u.uVirtualTilt.value.set(virtualYaw, virtualPitch);
+    }
+  }
+
+  /** Updates up to 4 analytic soft-ellipse occluders `(cx, cy, rx, ry)` in 1x art space. */
+  public setOccluders(
+    rects: readonly (readonly [number, number, number, number])[],
+    strengths: readonly [number, number, number, number],
+  ): void {
+    const s0 = rects.length > 0 ? strengths[0] : 0, s1 = rects.length > 1 ? strengths[1] : 0;
+    const s2 = rects.length > 2 ? strengths[2] : 0, s3 = rects.length > 3 ? strengths[3] : 0;
+    for (const mat of this.mats) {
+      const occ = mat.uniforms.uOccRect.value as THREE.Vector4[];
+      for (let k = 0; k < 4; k++) {
+        const r = rects[k];
+        if (r) occ[k].set(r[0], r[1], r[2], r[3]);
+        else occ[k].set(0, 0, 1, 1);
+      }
+      mat.uniforms.uOccStrength.value.set(s0, s1, s2, s3);
     }
   }
 

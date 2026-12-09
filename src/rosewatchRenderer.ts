@@ -4,6 +4,9 @@ import type { PetTapZone } from './petInteraction';
 import { drawCatEmotionMark, type CatEmotionMark } from './catEmotionMarks';
 import type { RosewatchPoseSnapshot, RosewatchStage3D } from './rosewatch3d';
 import { StandingActivityScheduler } from './standingActivityScheduler';
+import { StandingBioVitality, type BioVitalityOutput } from './standingBioVitality';
+import { drawDeskHandContactShadow, drawStandingGroundShadow } from './standingContactShadow';
+import { VIRTUAL_PERSP, virtualAxis } from './standingFlatSpace';
 import { rosewatchParts } from './rosewatchParts';
 import atlasUrl from './assets/rosewatch/parts.webp';
 import hairLeftUrl from './assets/rosewatch/hair-left.webp';
@@ -115,6 +118,26 @@ const ACTION_MARKS: Partial<Record<RosewatchAction, readonly CatEmotionMark[]>> 
   kick: ['bang', 'sparkle'],
 };
 const NECK = { x: 278, y: 172 };
+const EMPTY_BIO: BioVitalityOutput = {
+  breathChest: 0,
+  breathShoulder: 0,
+  breathHead: 0,
+  breathTrail: 0,
+  breathInflate: 0.5,
+  eyeClosureL: 0,
+  eyeClosureR: 0,
+  blinkNod: 0,
+  upperLidOffset: 0,
+  saccadeX: 0,
+  saccadeY: 0,
+  pupilScale: 1,
+  driftYaw: 0,
+  driftPitch: 0,
+  driftRoll: 0,
+  driftSwayX: 0,
+  lightShiftX: 0,
+  lightShiftY: 0,
+};
 const HAIR = {
   left: {
     url: hairLeftUrl,
@@ -192,9 +215,15 @@ export class RosewatchRenderer {
   private inputAt = -10000;
   private mouseAt = -10000;
   private privacyAt = -10000;
-  private blinkAt = performance.now() + 2100;
+  private bio = new StandingBioVitality('rosewatch');
+  private bioOut: BioVitalityOutput = EMPTY_BIO;
   private gaze = { x: 0, y: 0 };
   private eyeClosure = 0;
+  private eyeClosureL = 0;
+  private eyeClosureR = 0;
+  private deskBounce = 0;
+  private deskClearance = 0;
+  private danceClimaxMarked = false;
   private headTilt = 0;
   private bodyShift = { x: 0, y: 0 };
   private working = 0;
@@ -321,6 +350,11 @@ export class RosewatchRenderer {
     return this.action !== null || this.reaction !== null || this.pet !== null;
   }
 
+  /** Smooth 0..1 desk stage-clearance weight during idol dance performances. */
+  public getDeskClearance(): number {
+    return this.deskClearance;
+  }
+
   public play(action: RosewatchAction, now: number): void {
     this.action = action;
     this.actionAt = now;
@@ -334,10 +368,11 @@ export class RosewatchRenderer {
       this.watchSpring.impulse((this.actionSide === 'left' ? -1 : 1) * 1.6);
       this.skirtBounceSpring.impulse(1.2);
     }
+    this.danceClimaxMarked = false;
     this.mark(
       ACTION_MARKS[action],
       this.actionSide === 'left' ? 'right' : 'left',
-      now + (action === 'dance' ? 360 : 175),
+      now + (action === 'dance' ? 440 : 175),
     );
   }
 
@@ -383,6 +418,12 @@ export class RosewatchRenderer {
     this.target = null;
     this.action = null;
     this.activityScheduler.reset();
+    this.bio.reset();
+    this.bioOut = EMPTY_BIO;
+    this.eyeClosure = this.eyeClosureL = this.eyeClosureR = 0;
+    this.deskBounce = 0;
+    this.deskClearance = 0;
+    this.danceClimaxMarked = false;
     this.motion = getRosewatchMotion(null, 0);
     this.pet = null;
     this.petAmount = 0;
@@ -496,6 +537,13 @@ export class RosewatchRenderer {
     };
   }
 
+  private toCanvas(p: Point, layout: DaFeiYuLayout): Point {
+    return {
+      x: layout.logicalW / 2 + (p.x - ART_CENTER + this.bodyShift.x + this.motion.x) * ART_SCALE,
+      y: ART_TOP + (p.y + this.bodyShift.y) * ART_SCALE,
+    };
+  }
+
   private headTransform(now: number): {
     rotation: number;
     x: number;
@@ -506,10 +554,10 @@ export class RosewatchRenderer {
     const neck = torsoOffset(NECK.x, NECK.y, this.motion);
     const nod = this.bowed * (5.2 + Math.sin(now / 740) * 2.4) + this.headNodSpring.value;
     const squash = clamp(this.bodySquashSpring.value * 0.045, -0.05, 0.06);
-    const breathLift = -Math.sin(now / 1000 * 2.15 - 0.55) * 1.1;
+    const breathLift = -this.bioOut.breathHead * 2.8 + this.bioOut.blinkNod * 1.45;
     return {
       rotation: this.headTilt + this.motion.lean * 0.48,
-      x: this.gaze.x * 0.65 + neck.x + this.idleSway * 2.2,
+      x: this.gaze.x * 0.65 + neck.x + this.idleSway * 2.2 + this.bioOut.driftSwayX * 0.45,
       y:
         1.45 * this.gaze.y +
         nod +
@@ -621,7 +669,6 @@ export class RosewatchRenderer {
     const petting = this.petAmount;
     this.privacyBow = mix(this.privacyBow, layout.privacyMode ? 1 : 0, settle);
     const time = now / 1000;
-    this.breathValue = Math.sin(time * 2.15);
     const landingAge = now - this.dragReleasedAt;
     const dragAge = (now - this.dragStartedAt) / 1000;
     const carrying = !layout.privacyMode && (this.state.dragging || landingAge < 418);
@@ -665,52 +712,82 @@ export class RosewatchRenderer {
       !layout.privacyMode && !attendingToKey && look ? Math.hypot(look.x - ART_CENTER, look.y - 120) < 120 : false;
     this.hoverWarmth = mix(this.hoverWarmth, cursorNearFace ? 1 : 0, settle * 0.7);
 
-    const prevGazeX = this.gaze.x;
-    const prevGazeY = this.gaze.y;
+    const prevEyeX = clamp(this.bioOut.saccadeX, -5.2, 5.2);
+    const prevEyeY = clamp(this.bioOut.saccadeY, -3.4, 3.4);
     const eyesX = look ? clamp((look.x - ART_CENTER) / 62, -4.4, 4.4) : 0;
-    this.gaze.x = mix(
-      this.gaze.x,
+    const targetGazeX =
       eyesX * (1 - greeting * 0.65) -
-        this.shy * 2.5 +
-        glance * 3.4 +
-        dancing * Math.sin(this.motion.phase + 0.52) * 2.2 -
-        dragLift * this.state.dragSwing * 1.5,
-      settle * 1.25,
+      this.shy * 2.5 +
+      glance * 3.4 +
+      dancing * Math.sin(this.motion.phase + 0.52) * 2.2 -
+      dragLift * this.state.dragSwing * 1.5;
+    const targetGazeY = (look ? clamp((look.y - 118) / 96, -2.6, 2.6) : 0) + this.shy * 1.7 + this.working * 2.35;
+
+    // Keep smooth head/body gaze decoupled from VOR saccade output to prevent feedback oscillation
+    this.gaze.x = mix(this.gaze.x, targetGazeX, settle * 1.25);
+    this.gaze.y = mix(this.gaze.y, targetGazeY, settle * 1.25);
+
+    const liveHeadYaw = clamp(
+      this.motion.yaw * 1.12 + this.gaze.x * 0.045 - this.shy * 0.14 + this.huff * 0.1 + this.bioOut.driftYaw,
+      -0.46,
+      0.46,
     );
-    this.gaze.y = mix(
-      this.gaze.y,
-      (look ? clamp((look.y - 118) / 96, -2.6, 2.6) : 0) + this.shy * 1.7,
-      settle * 1.25,
+    const liveHeadPitch = clamp(
+      this.gaze.y * 0.045 + this.bowed * 0.22 + this.privacyBow * 0.18 + this.working * 0.11 + this.headNodSpring.value * 0.008 + this.bioOut.driftPitch,
+      -0.22,
+      0.34,
     );
+    const actionWeight =
+      this.action !== null || this.reaction !== null || carrying
+        ? 1
+        : clamp(Math.max(dancing, greeting, delight, petting), 0, 1);
+    const arousal = clamp(
+      Math.max(this.cheering, this.surprisedFace, this.startled, dancing, delight, this.working * 0.55),
+      0,
+      1,
+    );
+    const bio = this.bio.step({
+      dt: safeDt,
+      now,
+      targetGazeX,
+      targetGazeY,
+      headYaw: liveHeadYaw,
+      headPitch: liveHeadPitch,
+      actionWeight,
+      working: this.working,
+      arousal,
+      sleep: this.state.sleep,
+      hovered: cursorNearFace,
+    });
+    this.bioOut = bio;
+    this.breathValue = bio.breathChest;
 
     // Live2D-style eye specular highlight secondary jiggle
-    const gazeVelX = (this.gaze.x - prevGazeX) / Math.max(0.008, safeDt);
-    const gazeVelY = (this.gaze.y - prevGazeY) / Math.max(0.008, safeDt);
+    const eyeGazeX = clamp(bio.saccadeX, -5.2, 5.2);
+    const eyeGazeY = clamp(bio.saccadeY, -3.4, 3.4);
+    const gazeVelX = (eyeGazeX - prevEyeX) / Math.max(0.008, safeDt);
+    const gazeVelY = (eyeGazeY - prevEyeY) / Math.max(0.008, safeDt);
     this.sparkleLagX.step(clamp(-gazeVelX * 0.045, -1.2, 1.2), safeDt, 260, 15);
     this.sparkleLagY.step(clamp(-gazeVelY * 0.045, -1.0, 1.0), safeDt, 260, 15);
 
-    const blinkAge = now - this.blinkAt;
-    const blinking =
-      blinkAge < 0 || blinkAge >= 166
-        ? 0
-        : blinkAge < 61
-          ? Math.sin((blinkAge / 61) * (Math.PI / 2))
-          : Math.cos(((blinkAge - 61) / 105) * (Math.PI / 2));
-    if (blinkAge >= 166) this.blinkAt = now + 2450 + Math.random() * 2650;
     const smileAge = now - this.waveAt;
     const smileBlink =
       smileAge > 105 && smileAge < 308 ? Math.sin(((smileAge - 105) / 203) * Math.PI) * 0.27 : 0;
-    this.eyeClosure = Math.max(
-      blinking,
+    const baseClosure = Math.max(
       this.state.sleep * 0.99,
+      this.state.yawn * 0.62,
       this.state.touch * 0.13 + smileBlink,
       this.state.boop ? 0.63 : 0,
       petting * (petZone === 'nose' ? 0.97 : petZone === 'chin' ? 0.78 : 0.57),
       delight * 0.67,
+      this.cheering * 0.16,
       this.huff * 0.26,
       motionPulse(landingAge / 1000 - 0.1, 0.08, 0.1, 0.23) * 0.66,
       layout.privacyMode ? 0.99 : 0,
     );
+    this.eyeClosureL = clamp(Math.max(bio.eyeClosureL, baseClosure), 0, 1);
+    this.eyeClosureR = clamp(Math.max(bio.eyeClosureR, baseClosure), 0, 1);
+    this.eyeClosure = Math.max(this.eyeClosureL, this.eyeClosureR);
     this.working = mix(this.working, attendingToKey ? 1 : 0, settle);
     this.puzzled = mix(this.puzzled, this.state.curious ? 1 : 0, settle);
     this.startled = mix(this.startled, this.state.cross ? 1 : 0, settle);
@@ -772,6 +849,12 @@ export class RosewatchRenderer {
     if (this.activityScheduler.shouldTrigger(now, occupied, this.action !== null)) {
       this.playIdle(now);
     }
+    const stageDance = !occupied && (expression === 'dance' || expression === 'twist' || expression === 'finger_dance');
+    this.deskClearance = mix(this.deskClearance, stageDance ? 1 : 0, 1 - Math.exp(-safeDt * 11));
+    if (expression === 'dance' && expressionAge >= 4.1 && !this.danceClimaxMarked) {
+      this.danceClimaxMarked = true;
+      this.mark(['sparkle', 'heart'], this.actionSide, now);
+    }
 
     // Lively contrapposto idol groove so she stays expressively alive even between dances
     const idleFactor = occupied || this.action ? 0.22 : 1.0;
@@ -792,7 +875,8 @@ export class RosewatchRenderer {
 
     const expectedTilt =
       0.015 * this.gaze.x +
-      Math.sin(time * 1.9) * 0.032 +
+      bio.driftRoll +
+      Math.sin(time * 1.9) * 0.008 +
       this.idleSway * 0.036 -
       this.motion.yaw * 0.22 +
       this.puzzled * 0.085 +
@@ -815,14 +899,14 @@ export class RosewatchRenderer {
         : 0;
     this.bodyShift.x = mix(
       this.bodyShift.x,
-      this.gaze.x * 0.72 + reachShift + mouseLean + this.idleSway * 1.5,
+      this.gaze.x * 0.72 + reachShift + mouseLean + this.idleSway * 1.5 + bio.driftSwayX,
       settle,
     );
 
     const nextBodyY =
-      2.2 +
-      this.breathValue * 1.8 +
-      this.working * 1.8 +
+      2.2 -
+      this.breathValue * 3.5 +
+      this.working * 2.2 +
       this.bowed * 5 +
       jump.crouch -
       jump.height +
@@ -859,6 +943,7 @@ export class RosewatchRenderer {
     const billowTarget = clamp(
       -verticalVel * 0.0032 +
         Math.abs(this.motion.yaw) * 0.28 +
+        bio.breathTrail * 0.045 +
         (carrying ? dragLift * 0.22 : 0) +
         (dancing > 0.1 ? Math.abs(Math.sin(this.motion.phase)) * 0.18 : 0),
       -0.35,
@@ -880,11 +965,11 @@ export class RosewatchRenderer {
 
     // 2-stage spring chain for flowing left & right wavy hair strands
     const tiltVel = clamp((this.headTilt - previousTilt) / Math.max(0.008, safeDt), -4, 4);
-    const hairFloatTarget = clamp(-verticalVel * 0.0024 + (carrying ? dragLift * 0.14 : 0), -0.3, 0.35);
+    const hairFloatTarget = clamp(-verticalVel * 0.0024 + bio.breathTrail * 0.045 + (carrying ? dragLift * 0.14 : 0), -0.3, 0.35);
     this.hairFloatSpring.step(hairFloatTarget, safeDt, 78, 8.8);
     for (const side of SIDES) {
       const sign = side === 'left' ? -1 : 1;
-      const breeze = Math.sin(time * 1.7 + (side === 'left' ? 0 : 1.1)) * 2.8;
+      const breeze = Math.sin(time * 1.7 + (side === 'left' ? 0 : 1.1)) * 2.2 + sign * bio.breathTrail * 1.8;
       const baseForce = clamp(
         -visualVelocity * 0.085 -
           tiltVel * 11 -
@@ -916,7 +1001,7 @@ export class RosewatchRenderer {
         hand.device = null;
         hand.selected = hand.moveFrom = null;
       }
-      hand.overDesk = hand.reach > 0.43;
+      hand.overDesk = hand.overDesk ? hand.reach > 0.24 : hand.reach > 0.34;
       const rest = relaxedArm(side);
       const previous = { joint: hand.arm.joint, seconds: safeDt };
       let goal = rest;
@@ -953,7 +1038,7 @@ export class RosewatchRenderer {
         const target = this.unproject(
           {
             x: mix(from.x, projected.x, eased) - Math.sin(layout.kbTiltRad) * travel,
-            y: mix(from.y, projected.y, eased) + offset + Math.cos(layout.kbTiltRad) * travel - lift,
+            y: mix(from.y, projected.y, eased) + 5 + offset + Math.cos(layout.kbTiltRad) * travel - lift,
           },
           layout,
         );
@@ -990,13 +1075,13 @@ export class RosewatchRenderer {
         );
         goal = blendPosedArm(side, lifted, petting);
       } else {
-        // Living breathing micro-sway on resting arms so she never freezes like a mannequin
-        const armBreath = Math.sin(time * 2.15 - 0.65 + (left ? 0 : 0.35));
+        // Living breathing micro-sway on resting arms following the 40/60 physiological breath chain
+        const armBreath = left ? bio.breathShoulder : bio.breathTrail;
         const sign = left ? -1 : 1;
         goal = {
           ...rest,
-          wrist: point(rest.wrist.x + sign * armBreath * 2.4, rest.wrist.y + armBreath * 2.1, rest.wrist.z),
-          elbowGuide: point(rest.elbowGuide.x + sign * armBreath * 1.8, rest.elbowGuide.y + armBreath * 1.2, rest.elbowGuide.z),
+          wrist: point(rest.wrist.x + sign * armBreath * 3.4, rest.wrist.y + armBreath * 3.0, rest.wrist.z),
+          elbowGuide: point(rest.elbowGuide.x + sign * armBreath * 2.4, rest.elbowGuide.y + armBreath * 1.8, rest.elbowGuide.z),
         };
       }
 
@@ -1004,7 +1089,7 @@ export class RosewatchRenderer {
       const shoulderImage = project(shoulder);
       const offset = torsoOffset(shoulderImage.x, shoulderImage.y, this.motion);
       const orbited = orbitJoint3D(shoulder, ART_CENTER, this.motion.yaw, 0.82);
-      const shoulderBreathY = -this.breathValue * 1.15;
+      const shoulderBreathY = -bio.breathShoulder * 3.0;
       goal = {
         ...goal,
         shoulderOffset: imagePoint(
@@ -1042,6 +1127,16 @@ export class RosewatchRenderer {
         hand.heading = hand.device ? heading : hand.heading + clamp(turn, -12 * safeDt, 12 * safeDt);
       }
     }
+
+    const keyGlow = Math.exp(-Math.max(0, now - this.inputAt) / 260) * 0.34;
+    const mouseGlow =
+      (layout.mouseLeft || layout.mouseRight ? 0.26 : 0) +
+      Math.exp(-Math.max(0, now - this.mouseAt) / 300) * 0.2;
+    const pressGlow =
+      Math.max(leftHand.pressure, rightHand.pressure) * 0.22 + (heldKey ? 0.1 : 0);
+    const deskBounceTarget =
+      carrying || layout.privacyMode ? 0 : clamp(0.08 + keyGlow * 1.35 + mouseGlow + pressGlow * 1.25, 0, 0.72);
+    this.deskBounce = mix(this.deskBounce, deskBounceTarget, 1 - Math.exp(-safeDt * 14));
   }
 
   private smoothMotion(start: BodyMotion, end: BodyMotion, rate: number): BodyMotion {
@@ -1140,7 +1235,7 @@ export class RosewatchRenderer {
   }
 
   private faceParallax(): { x: number; y: number; yawRatio: number } {
-    const liveYaw = clamp(this.motion.yaw + this.gaze.x * 0.032, -0.42, 0.42);
+    const liveYaw = clamp(this.motion.yaw + this.gaze.x * 0.032 + this.bioOut.driftYaw, -0.42, 0.42);
     const yawRatio = clamp(this.gaze.x * 0.11 + liveYaw * 0.62, -0.36, 0.36);
     return {
       x: this.gaze.x * 0.92 + liveYaw * 8.5,
@@ -1155,15 +1250,18 @@ export class RosewatchRenderer {
     const y = (left ? 118.4 : 118.9) + parallax.y;
     const perspX = 1 + (left ? parallax.yawRatio : -parallax.yawRatio) * 0.14;
     const width = 10.7 * perspX;
-    const opening = clamp(1 - this.eyeClosure, 0.025, 1);
-    const height = (7.6 + this.surprisedFace * 0.95 + this.cheering * 0.28) * opening;
+    const opening = clamp(1 - (left ? this.eyeClosureL : this.eyeClosureR), 0.025, 1);
+    const lidDrop = clamp(this.bioOut.upperLidOffset, -0.22, 0.55);
+    const baseH = 7.6 + this.surprisedFace * 0.95 + this.cheering * 0.28;
+    const lowerH = baseH * opening;
+    const upperH = baseH * clamp(opening - lidDrop * 0.65, Math.min(0.08, opening), 1.15);
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(left ? -0.08 : 0.08);
     ctx.beginPath();
     ctx.moveTo(-width, 1.0);
-    ctx.bezierCurveTo(-7.7 * perspX, -height * 1.5, 5.2 * perspX, -height * 1.5, width, 1.4);
-    ctx.bezierCurveTo(5.1 * perspX, height * 0.96, -5.5 * perspX, height * 0.92, -width, 1.0);
+    ctx.bezierCurveTo(-7.7 * perspX, -upperH * 1.5, 5.2 * perspX, -upperH * 1.5, width, 1.4);
+    ctx.bezierCurveTo(5.1 * perspX, lowerH * 0.96, -5.5 * perspX, lowerH * 0.92, -width, 1.0);
     ctx.closePath();
     if (opening > 0.12) {
       ctx.save();
@@ -1178,8 +1276,8 @@ export class RosewatchRenderer {
       const irisX = left ? 260.2 : 297.7;
       const irisY = left ? 118.7 : 118.9;
       const ix = this.gaze.x * 0.92 + (left ? 0.7 : -0.7);
-      const iy = this.gaze.y * 0.76;
-      const irisPulse = 1 + this.cheering * 0.045 - this.surprisedFace * 0.05;
+      const iy = this.gaze.y * 0.76 + lidDrop * 0.85;
+      const irisPulse = (1 + this.cheering * 0.045 - this.surprisedFace * 0.05) * mix(1, this.bioOut.pupilScale, 0.25);
       ctx.save();
       ctx.translate(ix, iy);
       ctx.scale(irisPulse, irisPulse);
@@ -1208,7 +1306,7 @@ export class RosewatchRenderer {
     if (opening < 0.18) {
       ctx.quadraticCurveTo(0, this.cheering > 0.42 ? -3.4 : 5.0, width + 0.3, 1.1);
     } else {
-      ctx.bezierCurveTo(-7.7 * perspX, -height * 1.48, 5.2 * perspX, -height * 1.48, width + 0.3, 1.4);
+      ctx.bezierCurveTo(-7.7 * perspX, -upperH * 1.48, 5.2 * perspX, -upperH * 1.48, width + 0.3, 1.4);
     }
     ctx.stroke();
     ctx.restore();
@@ -1362,16 +1460,24 @@ export class RosewatchRenderer {
 
   private buildPoseSnapshot(now: number): RosewatchPoseSnapshot {
     const head = this.headTransform(now);
-    const bodyYaw = Math.tanh((this.motion.yaw + this.gaze.x * 0.035 + this.idleSway * 0.04) / 0.42) * 0.42;
-    const headYaw = Math.tanh((bodyYaw * 1.12 + this.gaze.x * 0.045 - this.shy * 0.14 + this.huff * 0.1) / 0.46) * 0.46;
-    const headPitch = clamp(
-      this.gaze.y * 0.045 + this.bowed * 0.22 + this.privacyBow * 0.18 + this.headNodSpring.value * 0.008,
-      -0.22,
-      0.3,
-    );
+    const bio = this.bioOut;
+    const rawBodyYaw = this.motion.yaw + this.gaze.x * 0.035 + this.idleSway * 0.04 + bio.driftYaw * 0.65;
+    const bodyYaw = Math.tanh(rawBodyYaw / 0.42) * 0.42;
+    const rawHeadYaw = bodyYaw * 1.12 + this.gaze.x * 0.045 - this.shy * 0.14 + this.huff * 0.1 + bio.driftYaw;
+    const headYaw = Math.tanh(rawHeadYaw / 0.46) * 0.46;
+    const rawHeadPitch =
+      this.gaze.y * 0.045 +
+      this.bowed * 0.22 +
+      this.privacyBow * 0.18 +
+      this.working * 0.11 +
+      this.headNodSpring.value * 0.008 +
+      bio.driftPitch -
+      bio.breathHead * 0.016 +
+      bio.blinkNod * 0.022;
+    const headPitch = clamp(rawHeadPitch, -0.22, 0.34);
     const torsoLean = this.motion.lean + this.idleSway * 0.018 + this.gaze.x * 0.003;
-    const breathScaleX = 1 + this.breathValue * 0.011 + clamp(this.bodySquashSpring.value * 0.035, -0.04, 0.05);
-    const breathScaleY = 1 - this.breathValue * 0.008 - clamp(this.bodySquashSpring.value * 0.045, -0.05, 0.06);
+    const breathScaleX = 1 + this.breathValue * 0.032 + clamp(this.bodySquashSpring.value * 0.035, -0.04, 0.05);
+    const breathScaleY = 1 - this.breathValue * 0.022 - clamp(this.bodySquashSpring.value * 0.045, -0.05, 0.06);
     const leftLeg = this.legPose('left', now);
     const rightLeg = this.legPose('right', now);
     const packHand = (side: Side) => {
@@ -1412,11 +1518,26 @@ export class RosewatchRenderer {
       hairMid: { left: this.hairMidSpring.left.value, right: this.hairMidSpring.right.value },
       hairTip: { left: this.hairTipSpring.left.value, right: this.hairTipSpring.right.value },
       hairFloat: this.hairFloatSpring.value,
+      breathInflate: bio.breathInflate,
+      lightShiftX: bio.lightShiftX,
+      lightShiftY: bio.lightShiftY,
+      deskBounce: this.deskBounce,
+      rawBodyYaw,
+      rawHeadYaw,
+      rawHeadPitch,
       face: {
-        gazeX: this.gaze.x,
-        gazeY: this.gaze.y,
-        liveYaw: clamp(this.motion.yaw + this.gaze.x * 0.032, -0.42, 0.42),
+        gazeX: clamp(bio.saccadeX, -5.2, 5.2),
+        gazeY: clamp(bio.saccadeY, -3.4, 4.6),
+        liveYaw: clamp(this.motion.yaw + this.gaze.x * 0.032 + bio.driftYaw, -0.42, 0.42),
         eyeClosure: this.eyeClosure,
+        eyeClosureL: this.eyeClosureL,
+        eyeClosureR: this.eyeClosureR,
+        virtualYaw: virtualAxis(rawHeadYaw, VIRTUAL_PERSP.headYaw),
+        virtualPitch: virtualAxis(rawHeadPitch, VIRTUAL_PERSP.headPitch),
+        upperLidOffset: bio.upperLidOffset,
+        pupilScale: bio.pupilScale,
+        hairFloat: this.hairFloatSpring.value,
+        lightShiftX: bio.lightShiftX,
         surprisedFace: this.surprisedFace,
         cheering: this.cheering,
         bowed: this.bowed,
@@ -1464,28 +1585,40 @@ export class RosewatchRenderer {
     }
   }
 
-  private drawGroundShadow(ctx: Paint): void {
+  private drawGroundShadow(ctx: Paint, now: number, layout: DaFeiYuLayout, peek = 0): void {
+    const shadowAlpha = clamp(1 - peek * 1.6, 0, 1);
+    if (shadowAlpha <= 0.01) return;
     const airFactor = clamp((this.jump + this.state.dragLift * 55) / 70, 0, 1);
-    ctx.save();
-    ctx.globalAlpha *= (1 - airFactor * 0.72) * 0.30;
-    const shGrad = ctx.createRadialGradient(ART_CENTER, 720, 10, ART_CENTER, 720, 88 * (1 - airFactor * 0.25));
-    shGrad.addColorStop(0, 'rgba(16, 24, 44, 0.75)');
-    shGrad.addColorStop(1, 'rgba(16, 24, 44, 0)');
-    ctx.fillStyle = shGrad;
-    ctx.beginPath();
-    ctx.ellipse(ART_CENTER, 720, 88 * (1 - airFactor * 0.25), 14 * (1 - airFactor * 0.25), 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    const leftLeg = this.legPose('left', now);
+    const rightLeg = this.legPose('right', now);
+    const leftFoot = this.toCanvas({ x: leftLeg.ankle.x, y: leftLeg.ankle.y + 38 }, layout);
+    const rightFoot = this.toCanvas({ x: rightLeg.ankle.x, y: rightLeg.ankle.y + 38 }, layout);
+    const leftLift = clamp((680 - (leftLeg.ankle.y + this.bodyShift.y + this.jump)) / 42, 0, 1);
+    const rightLift = clamp((680 - (rightLeg.ankle.y + this.bodyShift.y + this.jump)) / 42, 0, 1);
+    drawStandingGroundShadow(ctx, {
+      centerX: layout.logicalW / 2,
+      groundY: ART_TOP + 722 * ART_SCALE,
+      baseRx: 94 * ART_SCALE,
+      baseRy: 18 * ART_SCALE,
+      airFactor,
+      yaw: clamp(this.motion.yaw + this.bioOut.driftYaw * 0.65, -0.45, 0.45),
+      shiftX: (this.bodyShift.x + this.motion.x) * ART_SCALE,
+      leftFoot,
+      rightFoot,
+      leftLift,
+      rightLift,
+      footRx: 30 * ART_SCALE,
+      footRy: 10.5 * ART_SCALE,
+      tintRgb: [3, 5, 11],
+      opacity: shadowAlpha,
+    });
   }
 
   public renderBody(ctx: Paint, now: number, layout: DaFeiYuLayout, peek = 0): void {
     if (!this.ensureAtlas()) return;
 
-    // 0) Grounded contact shadow in art space
-    ctx.save();
-    this.scene(ctx, layout);
-    this.drawGroundShadow(ctx);
-    ctx.restore();
+    // 0) Grounded dual-foot contact shadow + CoM ambient cast shadow in screen space
+    this.drawGroundShadow(ctx, now, layout, peek);
 
     // 1) Primary Three.js WebGL 3D Curved ArtMesh pass on unscaled logical ctx
     let rendered3d = false;
@@ -1512,7 +1645,7 @@ export class RosewatchRenderer {
       for (const side of legOrder) this.leg(ctx, side, now);
       this.drawSkirt(ctx, now);
 
-      const liveYaw = clamp(this.motion.yaw + this.gaze.x * 0.025, -0.4, 0.4);
+      const liveYaw = clamp(this.motion.yaw + this.gaze.x * 0.025 + this.bioOut.driftYaw * 0.65, -0.4, 0.4);
       const farSide: Side | null = Math.abs(liveYaw) > 0.08 ? (liveYaw > 0 ? 'right' : 'left') : null;
       const drawUpper = (side: Side) => {
         const rest = armRest[side];
@@ -1800,6 +1933,28 @@ export class RosewatchRenderer {
 
   public renderForeground(ctx: Paint, _dt: number, _now: number, layout: DaFeiYuLayout): void {
     if (!this.ensureAtlas()) return;
+    for (const side of SIDES) {
+      const hand = this.hands[side];
+      if (!hand.overDesk || hand.reach <= 0.32) continue;
+      const tip = this.toCanvas(fingerLanding(hand.arm), layout);
+      const reachFactor = clamp((hand.reach - 0.32) / 0.35, 0.35, 1);
+      const contactPressure =
+        hand.device === 'mouse' && this.mouseContact
+          ? layout.mouseLeft || layout.mouseRight
+            ? 0.85
+            : 0.35
+          : hand.pressure;
+      drawDeskHandContactShadow(
+        ctx,
+        tip.x,
+        tip.y,
+        18 * reachFactor,
+        10 * reachFactor,
+        contactPressure,
+        hand.overDesk,
+        [18, 24, 42],
+      );
+    }
     if (this.sharedRenderer && this.stage3d) {
       try {
         if (this.stage3d.renderForeground(this.sharedRenderer, ctx, layout)) return;

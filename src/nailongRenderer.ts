@@ -18,6 +18,8 @@ import { jumpMotion, point, project, type Side } from './rosewatchRig';
 import type { RosewatchTouchZone } from './rosewatchRenderer';
 import { drawFlexVerticalSprite, Spring1D } from './springPhysics';
 import { StandingActivityScheduler } from './standingActivityScheduler';
+import { StandingBioVitality, type BioVitalityOutput } from './standingBioVitality';
+import { drawDeskHandContactShadow, drawStandingGroundShadow } from './standingContactShadow';
 
 type Point = { x: number; y: number };
 type Part = keyof typeof nailongParts;
@@ -128,9 +130,15 @@ export class NailongRenderer {
   private inputAt = -10000;
   private mouseAt = -10000;
   private privacyAt = -10000;
-  private blinkAt = performance.now() + 2200;
   private gaze = { x: 0, y: 0 };
   private eyeClosure = 0;
+  private eyeClosureL = 0;
+  private eyeClosureR = 0;
+  private bio = new StandingBioVitality('nailong');
+  private bioOut: BioVitalityOutput = this.idleBioOut();
+  private deskBounce = 0;
+  private deskClearance = 0;
+  private danceClimaxMarked = false;
   private headTilt = 0;
   private bodyShift = { x: 0, y: 0 };
   private working = 0;
@@ -196,13 +204,24 @@ export class NailongRenderer {
   private variant: NailongVariant = 'mad_hatter';
   private classicImg: HTMLImageElement | null = null;
 
+  private idleBioOut(): BioVitalityOutput {
+    return this.bio.step({
+      dt: 0, now: 0, targetGazeX: 0, targetGazeY: 0,
+      headYaw: 0, headPitch: 0, actionWeight: 0, working: 0, arousal: 0, sleep: 0, hovered: false,
+    });
+  }
+
   /** Switches between the Mad Hatter outfit and the clothes-free classic Nailong (rebuilds the 3D stage lazily). */
   public setVariant(variant: NailongVariant): void {
     if (variant === this.variant) return;
     this.variant = variant;
     this.action = null;
     this.reaction = null;
+    this.deskClearance = 0;
+    this.danceClimaxMarked = false;
     this.activityScheduler.reset();
+    this.bio = new StandingBioVitality(variant === 'classic' ? 'nailong_classic' : 'nailong');
+    this.bioOut = this.idleBioOut();
     this.stage3d?.dispose();
     this.stage3d = null;
   }
@@ -281,6 +300,11 @@ export class NailongRenderer {
     return this.action !== null || this.reaction !== null || this.pet !== null;
   }
 
+  /** Smooth 0..1 desk stage-clearance weight during idol dance performances. */
+  public getDeskClearance(): number {
+    return this.deskClearance;
+  }
+
   public play(action: RosewatchAction, now: number): void {
     this.action = action;
     this.actionAt = now;
@@ -295,10 +319,11 @@ export class NailongRenderer {
       this.bowtieSpring.impulse(1.8);
       this.squashSpring.impulse(1.5);
     }
+    this.danceClimaxMarked = false;
     this.mark(
       ACTION_MARKS[action],
       this.actionSide === 'left' ? 'right' : 'left',
-      now + (action === 'dance' ? 320 : 150),
+      now + (action === 'dance' ? (this.variant === 'classic' ? 640 : 260) : 150),
     );
   }
 
@@ -360,6 +385,12 @@ export class NailongRenderer {
     this.watchSpring.reset(0);
     this.bowtieSpring.reset(0);
     this.tailSpring.reset(0);
+    this.bio.reset();
+    this.bioOut = this.idleBioOut();
+    this.deskBounce = 0;
+    this.deskClearance = 0;
+    this.danceClimaxMarked = false;
+    this.eyeClosureL = this.eyeClosureR = 0;
   }
 
   public onPrivacyModeChanged(active: boolean): void {
@@ -522,7 +553,6 @@ export class NailongRenderer {
     this.lastDt = safeDt;
     const settle = 1 - Math.exp(-safeDt * 10);
     const time = now / 1000;
-    this.breath = Math.sin(time * 2.35);
 
     const pet = this.pet && now < this.pet.until && !layout.privacyMode ? this.pet : null;
     this.petAmount = mix(this.petAmount, pet ? pet.strength * clamp((pet.until - now) / 300, 0, 1) : 0, settle);
@@ -574,36 +604,18 @@ export class NailongRenderer {
     const prevGY = this.gaze.y;
     const eyesX = look ? clamp((look.x - ART_CENTER) / 48, -5.5, 5.5) : 0;
     const eyesY = look ? clamp((look.y - 178) / 70, -3.5, 3.8) : 0;
-    this.gaze.x = mix(
-      this.gaze.x,
-      eyesX * (1 - greeting * 0.45) + dancing * Math.sin(this.motion.phase) * 2.5 - dragLift * this.state.dragSwing * 2.2,
-      settle * 1.3,
-    );
-    this.gaze.y = mix(this.gaze.y, eyesY + this.shy * 1.4, settle * 1.3);
+    const targetGazeX =
+      eyesX * (1 - greeting * 0.45) +
+      dancing * Math.sin(this.motion.phase) * 2.5 -
+      dragLift * this.state.dragSwing * 2.2;
+    const targetGazeY = eyesY + this.shy * 1.4 + this.working * 2.65;
+    this.gaze.x = mix(this.gaze.x, targetGazeX, settle * 1.3);
+    this.gaze.y = mix(this.gaze.y, targetGazeY, settle * 1.3);
 
     const gvx = (this.gaze.x - prevGX) / Math.max(0.008, safeDt);
     const gvy = (this.gaze.y - prevGY) / Math.max(0.008, safeDt);
     this.sparkleLagX.step(clamp(-gvx * 0.04, -1.4, 1.4), safeDt, 240, 14);
     this.sparkleLagY.step(clamp(-gvy * 0.04, -1.2, 1.2), safeDt, 240, 14);
-
-    const blinkAge = now - this.blinkAt;
-    const blinking =
-      blinkAge < 0 || blinkAge >= 160
-        ? 0
-        : blinkAge < 58
-          ? Math.sin((blinkAge / 58) * (Math.PI / 2))
-          : Math.cos(((blinkAge - 58) / 102) * (Math.PI / 2));
-    if (blinkAge >= 160) this.blinkAt = now + 2300 + Math.random() * 2900;
-
-    this.eyeClosure = Math.max(
-      blinking,
-      this.state.sleep * 0.99,
-      this.state.boop ? 0.72 : 0,
-      petting * (petZone === 'nose' ? 0.95 : 0.78),
-      delight * 0.85,
-      this.huff * 0.3,
-      layout.privacyMode ? 0.99 : 0,
-    );
 
     this.working = mix(this.working, attendingToKey ? 1 : 0, settle);
     this.puzzled = mix(this.puzzled, this.state.curious ? 1 : 0, settle);
@@ -632,6 +644,41 @@ export class NailongRenderer {
     );
     this.openLaugh = mix(this.openLaugh, laughTarget * (1 - this.huff) * (1 - this.bowed), settle);
 
+    const cursorLook = !layout.privacyMode && layout.cursor ? this.fromCanvas(layout.cursor, layout.logicalW) : null;
+    const hovered = Boolean(cursorLook && Math.hypot(cursorLook.x - ART_CENTER, cursorLook.y - 245) < 135);
+    const bio = this.bio.step({
+      dt: safeDt,
+      now,
+      targetGazeX,
+      targetGazeY,
+      headYaw: this.motion.yaw * 0.85 + this.gaze.x * 0.03,
+      headPitch: this.gaze.y * 0.03 + this.working * 0.11 + this.headNodSpring.value * 0.008 + this.bowed * 0.14,
+      actionWeight: this.action !== null || responding || carrying ? 1 : 0,
+      working: this.working,
+      arousal: clamp(
+        Math.max(this.cheering, this.openLaugh, this.surprisedFace, petting, dancing * 0.9, this.state.touch),
+        0,
+        1,
+      ),
+      sleep: this.state.sleep,
+      hovered,
+    });
+    this.bioOut = bio;
+    this.breath = bio.breathChest;
+
+    const exprClosure = Math.max(
+      this.state.sleep * 0.99,
+      this.state.yawn * 0.78,
+      this.state.boop ? 0.72 : 0,
+      petting * (petZone === 'nose' ? 0.95 : 0.78),
+      delight * 0.85,
+      this.huff * 0.3,
+      layout.privacyMode ? 0.99 : 0,
+    );
+    this.eyeClosureL = clamp(Math.max(bio.eyeClosureL, exprClosure), 0, 1);
+    this.eyeClosureR = clamp(Math.max(bio.eyeClosureR, exprClosure), 0, 1);
+    this.eyeClosure = Math.max(this.eyeClosureL, this.eyeClosureR);
+
     const jump = jumpMotion(now - this.jumpAt);
     this.jump = jump.height;
 
@@ -654,6 +701,13 @@ export class NailongRenderer {
     if (this.action && now - this.actionAt > rosewatchActionDuration(this.action)) this.action = null;
     if (this.activityScheduler.shouldTrigger(now, occupied, this.action !== null)) {
       this.playIdle(now);
+    }
+    const stageDance = !occupied && (expression === 'dance' || expression === 'twist' || expression === 'finger_dance');
+    this.deskClearance = mix(this.deskClearance, stageDance ? 1 : 0, 1 - Math.exp(-safeDt * 11));
+    const climaxAt = this.variant === 'classic' ? 4.25 : 4.05;
+    if (expression === 'dance' && expressionAge >= climaxAt && !this.danceClimaxMarked) {
+      this.danceClimaxMarked = true;
+      this.mark(['sparkle', 'heart'], this.actionSide, now);
     }
 
     const idleFactor = occupied || this.action ? 0.22 : 1.0;
@@ -690,13 +744,13 @@ export class NailongRenderer {
         : 0;
     this.bodyShift.x = mix(
       this.bodyShift.x,
-      this.gaze.x * 0.9 + reachShift + mouseLean + this.idleSway * 1.8,
+      this.gaze.x * 0.9 + reachShift + mouseLean + this.idleSway * 1.8 + bio.driftSwayX,
       settle,
     );
 
     const nextBodyY =
-      this.breath * 2.2 +
-      this.working * 2.0 +
+      -this.breath * 4.2 +
+      this.working * 2.4 +
       this.bowed * 6 +
       jump.crouch * 0.8 -
       jump.height * 0.85 +
@@ -720,9 +774,10 @@ export class NailongRenderer {
       this.huff * 0.11 +
       this.motion.lean * 0.45 +
       dancing * Math.sin(this.motion.phase + 0.3) * 0.055 +
-      petting * (petZone === 'head' ? 0.13 : -0.08);
+      petting * (petZone === 'head' ? 0.13 : -0.08) +
+      bio.driftRoll;
     this.headTilt = this.headTiltSpring.step(expectedTilt, safeDt, 126, 12.2);
-    const danceBeatNod = dancing * Math.sin(this.motion.phase * 2) * 3.8;
+    const danceBeatNod = dancing * Math.sin(this.motion.phase * 2) * 3.8 - bio.breathHead * 1.65 + bio.blinkNod * 2.2;
     this.headNodSpring.step(danceBeatNod, safeDt, 142, 12.5);
 
     // Chubby jelly squash-and-stretch spring (pulses joyfully during belly-pat DJ dance!)
@@ -750,7 +805,11 @@ export class NailongRenderer {
 
     // Feather flutter spring
     const featherTarget = clamp(
-      -velX * 0.075 - this.headTilt * 28 + Math.sin(time * 3.2) * 3.8 - (carrying ? dragLift * this.state.dragSwing * 14 : 0),
+      -velX * 0.075 -
+        this.headTilt * 28 +
+        Math.sin(time * 3.4) * 5.2 +
+        bio.breathTrail * 2.8 -
+        (carrying ? dragLift * this.state.dragSwing * 14 : 0),
       -22,
       22,
     );
@@ -765,12 +824,17 @@ export class NailongRenderer {
     this.watchSpring.step(watchTarget, safeDt, 58, 5.4);
 
     // Bowtie joyful wiggle spring
-    this.bowtieSpring.step(this.breath * 0.08 + this.openLaugh * Math.sin(time * 12) * 0.09, safeDt, 160, 11);
+    this.bowtieSpring.step(
+      this.breath * 0.06 + bio.breathTrail * 0.045 + this.openLaugh * Math.sin(time * 12) * 0.09,
+      safeDt,
+      160,
+      11,
+    );
 
     // Dino tail wag spring (wags enthusiastically when happy, dancing, or typing!)
     const wagSpeed = 3.2 + this.cheering * 5.8 + this.working * 4.2 + (dancing > 0.1 ? 5.0 : 0);
     const wagAmp = 0.14 + this.cheering * 0.24 + this.working * 0.14 + (dancing > 0.1 ? 0.22 : 0);
-    this.tailSpring.step(Math.sin(time * wagSpeed) * wagAmp, safeDt, 95, 8.5);
+    this.tailSpring.step(Math.sin(time * wagSpeed) * wagAmp + bio.breathTrail * 0.055, safeDt, 95, 8.5);
 
     // Update chubby arms for keyboard typing, mouse/trackpad, gestures, and actions
     this.mouseContact = false;
@@ -790,12 +854,13 @@ export class NailongRenderer {
         arm.device = null;
         arm.selected = arm.moveFrom = null;
       }
-      arm.overDesk = arm.overDesk ? arm.reach > 0.25 : arm.reach > 0.42;
+      arm.overDesk = arm.overDesk ? arm.reach > 0.20 : arm.reach > 0.30;
 
       const rest = REST_PAW[side];
+      const armBreath = left ? bio.breathShoulder : bio.breathTrail;
       let goalTip: Point = {
-        x: rest.x + sign * Math.sin(time * 2.35 - 0.5) * 4,
-        y: rest.y + Math.cos(time * 2.35 - 0.5) * 3.5,
+        x: rest.x + sign * (Math.sin(time * 2.35 - 0.5) * 4 + armBreath * 3.6),
+        y: rest.y + Math.cos(time * 2.35 - 0.5) * 3.5 + armBreath * 4.2,
       };
       let keyAim: Point | null = null;
       let mouseAim: Point | null = null;
@@ -830,7 +895,7 @@ export class NailongRenderer {
           layout.logicalW,
         );
         const touch = move > 0.88 && (key?.id === active.id || (recentPress && next.id === active.id));
-        const aim = { x: tgt.x, y: tgt.y - (touch ? 0 : 6) };
+        const aim = { x: tgt.x + sign * 4, y: tgt.y - (touch ? 11 : 17) };
         const eased = arm.reach * arm.reach * (3 - 2 * arm.reach);
         goalTip = { x: mix(rest.x, aim.x, eased), y: mix(rest.y, aim.y, eased) };
         if (touch && arm.reach > 0.8) keyAim = aim;
@@ -901,8 +966,8 @@ export class NailongRenderer {
           const pat = Math.sin(this.motion.phase * 2 + (left ? 0 : Math.PI));
           const rub = Math.cos(this.motion.phase * 2 + (left ? 0 : Math.PI));
           goalTip = {
-            x: ART_CENTER + sign * 36 + rub * 16,
-            y: 326 + pat * 14,
+            x: ART_CENTER + sign * (26 + rub * 12),
+            y: 298 + pat * 14,
           };
         } else if (expressionAge < 4.24) {
           const bloom = clamp((expressionAge - 3.85) / 0.28, 0, 1);
@@ -956,6 +1021,26 @@ export class NailongRenderer {
         arm.pressure = clamp((22 - dist(arm.tip, keyAim)) / 10, 0, 1);
       }
     }
+
+    // Warm golden desk-bounce glow responding to keystrokes, mouse clicks, and active paw pressure
+    const keyFlash = Math.exp(-Math.max(0, now - this.inputAt) / 260);
+    const clickFlash = Math.exp(-Math.max(0, now - Math.max(this.mouseAt, layout.mouseClickAt)) / 240);
+    const maxPress = Math.max(
+      this.arms.left.pressure,
+      this.arms.right.pressure,
+      this.mouseContact && (layout.mouseLeft || layout.mouseRight) ? 0.85 : 0,
+    );
+    const deskTarget = layout.privacyMode || carrying
+      ? 0
+      : clamp(
+          0.10 +
+            Math.max(this.working * 0.22, mousing ? 0.14 : 0) +
+            Math.max(keyFlash, clickFlash) * 0.34 +
+            maxPress * 0.20,
+          0,
+          0.74,
+        );
+    this.deskBounce = mix(this.deskBounce, deskTarget, 1 - Math.exp(-safeDt * 18));
   }
 
   private smoothMotion(start: BodyMotion, end: BodyMotion, rate: number): BodyMotion {
@@ -1003,7 +1088,7 @@ export class NailongRenderer {
     const squash = clamp(this.squashSpring.value * 0.075, -0.09, 0.11);
     const sx = 1 + squash + this.breath * 0.014;
     const sy = 1 - squash * 0.9 - this.breath * 0.01;
-    const liveYaw = clamp(this.motion.yaw * 0.55 + this.gaze.x * 0.02, -0.28, 0.28);
+    const liveYaw = clamp(this.motion.yaw * 0.55 + this.gaze.x * 0.02 + this.bioOut.driftYaw, -0.28, 0.28);
     const lean = this.motion.lean * 0.65 + this.idleSway * 0.022 + this.gaze.x * 0.003;
     return { lean, sx, sy, liveYaw, squash };
   }
@@ -1216,18 +1301,23 @@ export class NailongRenderer {
    */
   private drawEyes(ctx: Paint, now: number): void {
     // Tightly bounded socket parallax so eyeballs stay 100% embedded inside the yellow plush head!
-    const px = clamp(this.gaze.x * 0.72 + this.motion.yaw * 5.0, -4.5, 4.5);
-    const py = clamp(this.gaze.y * 0.48, -3.2, 3.2);
-    const yawPersp = clamp(this.gaze.x * 0.035 + this.motion.yaw * 0.25, -0.16, 0.16);
-    const opening = clamp(1 - this.eyeClosure, 0.04, 1);
+    const gx = this.bioOut.saccadeX;
+    const gy = this.bioOut.saccadeY;
+    const lidDrop = clamp(this.bioOut.upperLidOffset, -0.22, 0.52);
+    const pScale = clamp(this.bioOut.pupilScale, 0.72, 1.35);
+    const px = clamp(gx * 0.72 + this.motion.yaw * 5.0, -4.5, 4.5);
+    const py = clamp(gy * 0.48, -3.2, 3.2);
+    const yawPersp = clamp(gx * 0.035 + this.motion.yaw * 0.25, -0.16, 0.16);
     const eyeSpecs = [
-      { left: true, x: 224 + px, y: 173 + py, tilt: -0.06, scaleX: 1 + yawPersp * 0.18 },
-      { left: false, x: 276 + px, y: 173 + py, tilt: 0.06, scaleX: 1 - yawPersp * 0.18 },
+      { left: true, x: 224 + px, y: 173 + py, tilt: -0.06, scaleX: 1 + yawPersp * 0.18, closure: this.eyeClosureL },
+      { left: false, x: 276 + px, y: 173 + py, tilt: 0.06, scaleX: 1 - yawPersp * 0.18, closure: this.eyeClosureR },
     ];
 
     for (const e of eyeSpecs) {
+      const opening = clamp(1 - e.closure, 0.04, 1);
       const rx = 13.8 * e.scaleX * (1 + this.surprisedFace * 0.07);
       const ry = 15.6 * (1 + this.surprisedFace * 0.1);
+      const lidOpening = clamp(opening - lidDrop * 0.5, Math.min(0.1, opening), 1.15);
 
       ctx.save();
       ctx.translate(e.x, e.y);
@@ -1268,14 +1358,16 @@ export class NailongRenderer {
       // 3D spherical emerald-green eyeball (matching Reference Images 1, 2, 3!)
       ctx.save();
       ctx.beginPath();
-      ctx.ellipse(0, 0, rx, ry * opening, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, rx, ry * lidOpening, 0, Math.PI, Math.PI * 2);
+      ctx.ellipse(0, 0, rx, ry * opening, 0, 0, Math.PI);
+      ctx.closePath();
       ctx.clip();
 
       // Angry/pout slanted upper eyelid clips cleanly so the real plush head texture shows through natively!
       const angryAmt = Math.max(this.huff, this.startled * 0.7);
       if (angryAmt > 0.12) {
-        const yL = -ry * opening + angryAmt * (e.left ? 7 : 13);
-        const yR = -ry * opening + angryAmt * (e.left ? 13 : 7);
+        const yL = -ry * lidOpening + angryAmt * (e.left ? 7 : 13);
+        const yR = -ry * lidOpening + angryAmt * (e.left ? 13 : 7);
         ctx.beginPath();
         ctx.moveTo(-rx - 4, yL);
         ctx.lineTo(rx + 4, yR);
@@ -1294,9 +1386,9 @@ export class NailongRenderer {
       ctx.fillRect(-rx - 2, -ry - 2, rx * 2 + 4, ry * 2 + 4);
 
       // Large glossy black pupil tracking gaze smoothly inside the green dome
-      const pupilOffX = clamp(this.gaze.x * 1.05 + (e.left ? 1.8 : -1.8), -5.5, 5.5);
-      const pupilOffY = clamp(this.gaze.y * 0.9, -4.5, 4.5);
-      const pupilR = (9.4 - this.surprisedFace * 1.1 + this.cheering * 0.8) * Math.min(1, opening + 0.15);
+      const pupilOffX = clamp(gx * 1.05 + (e.left ? 1.8 : -1.8), -5.5, 5.5);
+      const pupilOffY = clamp(gy * 0.9 + lidDrop * 1.2, -4.5, 4.5);
+      const pupilR = (9.4 - this.surprisedFace * 1.1 + this.cheering * 0.8) * pScale * Math.min(1, opening + 0.15);
       ctx.fillStyle = '#0e130f';
       ctx.beginPath();
       ctx.ellipse(pupilOffX, pupilOffY, pupilR * 0.92, pupilR * 1.04, 0, 0, Math.PI * 2);
@@ -1546,29 +1638,27 @@ export class NailongRenderer {
       bowtieWave: this.bowtieSpring.value,
       tailAngle: this.tailSpring.value,
       arms: { left: packArm('left'), right: packArm('right') },
+      eyeClosureL: this.eyeClosureL,
+      eyeClosureR: this.eyeClosureR,
+      upperLidOffset: this.bioOut.upperLidOffset,
+      pupilScale: this.bioOut.pupilScale,
+      saccadeX: this.bioOut.saccadeX,
+      saccadeY: this.bioOut.saccadeY,
+      breathInflate: this.bioOut.breathInflate,
+      breathTrail: this.bioOut.breathTrail,
+      lightShiftX: this.bioOut.lightShiftX,
+      lightShiftY: this.bioOut.lightShiftY,
+      deskBounce: this.deskBounce,
+      driftYaw: this.bioOut.driftYaw,
+      driftPitch: this.bioOut.driftPitch,
+      driftRoll: this.bioOut.driftRoll,
     };
   }
 
   public renderBody(ctx: Paint, now: number, layout: DaFeiYuLayout, peek = 0): void {
     if (!this.ensureAtlas()) return;
 
-    // 0) Soft grounded shadow under feet in art space
-    ctx.save();
-    this.scene(ctx, layout);
-    const airFactor = clamp((this.jump + this.state.dragLift * 45) / 65, 0, 1);
-    ctx.save();
-    ctx.globalAlpha *= (1 - airFactor * 0.68) * 0.32;
-    const shGrad = ctx.createRadialGradient(ART_CENTER, 434, 10, ART_CENTER, 434, 86 * (1 - airFactor * 0.25));
-    shGrad.addColorStop(0, 'rgba(18, 22, 34, 0.72)');
-    shGrad.addColorStop(1, 'rgba(18, 22, 34, 0)');
-    ctx.fillStyle = shGrad;
-    ctx.beginPath();
-    ctx.ellipse(ART_CENTER, 434, 86 * (1 - airFactor * 0.25), 16 * (1 - airFactor * 0.25), 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    ctx.restore();
-
-    // 1) Primary Three.js WebGL 3D Curved ArtMesh pass on unscaled logical ctx
+    // 0) Sync 3D stage first so ground contact shadows lock sub-pixel-exact to live projected soles (zero floating feet!)
     if (this.sharedRenderer && !this.stage3d && this.stage3dCtor && this.atlas && (this.variant !== 'classic' || this.classicReady())) {
       try {
         this.stage3d = new this.stage3dCtor(this.atlas, this.variant, this.variant === 'classic' ? this.classicImg : null);
@@ -1576,11 +1666,64 @@ export class NailongRenderer {
         this.stage3dFailed = true;
       }
     }
-    let rendered3d = false;
+    let poseIn: NailongPoseInput | null = null;
     if (this.sharedRenderer && this.stage3d) {
       try {
-        const poseIn = this.buildPoseInput(now, layout);
+        poseIn = this.buildPoseInput(now, layout);
         this.stage3d.syncPose(poseIn);
+      } catch {
+        poseIn = null;
+      }
+    }
+
+    // 1) Soft dual-foot tracking contact shadow + CoM/yaw ambient ground shadow
+    const bodyX = this.bodyShift.x + this.motion.x * 0.55;
+    const airFactor = clamp((this.jump + this.state.dragLift * 45 + Math.max(0, -this.motion.down) * 0.65) / 65, 0, 1);
+    const fa = poseIn && this.stage3d ? this.stage3d.getFootAnchors() : null;
+    const groundArtY = this.variant === 'classic' ? 440 : 426;
+    const fallbackGroundY = ART_TOP + (groundArtY + this.bodyShift.y) * ART_SCALE;
+    const sampleFoot = (side: Side) => {
+      const left = side === 'left';
+      const projFoot = project(this.motion[side]);
+      const lift = clamp((680 - projFoot.y) * 0.52, -7, 34);
+      const stepX = clamp((projFoot.x - (left ? 257 : 301)) * 0.38, -16, 16);
+      const tapPhase = clamp((((now + (left ? 0 : 3200)) % 7600) - 6900) / 700, 0, 1);
+      const toeTap = Math.sin(tapPhase * Math.PI) * (1 - Math.max(this.working, this.bowed)) * 4;
+      const elev = Math.max(0, lift * 0.85 + toeTap * 0.45);
+      const artX = (left ? 209 : 291) + stepX * 0.78;
+      return {
+        pt: { x: layout.logicalW * 0.5 + (artX - ART_CENTER + bodyX) * ART_SCALE, y: fallbackGroundY - elev * ART_SCALE * 0.2 },
+        lift: clamp(elev / 7.5, 0, 1),
+      };
+    };
+    const leftFoot = fa ? { pt: { x: fa.leftX, y: fa.leftY }, lift: fa.leftLift } : sampleFoot('left');
+    const rightFoot = fa ? { pt: { x: fa.rightX, y: fa.rightY }, lift: fa.rightLift } : sampleFoot('right');
+    const groundY = fa ? fa.groundY : fallbackGroundY;
+    const shadowAlpha = 0.94 * clamp(1 - peek * 1.6, 0, 1);
+    if (shadowAlpha > 0.01) {
+      drawStandingGroundShadow(ctx, {
+        centerX: layout.logicalW * 0.5,
+        groundY,
+        baseRx: 84 * ART_SCALE,
+        baseRy: 16 * ART_SCALE,
+        airFactor,
+        yaw: clamp(this.motion.yaw * 0.85 + this.gaze.x * 0.03 + this.bioOut.driftYaw, -0.3, 0.3),
+        shiftX: bodyX * ART_SCALE,
+        leftFoot: leftFoot.pt,
+        rightFoot: rightFoot.pt,
+        leftLift: leftFoot.lift,
+        rightLift: rightFoot.lift,
+        footRx: 28 * ART_SCALE,
+        footRy: 9.5 * ART_SCALE,
+        tintRgb: [10, 7, 6],
+        opacity: shadowAlpha,
+      });
+    }
+
+    // 2) Primary Three.js WebGL 3D Curved ArtMesh pass on unscaled logical ctx
+    let rendered3d = false;
+    if (this.sharedRenderer && this.stage3d && poseIn) {
+      try {
         rendered3d = this.stage3d.renderBody(this.sharedRenderer, ctx, poseIn.logicalW, poseIn.logicalH);
       } catch {
         rendered3d = false;
@@ -1702,6 +1845,21 @@ export class NailongRenderer {
 
   public renderForeground(ctx: Paint, _dt: number, _now: number, layout: DaFeiYuLayout): void {
     if (!this.ensureAtlas()) return;
+    const bodyX = this.bodyShift.x + this.motion.x * 0.55;
+    for (const side of SIDES) {
+      const arm = this.arms[side];
+      if (!arm.overDesk || arm.reach <= 0.30) continue;
+      const sx = layout.logicalW * 0.5 + (arm.tip.x - ART_CENTER + bodyX) * ART_SCALE;
+      const sy = ART_TOP + (arm.tip.y + this.bodyShift.y) * ART_SCALE;
+      const press = Math.max(
+        arm.pressure,
+        arm.device === 'mouse' && this.mouseContact && (layout.mouseLeft || layout.mouseRight) ? 0.85 : 0,
+      );
+      ctx.save();
+      ctx.globalAlpha *= clamp((arm.reach - 0.30) / 0.32, 0.25, 1);
+      drawDeskHandContactShadow(ctx, sx, sy + 1, 17.5 * ART_SCALE, 10.5 * ART_SCALE, press, true, [28, 22, 18]);
+      ctx.restore();
+    }
     if (this.sharedRenderer && this.stage3d) {
       try {
         if (this.stage3d.renderForeground(this.sharedRenderer, ctx, layout.logicalW, this.resolveLogicalH(layout))) {
