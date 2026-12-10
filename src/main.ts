@@ -1397,6 +1397,7 @@ let pachinkoIdleDisposeTimer: number | null = null;
 let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
 let pachinkoLastOverlayCapture = false;
+let pachinkoLastOverlayPassthrough = false;
 let pachinkoCompanionUiHovered = false;
 let lastPachinkoMouseWheelAt = 0;
 const PACHINKO_IDLE_DISPOSE_MS = 8000;
@@ -1463,15 +1464,26 @@ function syncKeyBubblesForPachinko(): void {
 }
 
 function syncPachinkoOverlayCapture(force = false): void {
-  const want =
+  const wantCapture =
     pachinkoSnapshot.active &&
     (pachinkoPersisted.playMode === 'manual' ||
       Boolean(pachinkoController?.isModalOpen()) ||
       pachinkoCompanionUiHovered);
-  if (!force && want === pachinkoLastOverlayCapture) return;
-  pachinkoLastOverlayCapture = want;
+  const wantPassthrough = pachinkoSnapshot.active && !wantCapture;
+  if (
+    !force &&
+    wantCapture === pachinkoLastOverlayCapture &&
+    wantPassthrough === pachinkoLastOverlayPassthrough
+  ) {
+    return;
+  }
+  pachinkoLastOverlayCapture = wantCapture;
+  pachinkoLastOverlayPassthrough = wantPassthrough;
   if (isTauriRuntime) {
-    void invoke('set_overlay_capture', { active: want }).catch(() => {});
+    void invoke('set_overlay_capture', {
+      active: wantCapture,
+      passthrough: wantPassthrough,
+    }).catch(() => {});
   }
 }
 
@@ -7684,9 +7696,10 @@ async function bootstrap(): Promise<void> {
             pachinkoHudCanvasEl.width > 0 &&
             pachinkoHudCanvasEl.height > 0,
         );
-        const needTreatHitBackdrop = treatModeActive;
+        const needWin7HitBackdrop =
+          treatModeActive || (pachinkoHudVisible && pachinkoPersisted.playMode === 'manual');
         let sourceCtx: CanvasRenderingContext2D = petCtx;
-        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needTreatHitBackdrop) {
+        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needWin7HitBackdrop) {
           if (!win7CompositeCanvas) {
             win7CompositeCanvas = document.createElement('canvas');
             win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
@@ -7699,10 +7712,11 @@ async function bootstrap(): Promise<void> {
               win7CompositeCanvas.height = h;
             }
             win7CompositeCtx.clearRect(0, 0, w, h);
-            if (needTreatHitBackdrop) {
+            if (needWin7HitBackdrop) {
               // Win32 UpdateLayeredWindow passes clicks through alpha == 0 pixels.
               // Keep a visually invisible alpha (~2/255) hit-catch layer during treat feeding
-              // so squeezing next to the cat's mouth always hits ulw_hwnd on Win7.
+              // and Manual Pachinko aiming so gaps between board elements hit ulw_hwnd on Win7
+              // while Companion mode stays fully alpha-0 transparent.
               win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
               win7CompositeCtx.fillRect(0, 0, w, h);
             }

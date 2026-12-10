@@ -222,6 +222,36 @@ test('V3 typing-linked pinball: keycap launch, paw flippers, tail whip, crystal 
   // 8. Optional MCP / AI synthetic key trigger defaults true & persists false cleanly
   assert.equal(types.normalizePachinkoPersisted({}).mcpTrigger, true);
   assert.equal(types.normalizePachinkoPersisted({ mcpTrigger: false }).mcpTrigger, false);
+
+  // 9. Overflow-safe score arithmetic & locale-aware automatic unit scaling
+  assert.equal(types.formatPachinkoScore(0, 'zh-CN'), '0');
+  assert.equal(types.formatPachinkoScore(-42, 'zh-CN'), '0');
+  assert.equal(types.formatPachinkoScore(NaN, 'en-US'), '0');
+  assert.equal(types.formatPachinkoScore(9999, 'zh-CN'), '9999');
+  assert.equal(types.formatPachinkoScore(9999, 'en-US'), '9999');
+  assert.equal(types.formatPachinkoScore(10000, 'zh-CN'), '1万');
+  assert.equal(types.formatPachinkoScore(12540, 'zh-CN'), '1.25万');
+  assert.equal(types.formatPachinkoScore(123456, 'zh-CN'), '12.3万');
+  assert.equal(types.formatPachinkoScore(99_995_000, 'zh-CN'), '1亿');
+  assert.equal(types.formatPachinkoScore(128_000_000, 'zh-CN'), '1.28亿');
+  assert.equal(types.formatPachinkoScore(128_000_000, 'zh-TW'), '1.28億');
+  assert.equal(types.formatPachinkoScore(128_000_000, 'ja-JP'), '1.28億');
+  assert.equal(types.formatPachinkoScore(128_000_000, 'ko-KR'), '1.28억');
+  assert.equal(types.formatPachinkoScore(999_999_999_999, 'zh-CN'), '1兆');
+  assert.equal(types.formatPachinkoScore(10000, 'en-US'), '10K');
+  assert.equal(types.formatPachinkoScore(12540, 'en-US'), '12.5K');
+  assert.equal(types.formatPachinkoScore(999_500, 'en-US'), '1M');
+  assert.equal(types.formatPachinkoScore(1_250_000, 'en-US'), '1.25M');
+  assert.equal(types.formatPachinkoScore(999_999_999, 'en-US'), '1B');
+  assert.equal(types.formatPachinkoScore(1_500_000_000_000, 'en-US'), '1.5T');
+  assert.equal(types.formatPachinkoScore(types.MAX_PACHINKO_SCORE, 'zh-CN'), '9007兆');
+  assert.equal(types.formatPachinkoScore(types.MAX_PACHINKO_SCORE, 'en-US'), '9.01Qa');
+  assert.equal(types.formatPachinkoScore(Infinity, 'en-US'), '9.01Qa');
+  assert.equal(types.addPachinkoScore(types.MAX_PACHINKO_SCORE - 10, 50), types.MAX_PACHINKO_SCORE);
+  assert.equal(
+    types.normalizePachinkoPersisted({ highScore: 5_000_000_000, totalScore: 12_000_000_000 }).highScore,
+    5_000_000_000,
+  );
 });
 
 test('Regression guards: eligible-only relic drafts, companion idle-sleep snapshot flush & Starlight Orbit unlock sync', async () => {
@@ -270,6 +300,38 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
   assert.equal(drainEvs.some((e) => e.type === 'draft_ready'), false);
   assert.equal(sim.phase, 'aiming');
   assert.equal(sim.activeRelics.size, 3);
+
+  // 1b. Companion launches & tail-whip spawns must track per-marble flightScore and never inflate corner bonus or bestSingleBall
+  const compSim = new phys.PachinkoSimulation(() => 0.42);
+  compSim.setPlayMode('companion');
+  compSim.startNewRun('archway', 5, false);
+  assert.equal(compSim.launchFromKeycap(0.3, false, false), true);
+  // Flight 1 scores 865 pts and exits
+  compSim.marbles[0].flightScore = 865;
+  compSim.score = 865;
+  compSim.ballScore = 865;
+  compSim.bestRunBallScore = 865;
+  compSim.marbles = [];
+  // Flight 2 launches, hits nothing, and drops straight into the left corner pocket
+  assert.equal(compSim.launchFromKeycap(0.25, false, false), true);
+  assert.equal(compSim.marbles[0].flightScore, 0);
+  assert.equal(compSim.ballScore, 0);
+  compSim.marbles[0].x = compSim.width * 0.1;
+  compSim.marbles[0].y = compSim.height + 24;
+  compSim.marbles[0].vy = 220;
+  compSim.marbles[0].portalUsed = true;
+  const cornerEvs = compSim.step(1 / 60);
+  const bucketEv = cornerEvs.find((e) => e.type === 'bucket_bonus');
+  assert.ok(bucketEv, 'Expected corner pocket bonus event');
+  assert.equal(bucketEv.points, 60, 'Zero-hit companion flight must only earn flat 60-pt corner bonus, not 25% of prior flights');
+  assert.equal(compSim.bestRunBallScore, 865, 'bestSingleBall must stay at single-flight max (865), not accumulate session total');
+  // Tail-whip spawn on empty companion board also starts with flightScore=0
+  compSim.tailWhipCooldown = 0;
+  compSim.ballScore = 500;
+  compSim.triggerTailWhip(0.75);
+  assert.equal(compSim.marbles.length, 1);
+  assert.equal(compSim.marbles[0].flightScore, 0);
+  assert.equal(compSim.ballScore, 0);
 
   // 2. Companion idle-sleep must publish flushed progress before pausing rAF so later typing charges never wipe score,
   //    and crossing an orbit milestone must forward the upgraded tier to onWearStarOrbitChange + snapshot.

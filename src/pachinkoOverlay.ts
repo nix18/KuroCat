@@ -1,4 +1,4 @@
-import { t } from './i18n';
+import { getActiveLocale, t } from './i18n';
 import { PachinkoAudio } from './pachinkoAudio';
 import { PachinkoSimulation, type PachinkoSimEvent } from './pachinkoPhysics';
 import {
@@ -8,9 +8,11 @@ import {
   PACHINKO_BOARDS,
   PACHINKO_RELICS,
   PACHINKO_THEMES,
+  addPachinkoScore,
   buildPachinkoSnapshot,
   computeStarOrbitTier,
   computeUnlockedThemes,
+  formatPachinkoScore,
   resolvePaletteForTheme,
   type PachinkoBoardId,
   type PachinkoCallbacks,
@@ -111,6 +113,7 @@ export class PachinkoOverlayController {
   }
 
   private syncSimLabels(): void {
+    this.sim.setLocale(getActiveLocale());
     this.sim.setLabels({
       fever: t('pachinko.fx_fever'),
       typingFever: t('pachinko.fx_typing_fever'),
@@ -605,7 +608,7 @@ export class PachinkoOverlayController {
     this.committedCompanionPegs = this.sim.pegsHitInRun;
     this.committedCompanionClears = this.sim.boardsClearedInRun;
 
-    this.persisted.totalScore += deltaScore;
+    this.persisted.totalScore = addPachinkoScore(this.persisted.totalScore, deltaScore);
     this.persisted.totalPegsHit += deltaPegs;
     this.persisted.boardsCleared += deltaClears;
     if (this.sim.score > this.persisted.highScore) this.persisted.highScore = this.sim.score;
@@ -725,7 +728,7 @@ export class PachinkoOverlayController {
     this.committedCompanionClears = this.sim.boardsClearedInRun;
 
     this.persisted.runsPlayed += 1;
-    this.persisted.totalScore += deltaScore;
+    this.persisted.totalScore = addPachinkoScore(this.persisted.totalScore, deltaScore);
     this.persisted.totalPegsHit += deltaPegs;
     this.persisted.boardsCleared += deltaClears;
     this.lastRunWasNewRecord = this.sim.score > 0 && this.sim.score > prevHigh;
@@ -1345,7 +1348,8 @@ export class PachinkoOverlayController {
     ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#f8fafc';
-    ctx.fillText(`${this.sim.score}`, 20, 22);
+    const scoreText = formatPachinkoScore(this.sim.score, getActiveLocale());
+    ctx.fillText(scoreText, 20, 22, Math.max(40, pillW - 64));
 
     ctx.font = '600 10px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'right';
@@ -1661,6 +1665,7 @@ export class PachinkoOverlayController {
     }
     this.modalEl.appendChild(headRow);
 
+    const loc = getActiveLocale();
     const stats = document.createElement('div');
     stats.className = 'pachinko-summary-stats';
     stats.textContent = isOutFocus
@@ -1668,8 +1673,8 @@ export class PachinkoOverlayController {
           left: String(Math.max(1, 150 - this.persisted.typingProgress)),
         })
       : t('pachinko.round_over_stats', {
-          score: String(this.sim.score),
-          best: String(this.persisted.highScore),
+          score: formatPachinkoScore(this.sim.score, loc),
+          best: formatPachinkoScore(this.persisted.highScore, loc),
           combo: String(this.sim.bestRunCombo),
         });
     this.modalEl.appendChild(stats);

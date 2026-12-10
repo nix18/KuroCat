@@ -59,6 +59,7 @@ import {
   PACHINKO_STORAGE_KEY,
   PACHINKO_THEMES,
   buildPachinkoSnapshot,
+  formatPachinkoScore,
   loadPachinkoPersisted,
   normalizePachinkoPersisted,
   type PachinkoBoardId,
@@ -70,6 +71,7 @@ import { isKeyboardLayoutId, normalizeKeyboardLayout, type KeyboardLayoutId } fr
 import { normalizeObsEyeAnchor, type ObsEyeAnchor } from './obsEyeAnchor';
 import {
   applyDomTranslations,
+  getActiveLocale,
   isMacPlatform,
   isWindowsPlatform,
   localizeBreedName,
@@ -619,21 +621,25 @@ function syncPachinkoUI(): void {
       ? t('menu.tile_pachinko_active')
       : t('menu.tile_pachinko_title');
   }
+  const loc = getActiveLocale();
+  const formattedCurrent = formatPachinkoScore(pachinkoState.currentScore, loc);
+  const formattedHigh = formatPachinkoScore(pachinkoState.highScore, loc);
   if (tilePachinkoSubEl) {
     const modeShort =
       pachinkoState.playMode === 'companion' ? t('pachinko.play_companion') : t('pachinko.play_manual');
     tilePachinkoSubEl.textContent = pachinkoState.active
-      ? `${modeShort} · ${t('pachinko.tile_sub_active', { score: String(pachinkoState.currentScore) })}`
+      ? `${modeShort} · ${t('pachinko.tile_sub_active', { score: formattedCurrent })}`
       : t('pachinko.tile_sub_idle', {
-          best: String(pachinkoState.highScore),
+          best: formattedHigh,
           gold: String(pachinkoState.chargedGoldMarbles),
         });
   }
   if (pachinkoStatsBadgeEl) {
     pachinkoStatsBadgeEl.textContent =
       pachinkoState.starOrbitTier > 0
-        ? `★ ${pachinkoState.highScore} · 🪐${pachinkoState.starOrbitTier}`
-        : `★ ${pachinkoState.highScore}`;
+        ? `★ ${formattedHigh} · 🪐${pachinkoState.starOrbitTier}`
+        : `★ ${formattedHigh}`;
+    pachinkoStatsBadgeEl.title = `${pachinkoState.highScore.toLocaleString()} / ${pachinkoState.totalScore.toLocaleString()}`;
   }
   if (tabFishingLiveDotEl) {
     tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive && !pachinkoState.active);

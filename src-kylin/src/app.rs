@@ -160,6 +160,7 @@ pub struct AppState {
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
+    pub overlay_passthrough: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<Value>>,
     pub knitting_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
@@ -1682,6 +1683,7 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
             };
             let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
                 || state.overlay_capture.load(Ordering::Relaxed)
+                || state.overlay_passthrough.load(Ordering::Relaxed)
             {
                 "none"
             } else {
@@ -1843,6 +1845,7 @@ fn wait_linux_drag_end(app: &AppHandle) -> bool {
                     let ins = bubble_headroom::insets_phys(app);
                     let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
                         || state.overlay_capture.load(Ordering::Relaxed)
+                        || state.overlay_passthrough.load(Ordering::Relaxed)
                     {
                         "none"
                     } else {
@@ -1914,6 +1917,7 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
 
     if state.fishing_active.load(Ordering::Relaxed)
         || state.overlay_capture.load(Ordering::Relaxed)
+        || state.overlay_passthrough.load(Ordering::Relaxed)
     {
         if let Ok(mut g) = state.peek_edge.lock() {
             *g = "none".to_string();
@@ -2656,6 +2660,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let is_treat = state.treat_active.load(Ordering::Acquire);
                 let is_fishing = state.fishing_active.load(Ordering::Acquire);
                 let is_overlay = state.overlay_capture.load(Ordering::Acquire);
+                let is_overlay_passthrough = state.overlay_passthrough.load(Ordering::Acquire);
                 let picker_bounds = *state.tail_picker_bounds.lock().unwrap();
 
                 if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
@@ -2685,6 +2690,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let alt_pressed = input_hook::linux_hook::is_alt_pressed();
                 let alt_override = locked && alt_pressed;
                 let effective_locked = locked && !alt_override;
+                let effective_overlay_passthrough = is_overlay_passthrough && !alt_pressed;
                 let ctrl_pressed = if hover_fade_mode != "off" {
                     input_hook::linux_hook::is_ctrl_pressed()
                 } else {
@@ -2763,7 +2769,8 @@ fn start_hit_test_loop(app: AppHandle) {
                     win_log_w,
                     win_log_h,
                     full_capture: is_drag || is_treat || is_fishing || is_overlay,
-                    locked: (effective_locked || ctrl_click_through) && !(is_treat || is_fishing || is_overlay),
+                    locked: (effective_locked || effective_overlay_passthrough || ctrl_click_through)
+                        && !(is_treat || is_fishing || is_overlay),
                     layout: layout_static,
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
@@ -3690,7 +3697,14 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
                 .get("active")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let passthrough = args
+                .get("passthrough")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             state.overlay_capture.store(active, Ordering::Release);
+            state
+                .overlay_passthrough
+                .store(!active && passthrough, Ordering::Release);
             if active {
                 handover_stage::cancel(app);
             }
@@ -4197,6 +4211,7 @@ pub fn run_kylin_app() -> Result<(), String> {
         treat_active: Arc::new(AtomicBool::new(false)),
         fishing_active: Arc::new(AtomicBool::new(false)),
         overlay_capture: Arc::new(AtomicBool::new(false)),
+        overlay_passthrough: Arc::new(AtomicBool::new(false)),
         fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
         knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),

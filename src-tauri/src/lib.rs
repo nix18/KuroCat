@@ -1383,6 +1383,7 @@ pub struct AppState {
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
+    pub overlay_passthrough: Arc<AtomicBool>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
@@ -3967,8 +3968,16 @@ fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) 
 }
 
 #[tauri::command]
-fn set_overlay_capture(app: AppHandle, state: State<'_, AppState>, active: bool) {
+fn set_overlay_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active: bool,
+    passthrough: Option<bool>,
+) {
     state.overlay_capture.store(active, Ordering::Release);
+    state
+        .overlay_passthrough
+        .store(!active && passthrough.unwrap_or(false), Ordering::Release);
     if active {
         handover_stage::cancel(&app);
     } else {
@@ -5012,7 +5021,10 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
-    if state.fishing_active.load(Ordering::Relaxed) || state.overlay_capture.load(Ordering::Relaxed) {
+    if state.fishing_active.load(Ordering::Relaxed)
+        || state.overlay_capture.load(Ordering::Relaxed)
+        || state.overlay_passthrough.load(Ordering::Relaxed)
+    {
         if let Ok(mut guard) = state.peek_edge.lock() {
             *guard = "none".to_string();
         }
@@ -8663,6 +8675,7 @@ fn start_hit_test_loop(
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
     let overlay_capture = app.state::<AppState>().overlay_capture.clone();
+    let overlay_passthrough = app.state::<AppState>().overlay_passthrough.clone();
     let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
@@ -9007,6 +9020,8 @@ fn start_hit_test_loop(
                     let is_treat_l = treat_active.load(Ordering::Relaxed);
                     let is_fishing_l = fishing_active.load(Ordering::Relaxed);
                     let is_overlay_l = overlay_capture.load(Ordering::Relaxed);
+                    let effective_overlay_passthrough_l =
+                        overlay_passthrough.load(Ordering::Relaxed) && !alt_override_l;
                     let picker_l = *tail_picker_bounds.lock().unwrap();
                     let ctrl_click_through_l = should_linux_ctrl_click_through(
                         hover_fade_mode_l,
@@ -9091,7 +9106,8 @@ fn start_hit_test_loop(
                         win_log_w,
                         win_log_h,
                         full_capture: is_drag_l || is_treat_l || is_fishing_l || is_overlay_l,
-                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l || is_overlay_l),
+                        locked: (effective_locked_l || effective_overlay_passthrough_l || ctrl_click_through_l)
+                            && !(is_treat_l || is_fishing_l || is_overlay_l),
                         layout: layout_l,
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
@@ -9251,6 +9267,7 @@ fn start_hit_test_loop(
             let is_treat = treat_active.load(Ordering::Relaxed);
             let is_fishing = fishing_active.load(Ordering::Relaxed);
             let is_overlay = overlay_capture.load(Ordering::Relaxed);
+            let is_overlay_passthrough = overlay_passthrough.load(Ordering::Relaxed);
 
             // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
             // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
@@ -9526,6 +9543,7 @@ fn start_hit_test_loop(
             }
             let alt_override = input_hook::is_alt_pressed();
             let effective_locked = locked && !alt_override;
+            let effective_overlay_passthrough = is_overlay_passthrough && !alt_override;
 
             // Map window-relative (rx, ry) into exact pet-local (pet_rx, pet_ry):
             // - In 2D mode (and Win7 ULW), when the window hits a min floor larger than `base * scale`,
@@ -9584,6 +9602,7 @@ fn start_hit_test_loop(
                 || is_treat
                 || is_fishing
                 || is_overlay
+                || is_overlay_passthrough
                 || picker_bounds.is_some();
             let hover_fade_active = compute_hover_fade_active(
                 hover_fade_mode,
@@ -9609,7 +9628,7 @@ fn start_hit_test_loop(
             let _ = over_interactive;
             // While click-through is locked (and Alt is not held) or hover-peek fade is active,
             // suppress petting hover so users aren't misled by squinting eyes during pass-through.
-            let over_cat = if effective_locked || hover_fade_active {
+            let over_cat = if effective_locked || effective_overlay_passthrough || hover_fade_active {
                 false
             } else {
                 raw_over_cat
@@ -9651,6 +9670,7 @@ fn start_hit_test_loop(
                 if is_drag
                     || is_win7_ulw
                     || effective_locked
+                    || effective_overlay_passthrough
                     || hover_fade_active
                     || is_menu
                     || is_banner
@@ -9738,7 +9758,7 @@ fn start_hit_test_loop(
                 || is_overlay
             {
                 false
-            } else if effective_locked || hover_fade_active {
+            } else if effective_locked || effective_overlay_passthrough || hover_fade_active {
                 true
             } else if is_win7_ulw {
                 false
@@ -9802,6 +9822,7 @@ fn start_hit_test_loop(
                 let lbtn = input_hook::macos_hook::is_left_mouse_down();
                 if is_drag
                     || effective_locked
+                    || effective_overlay_passthrough
                     || hover_fade_active
                     || is_menu
                     || is_banner
@@ -10964,6 +10985,7 @@ pub fn run() {
             treat_active: Arc::new(AtomicBool::new(false)),
             fishing_active: Arc::new(AtomicBool::new(false)),
             overlay_capture: Arc::new(AtomicBool::new(false)),
+            overlay_passthrough: Arc::new(AtomicBool::new(false)),
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,

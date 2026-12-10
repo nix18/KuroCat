@@ -269,6 +269,107 @@ const VALID_RELICS: readonly PachinkoRelicId[] = [
   'prism_echo',
 ];
 
+export const MAX_PACHINKO_SCORE = Number.MAX_SAFE_INTEGER;
+
+export function clampPachinkoScore(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return n === Infinity ? MAX_PACHINKO_SCORE : 0;
+  }
+  if (n <= 0) return 0;
+  return Math.min(MAX_PACHINKO_SCORE, Math.floor(n));
+}
+
+export function addPachinkoScore(current: number, delta: number): number {
+  const base = clampPachinkoScore(current);
+  const inc = clampPachinkoScore(delta);
+  if (inc >= MAX_PACHINKO_SCORE - base) return MAX_PACHINKO_SCORE;
+  return base + inc;
+}
+
+interface ScoreUnitTier {
+  readonly threshold: number;
+  readonly unit: string;
+}
+
+const SI_SCORE_TIERS: readonly ScoreUnitTier[] = [
+  { threshold: 1e3, unit: 'K' },
+  { threshold: 1e6, unit: 'M' },
+  { threshold: 1e9, unit: 'B' },
+  { threshold: 1e12, unit: 'T' },
+  { threshold: 1e15, unit: 'Qa' },
+];
+
+const ZH_CN_SCORE_TIERS: readonly ScoreUnitTier[] = [
+  { threshold: 1e4, unit: '万' },
+  { threshold: 1e8, unit: '亿' },
+  { threshold: 1e12, unit: '兆' },
+];
+
+const ZH_TW_SCORE_TIERS: readonly ScoreUnitTier[] = [
+  { threshold: 1e4, unit: '萬' },
+  { threshold: 1e8, unit: '億' },
+  { threshold: 1e12, unit: '兆' },
+];
+
+const JA_SCORE_TIERS: readonly ScoreUnitTier[] = [
+  { threshold: 1e4, unit: '万' },
+  { threshold: 1e8, unit: '億' },
+  { threshold: 1e12, unit: '兆' },
+];
+
+const KO_SCORE_TIERS: readonly ScoreUnitTier[] = [
+  { threshold: 1e4, unit: '만' },
+  { threshold: 1e8, unit: '억' },
+  { threshold: 1e12, unit: '조' },
+];
+
+function resolveScoreTiers(locale?: string): readonly ScoreUnitTier[] {
+  const norm = (locale || '').trim().replace(/_/g, '-').toLowerCase();
+  if (norm.startsWith('zh')) {
+    const parts = norm.split('-');
+    const isTrad = parts.some((p) => p === 'tw' || p === 'hk' || p === 'mo' || p === 'hant');
+    return isTrad ? ZH_TW_SCORE_TIERS : ZH_CN_SCORE_TIERS;
+  }
+  if (norm.startsWith('ja')) return JA_SCORE_TIERS;
+  if (norm.startsWith('ko')) return KO_SCORE_TIERS;
+  return SI_SCORE_TIERS;
+}
+
+/**
+ * Formats large Pachinko scores into compact, HUD-safe strings with automatic unit scaling
+ * (万/亿/兆 for CJK, K/M/B/T/Qa for Latin/Cyrillic) at >= 10,000 so scores never overflow.
+ */
+export function formatPachinkoScore(raw: number, locale?: string): string {
+  const n = clampPachinkoScore(raw);
+  if (n < 10_000) return String(n);
+  const tiers = resolveScoreTiers(locale);
+  let tierIdx = 0;
+  for (let i = tiers.length - 1; i >= 0; i--) {
+    if (n >= tiers[i].threshold) {
+      tierIdx = i;
+      break;
+    }
+  }
+  const formatAt = (idx: number): { text: string; promoted: boolean } => {
+    const { threshold, unit } = tiers[idx];
+    const scaled = n / threshold;
+    const decimals = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+    const factor = decimals === 0 ? 1 : decimals === 1 ? 10 : 100;
+    const rounded = Math.round(scaled * factor) / factor;
+    if (idx + 1 < tiers.length && rounded * threshold >= tiers[idx + 1].threshold) {
+      return { text: '', promoted: true };
+    }
+    const numStr = rounded.toFixed(decimals).replace(/\.0+$|(\.\d*[1-9])0+$/, '$1');
+    return { text: `${numStr}${unit}`, promoted: false };
+  };
+  let res = formatAt(tierIdx);
+  if (res.promoted && tierIdx + 1 < tiers.length) {
+    res = formatAt(tierIdx + 1);
+  }
+  return res.text;
+}
+
 function nonNegInt(raw: unknown, fallback = 0, max = 999_999_999): number {
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) return fallback;
@@ -374,7 +475,7 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
     typeof obj.boardId === 'string' && VALID_BOARDS.indexOf(obj.boardId as PachinkoBoardId) >= 0
       ? (obj.boardId as PachinkoBoardId)
       : 'archway';
-  const totalScore = nonNegInt(obj.totalScore, 0);
+  const totalScore = clampPachinkoScore(obj.totalScore);
   const bestCombo = nonNegInt(obj.bestCombo, 0, 9999);
   const boardsCleared = nonNegInt(obj.boardsCleared, 0);
   const rawThemes = Array.isArray(obj.unlockedThemes)
@@ -407,9 +508,9 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
     playMode,
     boardId,
     themeId,
-    highScore: nonNegInt(obj.highScore, 0),
+    highScore: clampPachinkoScore(obj.highScore),
     bestCombo,
-    bestSingleBall: nonNegInt(obj.bestSingleBall, 0),
+    bestSingleBall: clampPachinkoScore(obj.bestSingleBall),
     totalScore,
     totalPegsHit: nonNegInt(obj.totalPegsHit, 0),
     runsPlayed: nonNegInt(obj.runsPlayed, 0),

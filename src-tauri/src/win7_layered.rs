@@ -137,6 +137,7 @@ fn resolve_win7_interactive(
     fishing_active: bool,
     treat_active: bool,
     overlay_capture: bool,
+    overlay_passthrough: bool,
     click_through_locked: bool,
     alt_pressed: bool,
     hover_fade: bool,
@@ -144,7 +145,7 @@ fn resolve_win7_interactive(
     if fishing_active || treat_active || overlay_capture {
         return true;
     }
-    if hover_fade && !alt_pressed {
+    if (overlay_passthrough || hover_fade) && !alt_pressed {
         return false;
     }
     !click_through_locked || alt_pressed
@@ -428,11 +429,13 @@ fn is_interactive_now() -> bool {
         let fishing_active = state.fishing_active.load(Ordering::Relaxed);
         let treat_active = state.treat_active.load(Ordering::Relaxed);
         let overlay_capture = state.overlay_capture.load(Ordering::Relaxed);
+        let overlay_passthrough = state.overlay_passthrough.load(Ordering::Relaxed);
         let locked = state.settings.lock().unwrap().click_through_locked;
         return resolve_win7_interactive(
             fishing_active,
             treat_active,
             overlay_capture,
+            overlay_passthrough,
             locked,
             crate::input_hook::is_alt_pressed(),
             hover_fade,
@@ -1390,19 +1393,22 @@ mod tests {
 
     #[test]
     fn win7_interactive_guard_prioritizes_fishing_treat_and_hover_fade() {
-        // Signature: (fishing_active, treat_active, overlay_capture, locked, alt_pressed, hover_fade)
+        // Signature: (fishing_active, treat_active, overlay_capture, overlay_passthrough, locked, alt_pressed, hover_fade)
         // Normal unlocked state -> interactive
-        assert!(resolve_win7_interactive(false, false, false, false, false, false));
+        assert!(resolve_win7_interactive(false, false, false, false, false, false, false));
         // Locked without Alt -> blocked; holding Alt -> interactive
-        assert!(!resolve_win7_interactive(false, false, false, true, false, false));
-        assert!(resolve_win7_interactive(false, false, false, true, true, false));
+        assert!(!resolve_win7_interactive(false, false, false, false, true, false, false));
+        assert!(resolve_win7_interactive(false, false, false, false, true, true, false));
+        // Companion overlay passthrough blocks clicks even when unlocked, unless Alt overrides
+        assert!(!resolve_win7_interactive(false, false, false, true, false, false, false));
+        assert!(resolve_win7_interactive(false, false, false, true, false, true, false));
         // Hover-fade active blocks clicks even when not locked (Ctrl hover-fade), unless Alt overrides
-        assert!(!resolve_win7_interactive(false, false, false, false, false, true));
-        assert!(resolve_win7_interactive(false, false, false, false, true, true));
-        // Active Fishing, Treat, or Overlay capture always remains interactive even if locked or stale hover_fade
-        assert!(resolve_win7_interactive(true, false, false, true, false, true));
-        assert!(resolve_win7_interactive(false, true, false, true, false, true));
-        assert!(resolve_win7_interactive(false, false, true, true, false, true));
+        assert!(!resolve_win7_interactive(false, false, false, false, false, false, true));
+        assert!(resolve_win7_interactive(false, false, false, false, false, true, true));
+        // Active Fishing, Treat, or Overlay capture always remains interactive even if locked, passthrough, or stale hover_fade
+        assert!(resolve_win7_interactive(true, false, false, true, true, false, true));
+        assert!(resolve_win7_interactive(false, true, false, true, true, false, true));
+        assert!(resolve_win7_interactive(false, false, true, true, true, false, true));
     }
 
     #[test]
