@@ -472,7 +472,7 @@ export class PachinkoSimulation {
       if (this.phase === 'draft' && this.draftOptions.length > 0) {
         this.chooseDraftRelic(this.draftOptions[0].spec.id);
       } else {
-        this.phase = this.marbles.length > 0 ? 'playing' : 'aiming';
+        this.phase = this.marbles.length > 0 || this.hasPendingPrismEcho() ? 'playing' : 'aiming';
       }
     }
   }
@@ -492,11 +492,11 @@ export class PachinkoSimulation {
   }
 
   setBoard(boardId: PachinkoBoardId): void {
-    if (this.marbles.length === 0) {
+    if (this.marbles.length === 0 && !this.hasPendingPrismEcho()) {
       this.pendingBoardId = null;
       this.rebuildBoard(boardId);
     } else {
-      // Mid-flight board switch applies cleanly the moment current ball finishes!
+      // Mid-flight or pending-echo board switch applies cleanly the moment current flight & echoes settle!
       this.pendingBoardId = boardId;
     }
   }

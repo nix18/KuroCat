@@ -1352,9 +1352,10 @@ function startTreatModeDesktop(flavor?: string): void {
   }
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
@@ -1746,10 +1747,10 @@ async function startPachinkoDesktop(): Promise<void> {
   pachinkoStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (fishingSnapshot.active) stopFishingDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -1770,9 +1771,8 @@ async function startPachinkoDesktop(): Promise<void> {
     privacyActive ||
     displaySleeping ||
     treatModeActive ||
-    fishingSnapshot.active ||
-    cafeModeActive ||
-    cafePendingStart ||
+    isFishingActiveOrStarting() ||
+    isCafeActiveOrStarting() ||
     tailPickerOpen ||
     tailPickerLoading
   ) {
@@ -1960,7 +1960,13 @@ let fishingPostTrimTimer: number | null = null;
 const IDLE_FISHING_DISPOSE_MS = 8000;
 let fishingPendingStart = false;
 let fishingPendingTestCatch: FishingCatchId | null = null;
+let fishingStartSeq = 0;
+let fishingStartPending = false;
 let requestFishingWindowDrag: (() => void) | null = null;
+
+function isFishingActiveOrStarting(): boolean {
+  return fishingSnapshot.active || fishingPendingStart || fishingStartPending;
+}
 
 function buildFishingCallbacks(): DesktopFishingCallbacks {
   return {
@@ -2116,6 +2122,9 @@ function disposeFishingController(): void {
 }
 
 function stopFishingDesktop(): void {
+  const wasActive = fishingSnapshot.active || Boolean(fishingController?.isActive());
+  fishingStartSeq += 1;
+  fishingStartPending = false;
   fishingPendingStart = false;
   fishingPendingTestCatch = null;
   if (fishingController?.isActive()) {
@@ -2128,10 +2137,12 @@ function stopFishingDesktop(): void {
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
   }
-  if (isTauriRuntime) {
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+  if (wasActive) {
+    if (isTauriRuntime) {
+      void invoke('set_fishing_active', { active: false }).catch(() => {});
+    }
+    syncFishingSnapshotToBackend(true);
   }
-  syncFishingSnapshotToBackend(true);
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
   scheduleFishingIdleDispose();
@@ -2225,12 +2236,14 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     void invoke('set_fishing_active', { active: false }).catch(() => {});
     return;
   }
+  const startSeq = ++fishingStartSeq;
+  fishingStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -2241,15 +2254,30 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
   }
 
+  const isStaleStart = () =>
+    startSeq !== fishingStartSeq ||
+    privacyActive ||
+    treatModeActive ||
+    isPachinkoActiveOrStarting() ||
+    isCafeActiveOrStarting() ||
+    tailPickerOpen ||
+    tailPickerLoading;
+
   const use3d = wants3DNow();
   if (use3d) {
     if (!engine3d || !active3d) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
       fishingPendingStart = true;
       fishingPendingTestCatch = testCatchId ?? null;
       activateRenderEngine();
       return;
     }
     const ctrl = await ensureFishingController3D();
+    if (startSeq === fishingStartSeq) fishingStartPending = false;
+    if (isStaleStart()) {
+      if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+      return;
+    }
     if (!ctrl || !engine3d || !active3d) {
       void invoke('set_fishing_active', { active: false }).catch(() => {});
       return;
@@ -2291,7 +2319,13 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   if (active3d || !engine) {
     activateRenderEngine();
     const loaded = await ensureEngine2D();
+    if (isStaleStart()) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
+      if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+      return;
+    }
     if (!loaded || wants3DNow()) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
       void invoke('set_fishing_active', { active: false }).catch(() => {});
       return;
     }
@@ -2301,6 +2335,11 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     loaded.start();
   }
   const ctrl2d = await ensureFishingController2D();
+  if (startSeq === fishingStartSeq) fishingStartPending = false;
+  if (isStaleStart()) {
+    if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+    return;
+  }
   if (!ctrl2d || !engine || active3d) {
     void invoke('set_fishing_active', { active: false }).catch(() => {});
     return;
@@ -2456,6 +2495,12 @@ let cafeController: DesktopCafeController | null = null;
 let cafeControllerEngine: KuroCatEngine3D | null = null;
 let cafeLoadingPromise: Promise<DesktopCafeController | null> | null = null;
 let cafePendingStart = false;
+let cafeStartSeq = 0;
+let cafeStartPending = false;
+
+function isCafeActiveOrStarting(): boolean {
+  return cafeModeActive || cafePendingStart || cafeStartPending;
+}
 
 function broadcastCafeState(): void {
   try {
@@ -2493,6 +2538,8 @@ function disposeCafeController(): void {
 
 function stopCafeDesktop(): void {
   const wasActive = cafeModeActive || Boolean(cafeController?.isActive());
+  cafeStartSeq += 1;
+  cafeStartPending = false;
   cafePendingStart = false;
   if (cafeController?.isActive()) {
     cafeController.stop();
@@ -2562,11 +2609,13 @@ async function startCafeDesktop(): Promise<void> {
   ) {
     return;
   }
+  const startSeq = ++cafeStartSeq;
+  cafeStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (fishingSnapshot.active) stopFishingDesktop();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (
     currentPeekEdge !== 'none' ||
@@ -2579,12 +2628,26 @@ async function startCafeDesktop(): Promise<void> {
   }
 
   if (!engine3d || !active3d) {
+    if (startSeq === cafeStartSeq) cafeStartPending = false;
     cafePendingStart = true;
     activateRenderEngine();
     return;
   }
 
   const ctrl = await ensureCafeController();
+  if (startSeq === cafeStartSeq) cafeStartPending = false;
+  if (
+    startSeq !== cafeStartSeq ||
+    privacyActive ||
+    treatModeActive ||
+    isFishingActiveOrStarting() ||
+    isPachinkoActiveOrStarting() ||
+    tailPickerOpen ||
+    tailPickerLoading
+  ) {
+    cafePendingStart = false;
+    return;
+  }
   if (!ctrl || !engine3d || !active3d) {
     cafePendingStart = false;
     return;
@@ -4512,23 +4575,36 @@ function openContextMenu(clientX: number, clientY: number): void {
   });
 }
 
+let tailPickerStartSeq = 0;
+
 async function openTailPicker(): Promise<void> {
   if (tailPickerOpen || tailPickerLoading) return;
+  const startSeq = ++tailPickerStartSeq;
   if (treatModeActive) {
     cleanupTreatModeDesktop(true);
   }
-  if (fishingSnapshot.active) {
+  if (isFishingActiveOrStarting()) {
     stopFishingDesktop();
   }
   if (isPachinkoActiveOrStarting()) {
     stopPachinkoDesktop();
   }
-  if (cafeModeActive) {
+  if (isCafeActiveOrStarting()) {
     stopCafeDesktop();
   }
   tailPickerLoading = true;
   try {
     settings = await invoke<AppSettings>('get_settings');
+    if (
+      startSeq !== tailPickerStartSeq ||
+      privacyActive ||
+      treatModeActive ||
+      isFishingActiveOrStarting() ||
+      isPachinkoActiveOrStarting() ||
+      isCafeActiveOrStarting()
+    ) {
+      return;
+    }
     tailPickerSelection = new Set(settings.tailKeyIds ?? DEFAULT_TAIL_KEY_IDS);
     tailPickerStatusOverride = null;
     tailPickerOpen = true;
@@ -4536,6 +4612,19 @@ async function openTailPicker(): Promise<void> {
     syncSantaHatBubbleUI();
     tailPickerBarEl.classList.remove('hidden');
     await ensureEngine2D();
+    if (
+      startSeq !== tailPickerStartSeq ||
+      !tailPickerOpen ||
+      privacyActive ||
+      treatModeActive ||
+      isFishingActiveOrStarting() ||
+      isPachinkoActiveOrStarting() ||
+      isCafeActiveOrStarting()
+    ) {
+      tailPickerOpen = false;
+      tailPickerBarEl.classList.add('hidden');
+      return;
+    }
     syncMenuUI();
     requestAnimationFrame(() => syncWin7OverlayFn?.(true));
   } catch (error) {
@@ -4546,6 +4635,7 @@ async function openTailPicker(): Promise<void> {
 }
 
 function closeTailPicker(): void {
+  tailPickerStartSeq += 1;
   if (!tailPickerOpen || tailPickerSaving) return;
   tailPickerOpen = false;
   tailPickerStatusOverride = null;
@@ -6214,11 +6304,17 @@ async function bootstrap(): Promise<void> {
       if (treatModeActive) {
         cleanupTreatModeDesktop(true);
       }
+      if (!fishingSnapshot.active && (fishingPendingStart || fishingStartPending)) {
+        stopFishingDesktop();
+      }
       if (isPachinkoActiveOrStarting()) {
         stopPachinkoDesktop();
       }
-      if (cafeModeActive) {
+      if (isCafeActiveOrStarting()) {
         stopCafeDesktop();
+      }
+      if (tailPickerLoading) {
+        closeTailPicker();
       }
     }
     engine?.setPrivacyMode(privacyActive);
@@ -6234,16 +6330,16 @@ async function bootstrap(): Promise<void> {
     if (treatModeActive) {
       cleanupTreatModeDesktop(true);
     }
-    if (fishingSnapshot.active) {
+    if (isFishingActiveOrStarting()) {
       stopFishingDesktop();
     }
     if (isPachinkoActiveOrStarting()) {
       stopPachinkoDesktop();
     }
-    if (cafeModeActive) {
+    if (isCafeActiveOrStarting()) {
       stopCafeDesktop();
     }
-    if (tailPickerOpen) {
+    if (tailPickerOpen || tailPickerLoading) {
       closeTailPicker();
     }
     if (menuEl && !menuEl.classList.contains('hidden')) {

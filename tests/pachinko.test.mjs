@@ -822,6 +822,49 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     assert.equal(compEchoSnap.bestSingleBall, 165, 'persisted bestSingleBall must include post-drain Prism Echo');
     compEchoCtrl.dispose();
 
+    // Regression: switching boards after the last marble drains while Prism Echo is pending defers rebuild until echo settles.
+    let boardSwitchSnap = types.normalizePachinkoPersisted({ playMode: 'companion', ruleMode: 'casual', boardId: 'archway' });
+    const boardSwitchCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), boardSwitchSnap, {
+      onSnapshotChange(snap) {
+        boardSwitchSnap = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    boardSwitchCtrl.start();
+    boardSwitchCtrl.sim.activeRelics.set('prism_echo', 1);
+    assert.equal(boardSwitchCtrl.sim.launchFromKeycap(0.5, false, false), true);
+    const bsMarble = boardSwitchCtrl.sim.marbles[0];
+    boardSwitchCtrl.sim.addRunScore(185, bsMarble);
+    const bsPeg = boardSwitchCtrl.sim.pegs.find((p) => p.kind === 'normal');
+    bsPeg.hit = true;
+    bsPeg.echoTimer = 0.2;
+    bsPeg.echoOwnerId = bsMarble.id;
+    bsMarble.y = boardSwitchCtrl.sim.height + 50;
+    boardSwitchCtrl.sim.step(0.05);
+    assert.equal(boardSwitchCtrl.sim.marbles.length, 0);
+    assert.equal(boardSwitchCtrl.sim.hasPendingPrismEcho(), true);
+    boardSwitchCtrl.setBoard('cascade');
+    assert.equal(boardSwitchCtrl.sim.boardId, 'archway', 'board switch must wait for pending Prism Echo');
+    assert.equal(boardSwitchCtrl.sim.pendingBoardId, 'cascade');
+    for (let i = 0; i < 6 && boardSwitchCtrl.sim.hasPendingPrismEcho(); i++) {
+      boardSwitchCtrl.sim.step(0.05);
+    }
+    boardSwitchCtrl.sim.step(0.05);
+    assert.equal(boardSwitchCtrl.sim.boardId, 'cascade', 'deferred board switch must apply once Prism Echo settles');
+    assert.equal(boardSwitchCtrl.sim.score, 210, 'board switch during pending echo must preserve 185 + 25 = 210 pts');
+    assert.equal(boardSwitchCtrl.sim.bestRunBallScore, 210, 'board switch during pending echo must preserve best-ball 210');
+    boardSwitchCtrl.stop();
+    assert.equal(boardSwitchSnap.totalScore, 210);
+    assert.equal(boardSwitchSnap.bestSingleBall, 210);
+    boardSwitchCtrl.dispose();
+
     ctrl.dispose();
   } finally {
     globalThis.window = prevWindow;
