@@ -1384,6 +1384,7 @@ pub struct AppState {
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
     pub overlay_passthrough: Arc<AtomicBool>,
+    pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
@@ -3973,11 +3974,30 @@ fn set_overlay_capture(
     state: State<'_, AppState>,
     active: bool,
     passthrough: Option<bool>,
+    control_rects: Option<Vec<[f64; 4]>>,
 ) {
+    let want_passthrough = !active && passthrough.unwrap_or(false);
     state.overlay_capture.store(active, Ordering::Release);
     state
         .overlay_passthrough
-        .store(!active && passthrough.unwrap_or(false), Ordering::Release);
+        .store(want_passthrough, Ordering::Release);
+    if let Ok(mut guard) = state.overlay_control_rects.lock() {
+        if !active && !want_passthrough {
+            guard.clear();
+        } else if let Some(raw_rects) = control_rects {
+            guard.clear();
+            for r in raw_rects.into_iter().take(8) {
+                if r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0 {
+                    guard.push((
+                        r[0].floor() as i32,
+                        r[1].floor() as i32,
+                        r[2].ceil() as i32,
+                        r[3].ceil() as i32,
+                    ));
+                }
+            }
+        }
+    }
     if active {
         handover_stage::cancel(&app);
     } else {
@@ -8676,6 +8696,8 @@ fn start_hit_test_loop(
     let fishing_active = app.state::<AppState>().fishing_active.clone();
     let overlay_capture = app.state::<AppState>().overlay_capture.clone();
     let overlay_passthrough = app.state::<AppState>().overlay_passthrough.clone();
+    #[cfg(target_os = "linux")]
+    let overlay_control_rects_state = app.state::<AppState>().overlay_control_rects.clone();
     let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
@@ -9102,6 +9124,15 @@ fn start_hit_test_loop(
                             )),
                         ]
                     });
+                    let overlay_control_rects =
+                        if effective_overlay_passthrough_l && !effective_locked_l {
+                            overlay_control_rects_state
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                     let spec = linux_webview::LinuxInputRegionSpec {
                         win_log_w,
                         win_log_h,
@@ -9121,6 +9152,7 @@ fn start_hit_test_loop(
                         right_offset_log,
                         is_2d_stage: is_2d_stage_l,
                         picker_rects,
+                        overlay_control_rects,
                     };
                     if last_linux_region_spec.as_ref() != Some(&spec) {
                         let shape = linux_webview::build_linux_input_region_shape(&spec);
@@ -10986,6 +11018,7 @@ pub fn run() {
             fishing_active: Arc::new(AtomicBool::new(false)),
             overlay_capture: Arc::new(AtomicBool::new(false)),
             overlay_passthrough: Arc::new(AtomicBool::new(false)),
+            overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
             paused_guard,

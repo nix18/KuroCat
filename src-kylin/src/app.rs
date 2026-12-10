@@ -161,6 +161,7 @@ pub struct AppState {
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
     pub overlay_passthrough: Arc<AtomicBool>,
+    pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<Value>>,
     pub knitting_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
@@ -2765,6 +2766,16 @@ fn start_hit_test_loop(app: AppHandle) {
                     ]
                 });
 
+                let overlay_control_rects =
+                    if effective_overlay_passthrough && !effective_locked {
+                        state
+                            .overlay_control_rects
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 let spec = LinuxInputRegionSpec {
                     win_log_w,
                     win_log_h,
@@ -2785,6 +2796,7 @@ fn start_hit_test_loop(app: AppHandle) {
                     right_offset_log,
                     is_2d_stage,
                     picker_rects,
+                    overlay_control_rects,
                 };
                 if last_region_spec.as_ref() != Some(&spec) {
                     let shape = build_linux_input_region_shape(&spec);
@@ -3701,10 +3713,48 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
                 .get("passthrough")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let want_passthrough = !active && passthrough;
             state.overlay_capture.store(active, Ordering::Release);
             state
                 .overlay_passthrough
-                .store(!active && passthrough, Ordering::Release);
+                .store(want_passthrough, Ordering::Release);
+            if let Ok(mut guard) = state.overlay_control_rects.lock() {
+                if !active && !want_passthrough {
+                    guard.clear();
+                } else if let Some(arr) = args
+                    .get("controlRects")
+                    .or_else(|| args.get("control_rects"))
+                    .and_then(|v| v.as_array())
+                {
+                    guard.clear();
+                    for item in arr.iter().take(8) {
+                        if let Some(nums) = item.as_array() {
+                            if nums.len() == 4 {
+                                let x = nums[0].as_f64();
+                                let y = nums[1].as_f64();
+                                let w = nums[2].as_f64();
+                                let h = nums[3].as_f64();
+                                if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+                                    if x.is_finite()
+                                        && y.is_finite()
+                                        && w.is_finite()
+                                        && h.is_finite()
+                                        && w > 0.0
+                                        && h > 0.0
+                                    {
+                                        guard.push((
+                                            x.floor() as i32,
+                                            y.floor() as i32,
+                                            w.ceil() as i32,
+                                            h.ceil() as i32,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if active {
                 handover_stage::cancel(app);
             }
@@ -4212,6 +4262,7 @@ pub fn run_kylin_app() -> Result<(), String> {
         fishing_active: Arc::new(AtomicBool::new(false)),
         overlay_capture: Arc::new(AtomicBool::new(false)),
         overlay_passthrough: Arc::new(AtomicBool::new(false)),
+        overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
         fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
         knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),

@@ -1398,6 +1398,7 @@ let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
 let pachinkoLastOverlayCapture = false;
 let pachinkoLastOverlayPassthrough = false;
+let pachinkoLastControlRectsKey = '';
 let pachinkoCompanionUiHovered = false;
 let lastPachinkoMouseWheelAt = 0;
 const PACHINKO_IDLE_DISPOSE_MS = 8000;
@@ -1463,6 +1464,24 @@ function syncKeyBubblesForPachinko(): void {
   if (engine3d) engine3d.showKeyBubbles = show;
 }
 
+function collectPachinkoControlRects(): Array<[number, number, number, number]> {
+  if (!pachinkoSnapshot.active) return [];
+  const rects: Array<[number, number, number, number]> = [];
+  for (const el of [pachinkoTopBarEl, pachinkoModalEl]) {
+    if (!el || el.classList.contains('hidden')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      rects.push([
+        Math.max(0, Math.floor(r.left - 4)),
+        Math.max(0, Math.floor(r.top - 4)),
+        Math.ceil(r.width + 8),
+        Math.ceil(r.height + 8),
+      ]);
+    }
+  }
+  return rects;
+}
+
 function syncPachinkoOverlayCapture(force = false): void {
   const wantCapture =
     pachinkoSnapshot.active &&
@@ -1470,19 +1489,24 @@ function syncPachinkoOverlayCapture(force = false): void {
       Boolean(pachinkoController?.isModalOpen()) ||
       pachinkoCompanionUiHovered);
   const wantPassthrough = pachinkoSnapshot.active && !wantCapture;
+  const controlRects = collectPachinkoControlRects();
+  const rectsKey = controlRects.map((r) => r.join(',')).join(';');
   if (
     !force &&
     wantCapture === pachinkoLastOverlayCapture &&
-    wantPassthrough === pachinkoLastOverlayPassthrough
+    wantPassthrough === pachinkoLastOverlayPassthrough &&
+    rectsKey === pachinkoLastControlRectsKey
   ) {
     return;
   }
   pachinkoLastOverlayCapture = wantCapture;
   pachinkoLastOverlayPassthrough = wantPassthrough;
+  pachinkoLastControlRectsKey = rectsKey;
   if (isTauriRuntime) {
     void invoke('set_overlay_capture', {
       active: wantCapture,
       passthrough: wantPassthrough,
+      controlRects,
     }).catch(() => {});
   }
 }
@@ -1551,6 +1575,8 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
               }
               if (prevPlayMode !== pachinkoPersisted.playMode) {
                 syncPachinkoOverlayCapture();
+              } else if (pachinkoSnapshot.active) {
+                requestAnimationFrame(() => syncPachinkoOverlayCapture());
               }
               broadcastPachinkoSnapshot(true);
             },
@@ -1600,11 +1626,17 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
               pachinkoCompanionUiHovered = false;
               syncStarOrbitToEngines();
               syncPachinkoOverlayCapture(true);
-              requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+              requestAnimationFrame(() => {
+                syncPachinkoOverlayCapture();
+                syncWin7OverlayFn?.(false);
+              });
             },
             onModalStateChange() {
               syncPachinkoOverlayCapture();
-              requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+              requestAnimationFrame(() => {
+                syncPachinkoOverlayCapture();
+                syncWin7OverlayFn?.(false);
+              });
             },
             onWearStarOrbitChange(wear, tier) {
               const nextTier =
@@ -1706,7 +1738,10 @@ async function startPachinkoDesktop(): Promise<void> {
   syncKeyBubblesForPachinko();
   syncPachinkoOverlayCapture(true);
   broadcastPachinkoSnapshot(true);
-  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+  requestAnimationFrame(() => {
+    syncPachinkoOverlayCapture();
+    syncWin7OverlayFn?.(false);
+  });
 }
 
 function stopPachinkoDesktop(): void {
@@ -3998,6 +4033,9 @@ function syncMenuUI(): void {
   pachinkoController?.refreshLocale();
   pachinkoController?.refreshCharacterTheme();
   syncStarOrbitToEngines();
+  if (pachinkoSnapshot.active) {
+    requestAnimationFrame(() => syncPachinkoOverlayCapture());
+  }
 
   if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
     setHoverFadeState(false, true);
@@ -5637,7 +5675,10 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener('resize', () => {
     if (tailPickerOpen) syncTailPickerBounds();
-    if (pachinkoSnapshot.active) pachinkoController?.resize();
+    if (pachinkoSnapshot.active) {
+      pachinkoController?.resize();
+      requestAnimationFrame(() => syncPachinkoOverlayCapture());
+    }
   });
   tailPickerBarEl.addEventListener('animationend', () => {
     if (!tailPickerOpen) return;

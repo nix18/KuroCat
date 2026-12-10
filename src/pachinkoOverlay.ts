@@ -162,6 +162,9 @@ export class PachinkoOverlayController {
 
   applyPersistedState(next: PachinkoPersistedState): void {
     const prevPlayMode = this.persisted.playMode;
+    const prevFocusMarbles = this.persisted.focusMarbles;
+    const prevTypingProgress = this.persisted.typingProgress;
+    const prevRuleMode = this.persisted.ruleMode;
     this.persisted = {
       ...next,
       discoveredRelics: next.discoveredRelics.slice(),
@@ -174,6 +177,13 @@ export class PachinkoOverlayController {
       }
       if (prevPlayMode !== this.persisted.playMode) {
         this.syncCanvasInteractionMode();
+        this.syncModalUI();
+      } else if (
+        this.sim.phase === 'round_over' &&
+        (prevFocusMarbles !== this.persisted.focusMarbles ||
+          prevTypingProgress !== this.persisted.typingProgress ||
+          prevRuleMode !== this.persisted.ruleMode)
+      ) {
         this.syncModalUI();
       }
       this.renderToolbar();
@@ -464,6 +474,9 @@ export class PachinkoOverlayController {
   }
 
   private beginFreshRun(): void {
+    if (this.active && this.sim.phase !== 'round_over') {
+      this.flushCompanionProgress();
+    }
     this.lastRunWasNewRecord = false;
     this.lastRunNewlyUnlockedThemes = [];
     this.committedCompanionScore = 0;
@@ -1593,7 +1606,7 @@ export class PachinkoOverlayController {
       : this.sim.phase === 'draft'
         ? `draft:${this.sim.draftOptions.map((o) => `${o.spec.id}${o.nextLevel}`).join(',')}`
         : this.sim.phase === 'round_over'
-          ? `over:${this.sim.score}:${this.sim.marblesLeft}:${this.persisted.ruleMode}:${this.lastRunWasNewRecord ? 1 : 0}:${this.lastRunNewlyUnlockedThemes.join(',')}`
+          ? `over:${this.sim.score}:${this.sim.marblesLeft}:${this.persisted.ruleMode}:${this.persisted.focusMarbles > 0 ? 1 : 0}:${this.persisted.typingProgress}:${this.lastRunWasNewRecord ? 1 : 0}:${this.lastRunNewlyUnlockedThemes.join(',')}`
           : 'none';
     if (key === this.lastModalKey) return;
     this.lastModalKey = key;

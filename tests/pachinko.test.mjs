@@ -547,6 +547,72 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     );
     assert.equal(boltSim.bestRunBallScore, boltSim.score);
 
+    // 6. Restarting a live Companion run before the 1.5s idle flush must still persist earned score & pegs
+    const restartHost = types.normalizePachinkoPersisted({ playMode: 'companion', totalScore: 0, totalPegsHit: 0 });
+    let restartLatest = restartHost;
+    const restartCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), restartHost, {
+      onSnapshotChange(snap) {
+        restartLatest = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    restartCtrl.start();
+    restartCtrl.sim.score = 100;
+    restartCtrl.sim.pegsHitInRun = 1;
+    restartCtrl.beginFreshRun();
+    restartCtrl.emitSnapshot();
+    restartCtrl.stop();
+    assert.equal(restartLatest.totalScore, 100, 'Restarting before idle flush must preserve earned score');
+    assert.equal(restartLatest.totalPegsHit, 1, 'Restarting before idle flush must preserve earned peg hits');
+    restartCtrl.dispose();
+
+    // 7. Replenishing Focus balance via applyPersistedState while showing empty-Focus modal must switch primary CTA from Switch-to-Casual to Play-Again
+    const createdBtns = [];
+    const origCreateEl = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      el._listeners = {};
+      el.addEventListener = (ev, fn) => {
+        el._listeners[ev] = fn;
+      };
+      if (tag === 'button') createdBtns.push(el);
+      return el;
+    };
+    const refillHost = types.normalizePachinkoPersisted({ playMode: 'manual', ruleMode: 'focus', focusMarbles: 0 });
+    let refillLatest = refillHost;
+    const refillCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), refillHost, {
+      onSnapshotChange(snap) {
+        refillLatest = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    refillCtrl.start();
+    assert.equal(refillCtrl.sim.phase, 'round_over');
+    createdBtns.length = 0;
+    refillCtrl.applyPersistedState(types.normalizePachinkoPersisted({ ...refillHost, focusMarbles: 1 }));
+    const playAgainBtn = createdBtns.find((b) => b.className === 'pachinko-primary-btn');
+    assert.ok(playAgainBtn, 'Replenishing focusMarbles from 0 -> 1 must re-render primary modal button');
+    playAgainBtn._listeners.click({ stopPropagation() {} });
+    assert.equal(refillLatest.ruleMode, 'focus', 'Clicking refreshed primary button must stay in Focus mode, not switch to Casual');
+    assert.equal(refillCtrl.sim.phase, 'aiming', 'Clicking refreshed primary button must start a fresh Focus run');
+    assert.equal(refillCtrl.sim.marblesLeft, 1);
+    refillCtrl.dispose();
+    globalThis.document.createElement = origCreateEl;
+
     ctrl.dispose();
   } finally {
     globalThis.window = prevWindow;

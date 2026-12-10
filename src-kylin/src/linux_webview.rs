@@ -17,6 +17,7 @@ pub(crate) struct LinuxInputRegionSpec {
     pub right_offset_log: i32,
     pub is_2d_stage: bool,
     pub picker_rects: Option<[(i32, i32, i32, i32); 3]>,
+    pub overlay_control_rects: Vec<(i32, i32, i32, i32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +97,26 @@ fn push_oval_scanline_bands(
     }
 }
 
+fn push_clamped_logical_rect(
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    win_w: i32,
+    win_h: i32,
+) {
+    if w > 0 && h > 0 {
+        let cx0 = x.clamp(0, win_w);
+        let cy0 = y.clamp(0, win_h);
+        let cx1 = (x + w).clamp(cx0, win_w);
+        let cy1 = (y + h).clamp(cy0, win_h);
+        if cx1 > cx0 && cy1 > cy0 {
+            rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
+        }
+    }
+}
+
 pub(crate) fn build_linux_input_region_shape(
     spec: &LinuxInputRegionSpec,
 ) -> LinuxInputRegionShape {
@@ -103,6 +124,7 @@ pub(crate) fn build_linux_input_region_shape(
         return LinuxInputRegionShape::FullWindow;
     }
     if spec.locked {
+        let mut locked_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
         if spec.headroom_banner_open {
             let top_off = spec.top_offset_log.clamp(0, (spec.win_log_h - 1).max(0));
             let stage_h = (spec.win_log_h - top_off).max(1);
@@ -113,9 +135,16 @@ pub(crate) fn build_linux_input_region_shape(
             )
             .ceil() as i32)
                 .clamp(1, spec.win_log_h);
-            return LinuxInputRegionShape::Rects(vec![(0, 0, spec.win_log_w, top_h)]);
+            locked_rects.push((0, 0, spec.win_log_w, top_h));
         }
-        return LinuxInputRegionShape::Empty;
+        for &(x, y, w, h) in &spec.overlay_control_rects {
+            push_clamped_logical_rect(&mut locked_rects, x, y, w, h, spec.win_log_w, spec.win_log_h);
+        }
+        return if locked_rects.is_empty() {
+            LinuxInputRegionShape::Empty
+        } else {
+            LinuxInputRegionShape::Rects(locked_rects)
+        };
     }
 
     let mut rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(18);
@@ -240,16 +269,11 @@ pub(crate) fn build_linux_input_region_shape(
 
     if let Some(picker_rects) = spec.picker_rects {
         for &(x, y, w, h) in &picker_rects {
-            if w > 0 && h > 0 {
-                let cx0 = x.clamp(0, win_w);
-                let cy0 = y.clamp(0, win_h);
-                let cx1 = (x + w).clamp(cx0, win_w);
-                let cy1 = (y + h).clamp(cy0, win_h);
-                if cx1 > cx0 && cy1 > cy0 {
-                    rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
-                }
-            }
+            push_clamped_logical_rect(&mut rects, x, y, w, h, win_w, win_h);
         }
+    }
+    for &(x, y, w, h) in &spec.overlay_control_rects {
+        push_clamped_logical_rect(&mut rects, x, y, w, h, win_w, win_h);
     }
 
     if rects.is_empty() {
@@ -280,6 +304,7 @@ mod tests {
             right_offset_log: 0,
             is_2d_stage: false,
             picker_rects: None,
+            overlay_control_rects: Vec::new(),
         }
     }
 
