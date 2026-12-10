@@ -259,6 +259,7 @@ export class PachinkoOverlayController {
   stop(): void {
     if (!this.active) return;
     if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
       this.flushCompanionProgress();
     }
     this.active = false;
@@ -285,9 +286,12 @@ export class PachinkoOverlayController {
   onDisplaySleep(sleeping: boolean): void {
     this.sleeping = sleeping;
     if (sleeping) {
-      if (this.active && this.persisted.playMode === 'companion' && this.flushCompanionProgress()) {
-        this.renderToolbar();
-        this.emitSnapshot();
+      if (this.active && this.persisted.playMode === 'companion') {
+        this.sim.settlePendingEchoes();
+        if (this.flushCompanionProgress()) {
+          this.renderToolbar();
+          this.emitSnapshot();
+        }
       }
       this.stopLoop();
       this.audio.dispose();
@@ -323,6 +327,7 @@ export class PachinkoOverlayController {
   setPlayMode(mode: PachinkoPlayMode): void {
     if (this.persisted.playMode === mode) return;
     if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
       this.flushCompanionProgress();
     }
     this.persisted.playMode = mode;
@@ -475,6 +480,7 @@ export class PachinkoOverlayController {
 
   private beginFreshRun(): void {
     if (this.active && this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
       this.flushCompanionProgress();
     }
     this.lastRunWasNewRecord = false;
@@ -499,6 +505,7 @@ export class PachinkoOverlayController {
   private tryLaunch(): void {
     if (!this.active || this.persisted.playMode !== 'manual' || this.sim.phase !== 'aiming') return;
     if (this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles <= 0) {
+      this.sim.settlePendingEchoes();
       const hadRunActivity =
         this.sim.ballsFiredInRun > 0 ||
         this.sim.score > 0 ||

@@ -164,6 +164,7 @@ pub struct AppState {
     pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<Value>>,
     pub knitting_snapshot: Mutex<Option<Value>>,
+    pub pachinko_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
@@ -3790,6 +3791,20 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             let snap = guard.clone();
             IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
         }
+        "sync_pachinko_state" => {
+            let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
+            let canonical = crate::progress::save_pachinko_state(&snapshot).unwrap_or(snapshot);
+            *state.pachinko_snapshot.lock().unwrap() = Some(canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
+        }
+        "get_pachinko_state" => {
+            let mut guard = state.pachinko_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_pachinko_state();
+            }
+            let snap = guard.clone();
+            IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
         "pachinko_command_from_menu" => {
             let cmd_val = args.get("cmd").cloned().unwrap_or(Value::Null);
             let action = cmd_val.get("action").and_then(|v| v.as_str());
@@ -4265,6 +4280,7 @@ pub fn run_kylin_app() -> Result<(), String> {
         overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
         fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
         knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
+        pachinko_snapshot: Mutex::new(crate::progress::load_pachinko_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),
         paused_guard: paused_arc.clone(),
         peek_edge: Arc::new(Mutex::new("none".to_string())),

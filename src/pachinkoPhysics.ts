@@ -938,10 +938,45 @@ export class PachinkoSimulation {
     };
   }
 
+  /** True when at least one peg still has an active delayed Prism Echo waiting to fire. */
+  hasPendingPrismEcho(): boolean {
+    for (let i = 0; i < this.pegs.length; i++) {
+      if (this.pegs[i].echoTimer > 0) return true;
+    }
+    return false;
+  }
+
+  private triggerPrismEcho(peg: PachinkoPeg): void {
+    peg.echoTimer = 0;
+    const echoLv = this.getRelicLevel('prism_echo');
+    const owner =
+      peg.echoOwnerId !== undefined
+        ? this.marbles.find((m) => m.id === peg.echoOwnerId) ?? null
+        : null;
+    peg.echoOwnerId = undefined;
+    if (echoLv <= 0) return;
+    const pts = this.addRunScore(25 * echoLv * this.getComboMultiplier(), owner);
+    this.combo += 1;
+    if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
+    this.addFloatingText(peg.x, peg.y - 12, `💎 +${formatPachinkoScore(pts, this.locale)}`, '#93c5fd', 0.9);
+    this.addShockwave(peg.x, peg.y, 24, '#60a5fa');
+  }
+
+  /** Immediately settles any pending Prism Echoes so abrupt run exits/resets never drop earned points. */
+  settlePendingEchoes(): void {
+    for (let i = 0; i < this.pegs.length; i++) {
+      const peg = this.pegs[i];
+      if (peg.echoTimer > 0) {
+        this.triggerPrismEcho(peg);
+      }
+    }
+  }
+
   /** True when zero animations/marbles/FX are active (enables true 0-FPS companion idle sleep). */
   isVisuallyIdle(): boolean {
     return (
       this.marbles.length === 0 &&
+      !this.hasPendingPrismEcho() &&
       this.particles.length === 0 &&
       this.floatingTexts.length === 0 &&
       this.lightningArcs.length === 0 &&
@@ -1348,20 +1383,10 @@ export class PachinkoSimulation {
       }
       if (peg.flash > 0) peg.flash = Math.max(0, peg.flash - dt * 3.4);
       if (peg.hit) peg.hitAge += dt;
-      if (peg.echoTimer > 0) {
+      if (this.phase !== 'round_over' && peg.echoTimer > 0) {
         peg.echoTimer -= dt;
         if (peg.echoTimer <= 0) {
-          const echoLv = this.getRelicLevel('prism_echo');
-          const owner =
-            peg.echoOwnerId !== undefined
-              ? this.marbles.find((m) => m.id === peg.echoOwnerId) ?? null
-              : null;
-          peg.echoOwnerId = undefined;
-          const pts = this.addRunScore(25 * echoLv * this.getComboMultiplier(), owner);
-          this.combo += 1;
-          if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
-          this.addFloatingText(peg.x, peg.y - 12, `💎 +${formatPachinkoScore(pts, this.locale)}`, '#93c5fd', 0.9);
-          this.addShockwave(peg.x, peg.y, 24, '#60a5fa');
+          this.triggerPrismEcho(peg);
         }
       }
     }
@@ -1729,6 +1754,9 @@ export class PachinkoSimulation {
     }
 
     if (this.marbles.length === 0) {
+      if (this.hasPendingPrismEcho()) {
+        return events;
+      }
       if (this.playMode === 'manual' && this.ballScore > this.bestRunBallScore) {
         this.bestRunBallScore = this.ballScore;
       }

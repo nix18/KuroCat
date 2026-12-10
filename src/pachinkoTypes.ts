@@ -531,6 +531,128 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
   };
 }
 
+export function hasPachinkoProgress(state: PachinkoPersistedState): boolean {
+  if (
+    state.totalScore > 0 ||
+    state.highScore > 0 ||
+    state.bestCombo > 0 ||
+    state.bestSingleBall > 0 ||
+    state.totalPegsHit > 0 ||
+    state.runsPlayed > 0 ||
+    state.boardsCleared > 0 ||
+    state.chestsCracked > 0 ||
+    state.treatsEarned > 0 ||
+    state.typingLaunches > 0 ||
+    state.typingTotalKeys > 0 ||
+    state.typingProgress > 0 ||
+    state.goldChargeProgress > 0 ||
+    state.starOrbitTier > 0 ||
+    state.discoveredRelics.length > 0
+  ) {
+    return true;
+  }
+  return state.unlockedThemes.some((id) => id !== 'skin_sync' && id !== 'starlight');
+}
+
+function isUnhydratedDefaultPachinko(state: PachinkoPersistedState): boolean {
+  return (
+    !hasPachinkoProgress(state) &&
+    state.focusMarbles === INITIAL_FOCUS_MARBLES &&
+    state.chargedGoldMarbles === 1 &&
+    !state.wearStarOrbit &&
+    state.ruleMode === 'casual' &&
+    state.playMode === 'companion' &&
+    state.boardId === 'archway' &&
+    state.themeId === 'skin_sync' &&
+    state.mcpTrigger === true
+  );
+}
+
+/**
+ * Monotonically merges an incoming Starlight Pachinko state over an existing canonical state.
+ * Mirrors `merge_pachinko_json` in Rust so unlocks/scores never regress across WebView profiles.
+ */
+export function mergePachinkoPersisted(
+  existing: PachinkoPersistedState,
+  incoming: PachinkoPersistedState,
+): PachinkoPersistedState {
+  const oldClean = normalizePachinkoPersisted(existing);
+  const newClean = normalizePachinkoPersisted(incoming);
+  const preferExistingMutable =
+    hasPachinkoProgress(oldClean) && isUnhydratedDefaultPachinko(newClean);
+
+  const highScore = Math.max(oldClean.highScore, newClean.highScore);
+  const bestCombo = Math.max(oldClean.bestCombo, newClean.bestCombo);
+  const bestSingleBall = Math.max(oldClean.bestSingleBall, newClean.bestSingleBall);
+  const totalScore = Math.max(oldClean.totalScore, newClean.totalScore);
+  const totalPegsHit = Math.max(oldClean.totalPegsHit, newClean.totalPegsHit);
+  const runsPlayed = Math.max(oldClean.runsPlayed, newClean.runsPlayed);
+  const boardsCleared = Math.max(oldClean.boardsCleared, newClean.boardsCleared);
+  const chestsCracked = Math.max(oldClean.chestsCracked, newClean.chestsCracked);
+  const treatsEarned = Math.max(oldClean.treatsEarned, newClean.treatsEarned);
+  const typingLaunches = Math.max(oldClean.typingLaunches, newClean.typingLaunches);
+  const typingTotalKeys = Math.max(oldClean.typingTotalKeys, newClean.typingTotalKeys);
+
+  const discoveredRelics = Array.from(
+    new Set<PachinkoRelicId>([...oldClean.discoveredRelics, ...newClean.discoveredRelics]),
+  );
+  const unlockedThemes = computeUnlockedThemes(totalScore, bestCombo, [
+    ...oldClean.unlockedThemes,
+    ...newClean.unlockedThemes,
+  ]);
+  const starOrbitTier = computeStarOrbitTier(
+    totalScore,
+    boardsCleared,
+    bestCombo,
+    discoveredRelics.length,
+    Math.max(oldClean.starOrbitTier, newClean.starOrbitTier) as PachinkoStarOrbitTier,
+  );
+  const wearStarOrbit =
+    starOrbitTier <= 0
+      ? false
+      : preferExistingMutable
+        ? oldClean.wearStarOrbit
+        : oldClean.starOrbitTier > 0 && newClean.starOrbitTier === 0
+          ? oldClean.wearStarOrbit
+          : newClean.wearStarOrbit;
+
+  const auth = preferExistingMutable ? oldClean : newClean;
+  const fallback = preferExistingMutable ? newClean : oldClean;
+  const themeId: PachinkoThemeId =
+    unlockedThemes.indexOf(auth.themeId) >= 0
+      ? auth.themeId
+      : unlockedThemes.indexOf(fallback.themeId) >= 0
+        ? fallback.themeId
+        : 'skin_sync';
+
+  return {
+    ruleMode: auth.ruleMode,
+    playMode: auth.playMode,
+    boardId: auth.boardId,
+    themeId,
+    highScore,
+    bestCombo,
+    bestSingleBall,
+    totalScore,
+    totalPegsHit,
+    runsPlayed,
+    boardsCleared,
+    chestsCracked,
+    treatsEarned,
+    typingLaunches,
+    typingProgress: auth.typingProgress,
+    typingTotalKeys,
+    goldChargeProgress: auth.goldChargeProgress,
+    focusMarbles: auth.focusMarbles,
+    chargedGoldMarbles: auth.chargedGoldMarbles,
+    starOrbitTier,
+    wearStarOrbit,
+    mcpTrigger: auth.mcpTrigger,
+    discoveredRelics,
+    unlockedThemes,
+  };
+}
+
 export function applySilentTypingCharge(
   state: PachinkoPersistedState,
   count = 1,

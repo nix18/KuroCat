@@ -1387,6 +1387,7 @@ pub struct AppState {
     pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
+    pub pachinko_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -4046,6 +4047,25 @@ fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
     let mut guard = state.knitting_snapshot.lock().unwrap();
     if guard.is_none() {
         *guard = progress::load_knitting_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+fn sync_pachinko_state(
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_pachinko_state(&snapshot).unwrap_or(snapshot);
+    *state.pachinko_snapshot.lock().unwrap() = Some(canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_pachinko_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.pachinko_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_pachinko_state();
     }
     guard.clone()
 }
@@ -11021,6 +11041,7 @@ pub fn run() {
             overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
+            pachinko_snapshot: Mutex::new(progress::load_pachinko_state()),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -11577,6 +11598,8 @@ pub fn run() {
             get_fishing_state,
             sync_knitting_state,
             get_knitting_state,
+            sync_pachinko_state,
+            get_pachinko_state,
             fishing_command_from_menu,
             pachinko_command_from_menu,
             record_treat_fed,

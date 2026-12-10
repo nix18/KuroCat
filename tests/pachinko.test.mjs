@@ -613,6 +613,122 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     refillCtrl.dispose();
     globalThis.document.createElement = origCreateEl;
 
+    // Regression: mergePachinkoPersisted guards against unhydrated defaults while honoring hydrated edits.
+    const rich = types.normalizePachinkoPersisted({
+      ruleMode: 'focus',
+      playMode: 'manual',
+      boardId: 'crown_vault',
+      themeId: 'sakura',
+      highScore: 3400,
+      bestCombo: 12,
+      totalScore: 5200,
+      boardsCleared: 3,
+      focusMarbles: 12,
+      chargedGoldMarbles: 3,
+      starOrbitTier: 3,
+      wearStarOrbit: true,
+      mcpTrigger: false,
+      discoveredRelics: ['chain_bolt', 'prism_echo'],
+    });
+    const unhydrated = types.normalizePachinkoPersisted(null);
+    const mergedDefault = types.mergePachinkoPersisted(rich, unhydrated);
+    assert.equal(mergedDefault.totalScore, 5200);
+    assert.equal(mergedDefault.starOrbitTier, 3);
+    assert.equal(mergedDefault.wearStarOrbit, true);
+    assert.equal(mergedDefault.ruleMode, 'focus');
+    assert.equal(mergedDefault.playMode, 'manual');
+    assert.equal(mergedDefault.focusMarbles, 12);
+    assert.equal(mergedDefault.mcpTrigger, false);
+
+    const hydratedUpdate = types.normalizePachinkoPersisted({
+      ...rich,
+      ruleMode: 'casual',
+      wearStarOrbit: false,
+      mcpTrigger: true,
+      focusMarbles: 10,
+      totalScore: 5500,
+      discoveredRelics: ['midas_touch'],
+    });
+    const mergedHydrated = types.mergePachinkoPersisted(rich, hydratedUpdate);
+    assert.equal(mergedHydrated.totalScore, 5500);
+    assert.equal(mergedHydrated.ruleMode, 'casual');
+    assert.equal(mergedHydrated.wearStarOrbit, false);
+    assert.equal(mergedHydrated.mcpTrigger, true);
+    assert.equal(mergedHydrated.focusMarbles, 10);
+    assert.equal(mergedHydrated.discoveredRelics.length, 3);
+
+    // Regression: pending Prism Echo on the final manual marble must settle BEFORE round_over commits stats.
+    let echoSnap = types.normalizePachinkoPersisted({ playMode: 'manual', ruleMode: 'casual' });
+    const echoCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), echoSnap, {
+      onSnapshotChange(snap) {
+        echoSnap = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    echoCtrl.start();
+    echoCtrl.sim.activeRelics.set('prism_echo', 2);
+    echoCtrl.sim.marblesLeft = 1;
+    assert.equal(echoCtrl.sim.launchMarble(false), true);
+    const echoPeg = echoCtrl.sim.pegs.find((p) => p.kind === 'normal');
+    assert.ok(echoPeg, 'expected normal peg for Prism Echo test');
+    echoPeg.hit = true;
+    echoPeg.echoTimer = 0.2;
+    echoPeg.echoOwnerId = echoCtrl.sim.marbles[0].id;
+    // Drain the final marble immediately while echoTimer is still pending.
+    echoCtrl.sim.marbles[0].y = echoCtrl.sim.height + 50;
+    const preEchoEvents = echoCtrl.sim.step(0.05);
+    assert.equal(echoCtrl.sim.marbles.length, 0);
+    assert.equal(echoCtrl.sim.phase, 'playing', 'must stay playing until pending Prism Echo resolves');
+    assert.equal(echoCtrl.sim.isVisuallyIdle(), false, 'pending Prism Echo must block 0-FPS idle sleep');
+    assert.ok(!preEchoEvents.some((e) => e.type === 'round_over'), 'must not emit round_over before Prism Echo settles');
+    let settledEvents = [];
+    for (let i = 0; i < 6 && echoCtrl.sim.phase !== 'round_over'; i++) {
+      const evs = echoCtrl.sim.step(0.05);
+      settledEvents = settledEvents.concat(evs);
+      if (evs.length > 0) echoCtrl.handleEvents(evs);
+    }
+    assert.equal(echoCtrl.sim.phase, 'round_over');
+    assert.ok(settledEvents.some((e) => e.type === 'round_over'));
+    const finalScore = echoCtrl.sim.score;
+    assert.ok(finalScore >= 50, `Prism Echo points should be awarded before round_over, got ${finalScore}`);
+    assert.equal(echoSnap.totalScore, finalScore, 'committed totalScore must include pending Prism Echo points');
+    assert.equal(echoSnap.highScore, finalScore, 'committed highScore must include pending Prism Echo points');
+    // Stepping after round_over must never mutate score further.
+    echoCtrl.sim.step(0.05);
+    assert.equal(echoCtrl.sim.score, finalScore);
+    echoCtrl.dispose();
+
+    // Regression: abrupt stop() settles pending Prism Echo before flushing Companion progress.
+    let stopSnap = types.normalizePachinkoPersisted({ playMode: 'companion', ruleMode: 'casual' });
+    const stopCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), stopSnap, {
+      onSnapshotChange(snap) {
+        stopSnap = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    stopCtrl.start();
+    stopCtrl.sim.activeRelics.set('prism_echo', 1);
+    const stopPeg = stopCtrl.sim.pegs.find((p) => p.kind === 'normal');
+    stopPeg.hit = true;
+    stopPeg.echoTimer = 0.22;
+    stopCtrl.stop();
+    assert.ok(stopSnap.totalScore >= 25, `stop() must settle pending Prism Echo before flushing, got ${stopSnap.totalScore}`);
+    stopCtrl.dispose();
+
     ctrl.dispose();
   } finally {
     globalThis.window = prevWindow;

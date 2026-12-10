@@ -61,6 +61,7 @@ import {
   buildPachinkoSnapshot,
   formatPachinkoScore,
   loadPachinkoPersisted,
+  mergePachinkoPersisted,
   normalizePachinkoPersisted,
   type PachinkoBoardId,
   type PachinkoMenuCommand,
@@ -588,6 +589,30 @@ let cafeActive = (() => {
 let cafeTodayCups = 0;
 
 let pachinkoState: PachinkoSnapshot = buildPachinkoSnapshot(loadPachinkoPersisted(), { active: false });
+
+function applyHydratedPachinkoPersisted(remote: unknown): void {
+  let hasLocal = false;
+  try {
+    hasLocal = Boolean(window.localStorage.getItem(PACHINKO_STORAGE_KEY));
+  } catch {
+    hasLocal = false;
+  }
+  const local = loadPachinkoPersisted();
+  const persisted =
+    remote && typeof remote === 'object'
+      ? hasLocal
+        ? mergePachinkoPersisted(normalizePachinkoPersisted(remote), local)
+        : normalizePachinkoPersisted(remote)
+      : local;
+  pachinkoState = buildPachinkoSnapshot(persisted, {
+    active: pachinkoState.active,
+    currentScore: pachinkoState.currentScore,
+    currentCombo: pachinkoState.currentCombo,
+    marblesLeft: pachinkoState.marblesLeft,
+    feverActive: pachinkoState.feverActive,
+    typingCps: pachinkoState.typingCps,
+  });
+}
 const pachinkoChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(PACHINKO_CHANNEL_NAME) : null;
 
@@ -2962,6 +2987,7 @@ async function bootstrap(): Promise<void> {
       loadedRuntime,
       loadedDisplays,
       loadedFishing,
+      loadedPachinko,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -2980,6 +3006,7 @@ async function bootstrap(): Promise<void> {
         displays: [],
       })),
       invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+      invoke<unknown>('get_pachinko_state').catch(() => null),
     ]);
     settings = loadedSettings;
     loadedWardrobeState = loadedWardrobe;
@@ -2989,6 +3016,7 @@ async function bootstrap(): Promise<void> {
     if (loadedFishing) {
       applyFishingSnapshot(loadedFishing);
     }
+    applyHydratedPachinkoPersisted(loadedPachinko);
     // Preserve the user's last active tab across closes/restarts; only force Interact during an active skill workflow.
     if (userTabClickEpoch === 0) {
       activeTab = shouldStayOnInteractTab() ? 'interact' : loadLastMenuTab();
@@ -3616,6 +3644,7 @@ async function bootstrap(): Promise<void> {
         latestRuntime,
         latestDisplays,
         latestFishing,
+        latestPachinko,
       ] = await Promise.all([
         invoke<AppSettings>('get_settings'),
         invoke<CatSkinConfig[]>('get_cats'),
@@ -3628,16 +3657,11 @@ async function bootstrap(): Promise<void> {
           () => displaySelectorState,
         ),
         invoke<FishingSnapshot | null>('get_fishing_state').catch(() => null),
+        invoke<unknown>('get_pachinko_state').catch(() => null),
       ]);
       settings = latestSettings;
       knittingState = loadKnittingPersisted();
-      pachinkoState = buildPachinkoSnapshot(loadPachinkoPersisted(), {
-        active: pachinkoState.active,
-        currentScore: pachinkoState.currentScore,
-        currentCombo: pachinkoState.currentCombo,
-        marblesLeft: pachinkoState.marblesLeft,
-        feverActive: pachinkoState.feverActive,
-      });
+      applyHydratedPachinkoPersisted(latestPachinko);
       try {
         pachinkoChannel?.postMessage({ type: 'request-state' });
       } catch {

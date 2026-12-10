@@ -16,9 +16,29 @@ use std::time::UNIX_EPOCH;
 
 pub const FISHING_STORAGE_KEY: &str = "kurocat_fishing_v1";
 pub const KNITTING_STORAGE_KEY: &str = "kurocat_knitting_v1";
+pub const PACHINKO_STORAGE_KEY: &str = "kurocat_pachinko_v1";
 
 const KNITTING_TARGET_SECONDS: f64 = 5400.0;
 const KNITTING_MAX_TOTAL_SECONDS: f64 = KNITTING_TARGET_SECONDS * 99.0;
+
+const MAX_PACHINKO_SCORE: u64 = 9_007_199_254_740_991;
+const PACHINKO_MAX_COUNTER: u64 = 999_999_999;
+const PACHINKO_KEYS_PER_MARBLE: u64 = 150;
+const PACHINKO_KEYS_PER_GOLD_CHARGE: u64 = 120;
+const PACHINKO_INITIAL_FOCUS_MARBLES: u64 = 5;
+const PACHINKO_MAX_CHARGED_GOLD_MARBLES: u64 = 5;
+const PACHINKO_VALID_BOARDS: &[&str] = &["archway", "constellation", "cascade", "crown_vault"];
+const PACHINKO_VALID_THEMES: &[&str] = &["skin_sync", "starlight", "sakura", "cyber", "koi", "prism"];
+const PACHINKO_VALID_RELICS: &[&str] = &[
+    "chain_bolt",
+    "head_split",
+    "midas_touch",
+    "magnet_pull",
+    "hyper_bumper",
+    "combo_surge",
+    "portal_loop",
+    "prism_echo",
+];
 
 const LEVELDB_TABLE_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
 const LEVELDB_LOG_BLOCK_SIZE: usize = 32 * 1024;
@@ -30,11 +50,14 @@ const MAX_MARKER_TO_BRACE_GAP: usize = 64;
 
 static FISHING_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static KNITTING_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PACHINKO_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static NEXT_WRITE_ID: AtomicUsize = AtomicUsize::new(0);
 #[cfg(windows)]
 static FISHING_LEGACY_CHECKED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static KNITTING_LEGACY_CHECKED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static PACHINKO_LEGACY_CHECKED: AtomicBool = AtomicBool::new(false);
 
 fn fishing_lock() -> &'static Mutex<()> {
     FISHING_IO_LOCK.get_or_init(|| Mutex::new(()))
@@ -44,12 +67,20 @@ fn knitting_lock() -> &'static Mutex<()> {
     KNITTING_IO_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn pachinko_lock() -> &'static Mutex<()> {
+    PACHINKO_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub fn fishing_path() -> PathBuf {
     crate::config::app_data_dir().join("fishing.json")
 }
 
 pub fn knitting_path() -> PathBuf {
     crate::config::app_data_dir().join("knitting.json")
+}
+
+pub fn pachinko_path() -> PathBuf {
+    crate::config::app_data_dir().join("pachinko.json")
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -134,6 +165,24 @@ fn is_valid_knitting_json(val: &Value) -> bool {
         || obj.contains_key("progressSeconds")
         || obj.contains_key("santaHatUnlocked")
         || obj.contains_key("sessionsCount")
+}
+
+fn is_valid_pachinko_json(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("totalScore")
+        || obj.contains_key("highScore")
+        || obj.contains_key("starOrbitTier")
+        || obj.contains_key("discoveredRelics")
+        || obj.contains_key("unlockedThemes")
+        || obj.contains_key("focusMarbles")
+        || obj.contains_key("chargedGoldMarbles")
+        || obj.contains_key("typingLaunches")
+        || obj.contains_key("boardsCleared")
+        || obj.contains_key("runsPlayed")
+        || obj.contains_key("totalPegsHit")
+        || obj.contains_key("boardId")
 }
 
 fn has_fishing_progress_obj(obj: &Map<String, Value>) -> bool {
@@ -473,6 +522,428 @@ pub fn merge_knitting_json(existing: Option<&Value>, incoming: &Value) -> Value 
     out.insert(
         "sessionsCount".to_string(),
         Value::Number(Number::from(merged_sessions)),
+    );
+
+    Value::Object(out)
+}
+
+fn collect_valid_pachinko_strings(
+    obj: Option<&Map<String, Value>>,
+    key: &str,
+    valid: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = obj.and_then(|o| o.get(key)).and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if valid.contains(&s) && !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_pachinko_progress_obj(obj: &Map<String, Value>) -> bool {
+    if json_u64(obj, "totalScore") > 0
+        || json_u64(obj, "highScore") > 0
+        || json_u64(obj, "bestCombo") > 0
+        || json_u64(obj, "bestSingleBall") > 0
+        || json_u64(obj, "totalPegsHit") > 0
+        || json_u64(obj, "runsPlayed") > 0
+        || json_u64(obj, "boardsCleared") > 0
+        || json_u64(obj, "chestsCracked") > 0
+        || json_u64(obj, "treatsEarned") > 0
+        || json_u64(obj, "typingLaunches") > 0
+        || json_u64(obj, "typingTotalKeys") > 0
+        || json_u64(obj, "typingProgress") > 0
+        || json_u64(obj, "goldChargeProgress") > 0
+        || json_u64(obj, "starOrbitTier") > 0
+    {
+        return true;
+    }
+    if !collect_valid_pachinko_strings(Some(obj), "discoveredRelics", PACHINKO_VALID_RELICS)
+        .is_empty()
+    {
+        return true;
+    }
+    collect_valid_pachinko_strings(Some(obj), "unlockedThemes", PACHINKO_VALID_THEMES)
+        .iter()
+        .any(|id| id != "skin_sync" && id != "starlight")
+}
+
+fn compute_pachinko_unlocked_themes(
+    total_score: u64,
+    best_combo: u64,
+    existing: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = vec!["skin_sync".to_string(), "starlight".to_string()];
+    for id in existing {
+        if PACHINKO_VALID_THEMES.contains(&id.as_str()) && !out.iter().any(|x| x == id) {
+            out.push(id.clone());
+        }
+    }
+    let thresholds: &[(&str, Option<u64>, Option<u64>)] = &[
+        ("sakura", Some(1500), None),
+        ("cyber", Some(5000), None),
+        ("koi", Some(12000), None),
+        ("prism", None, Some(12)),
+    ];
+    for &(id, min_score, min_combo) in thresholds {
+        let unlocked = min_score.map_or(false, |s| total_score >= s)
+            || min_combo.map_or(false, |c| best_combo >= c);
+        if unlocked && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn compute_pachinko_star_orbit_tier(
+    total_score: u64,
+    boards_cleared: u64,
+    best_combo: u64,
+    discovered_relics_count: usize,
+    existing_tier: u64,
+) -> u64 {
+    let mut tier = existing_tier.min(4);
+    if total_score >= 800 || boards_cleared >= 1 {
+        tier = tier.max(1);
+    }
+    if total_score >= 3000 || boards_cleared >= 3 {
+        tier = tier.max(2);
+    }
+    if total_score >= 9000 || best_combo >= 8 {
+        tier = tier.max(3);
+    }
+    if total_score >= 20000
+        || boards_cleared >= 10
+        || discovered_relics_count >= PACHINKO_VALID_RELICS.len()
+    {
+        tier = tier.max(4);
+    }
+    tier
+}
+
+fn normalize_pachinko_rule_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("focus") => "focus",
+        _ => "casual",
+    }
+}
+
+fn normalize_pachinko_play_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("manual") => "manual",
+        _ => "companion",
+    }
+}
+
+fn normalize_pachinko_board_id(raw: Option<&str>) -> &'static str {
+    if let Some(candidate) = raw.map(str::trim) {
+        for &valid in PACHINKO_VALID_BOARDS {
+            if valid == candidate {
+                return valid;
+            }
+        }
+    }
+    "archway"
+}
+
+fn pachinko_opt_u64(obj: Option<&Map<String, Value>>, key: &str, max: u64) -> Option<u64> {
+    let val = obj?.get(key)?;
+    if val.is_null() {
+        return None;
+    }
+    Some(value_to_u64(val).min(max))
+}
+
+/// Monotonically merges an incoming Starlight Pachinko persisted state against any existing
+/// on-disk state so progress, unlocks, and preferences survive WebView profile switches
+/// (such as Windows Administrator elevation into `EBWebView-Admin`).
+pub fn merge_pachinko_json(existing: Option<&Value>, incoming: &Value) -> Value {
+    let old_obj = existing.and_then(Value::as_object);
+    let new_obj = incoming.as_object();
+
+    let existing_has_progress = old_obj.map(has_pachinko_progress_obj).unwrap_or(false);
+    let incoming_is_unhydrated_default = match new_obj {
+        None => true,
+        Some(inc) => {
+            !has_pachinko_progress_obj(inc)
+                && inc
+                    .get("focusMarbles")
+                    .map(|v| value_to_u64(v) == PACHINKO_INITIAL_FOCUS_MARBLES)
+                    .unwrap_or(true)
+                && inc
+                    .get("chargedGoldMarbles")
+                    .map(|v| value_to_u64(v) == 1)
+                    .unwrap_or(true)
+                && json_bool(inc, "wearStarOrbit") != Some(true)
+                && inc
+                    .get("ruleMode")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "casual")
+                    .unwrap_or(true)
+                && inc
+                    .get("playMode")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "companion")
+                    .unwrap_or(true)
+                && inc
+                    .get("boardId")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "archway")
+                    .unwrap_or(true)
+                && inc
+                    .get("themeId")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "skin_sync")
+                    .unwrap_or(true)
+                && json_bool(inc, "mcpTrigger") != Some(false)
+        }
+    };
+    let prefer_existing_mutable = existing_has_progress && incoming_is_unhydrated_default;
+
+    let max_score = |key: &str| -> u64 {
+        let a = old_obj
+            .map(|o| json_u64(o, key).min(MAX_PACHINKO_SCORE))
+            .unwrap_or(0);
+        let b = new_obj
+            .map(|o| json_u64(o, key).min(MAX_PACHINKO_SCORE))
+            .unwrap_or(0);
+        a.max(b)
+    };
+    let max_counter = |key: &str, cap: u64| -> u64 {
+        let a = old_obj.map(|o| json_u64(o, key).min(cap)).unwrap_or(0);
+        let b = new_obj.map(|o| json_u64(o, key).min(cap)).unwrap_or(0);
+        a.max(b)
+    };
+
+    let high_score = max_score("highScore");
+    let best_combo = max_counter("bestCombo", 9999);
+    let best_single_ball = max_score("bestSingleBall");
+    let total_score = max_score("totalScore");
+    let total_pegs_hit = max_counter("totalPegsHit", PACHINKO_MAX_COUNTER);
+    let runs_played = max_counter("runsPlayed", PACHINKO_MAX_COUNTER);
+    let boards_cleared = max_counter("boardsCleared", PACHINKO_MAX_COUNTER);
+    let chests_cracked = max_counter("chestsCracked", PACHINKO_MAX_COUNTER);
+    let treats_earned = max_counter("treatsEarned", PACHINKO_MAX_COUNTER);
+    let typing_launches = max_counter("typingLaunches", PACHINKO_MAX_COUNTER);
+    let typing_total_keys = max_counter("typingTotalKeys", PACHINKO_MAX_COUNTER);
+
+    let mut discovered_relics =
+        collect_valid_pachinko_strings(old_obj, "discoveredRelics", PACHINKO_VALID_RELICS);
+    for id in collect_valid_pachinko_strings(new_obj, "discoveredRelics", PACHINKO_VALID_RELICS) {
+        if !discovered_relics.iter().any(|existing| existing == &id) {
+            discovered_relics.push(id);
+        }
+    }
+
+    let mut combined_themes =
+        collect_valid_pachinko_strings(old_obj, "unlockedThemes", PACHINKO_VALID_THEMES);
+    for id in collect_valid_pachinko_strings(new_obj, "unlockedThemes", PACHINKO_VALID_THEMES) {
+        if !combined_themes.iter().any(|existing| existing == &id) {
+            combined_themes.push(id);
+        }
+    }
+    let unlocked_themes =
+        compute_pachinko_unlocked_themes(total_score, best_combo, &combined_themes);
+
+    let old_orbit_tier = old_obj
+        .map(|o| {
+            let old_relics =
+                collect_valid_pachinko_strings(Some(o), "discoveredRelics", PACHINKO_VALID_RELICS);
+            compute_pachinko_star_orbit_tier(
+                json_u64(o, "totalScore").min(MAX_PACHINKO_SCORE),
+                json_u64(o, "boardsCleared").min(PACHINKO_MAX_COUNTER),
+                json_u64(o, "bestCombo").min(9999),
+                old_relics.len(),
+                json_u64(o, "starOrbitTier").min(4),
+            )
+        })
+        .unwrap_or(0);
+    let new_orbit_tier = new_obj
+        .map(|o| {
+            let new_relics =
+                collect_valid_pachinko_strings(Some(o), "discoveredRelics", PACHINKO_VALID_RELICS);
+            compute_pachinko_star_orbit_tier(
+                json_u64(o, "totalScore").min(MAX_PACHINKO_SCORE),
+                json_u64(o, "boardsCleared").min(PACHINKO_MAX_COUNTER),
+                json_u64(o, "bestCombo").min(9999),
+                new_relics.len(),
+                json_u64(o, "starOrbitTier").min(4),
+            )
+        })
+        .unwrap_or(0);
+    let star_orbit_tier = compute_pachinko_star_orbit_tier(
+        total_score,
+        boards_cleared,
+        best_combo,
+        discovered_relics.len(),
+        old_orbit_tier.max(new_orbit_tier),
+    );
+
+    let old_wear = old_obj.and_then(|o| json_bool(o, "wearStarOrbit"));
+    let new_wear = new_obj.and_then(|o| json_bool(o, "wearStarOrbit"));
+    let wear_star_orbit = if star_orbit_tier == 0 {
+        false
+    } else if prefer_existing_mutable {
+        old_wear.unwrap_or(false)
+    } else if old_orbit_tier > 0 && new_orbit_tier == 0 {
+        // Incoming snapshot came from a profile that had not unlocked Star Orbit yet.
+        old_wear.unwrap_or(false)
+    } else {
+        new_wear.or(old_wear).unwrap_or(false)
+    };
+
+    let auth_obj = if prefer_existing_mutable {
+        old_obj.or(new_obj)
+    } else {
+        new_obj.or(old_obj)
+    };
+    let fallback_obj = if prefer_existing_mutable {
+        new_obj
+    } else {
+        old_obj
+    };
+
+    let rule_mode = normalize_pachinko_rule_mode(
+        auth_obj
+            .and_then(|o| o.get("ruleMode").and_then(Value::as_str))
+            .or_else(|| fallback_obj.and_then(|o| o.get("ruleMode").and_then(Value::as_str))),
+    );
+    let play_mode = normalize_pachinko_play_mode(
+        auth_obj
+            .and_then(|o| o.get("playMode").and_then(Value::as_str))
+            .or_else(|| fallback_obj.and_then(|o| o.get("playMode").and_then(Value::as_str))),
+    );
+    let board_id = normalize_pachinko_board_id(
+        auth_obj
+            .and_then(|o| o.get("boardId").and_then(Value::as_str))
+            .or_else(|| fallback_obj.and_then(|o| o.get("boardId").and_then(Value::as_str))),
+    );
+
+    let auth_theme = auth_obj.and_then(|o| o.get("themeId").and_then(Value::as_str));
+    let fallback_theme = fallback_obj.and_then(|o| o.get("themeId").and_then(Value::as_str));
+    let theme_id = auth_theme
+        .filter(|t| unlocked_themes.iter().any(|u| u == t))
+        .or_else(|| fallback_theme.filter(|t| unlocked_themes.iter().any(|u| u == t)))
+        .unwrap_or("skin_sync")
+        .to_string();
+
+    let typing_progress = pachinko_opt_u64(auth_obj, "typingProgress", PACHINKO_KEYS_PER_MARBLE - 1)
+        .or_else(|| pachinko_opt_u64(fallback_obj, "typingProgress", PACHINKO_KEYS_PER_MARBLE - 1))
+        .unwrap_or(0);
+    let gold_charge_progress = pachinko_opt_u64(
+        auth_obj,
+        "goldChargeProgress",
+        PACHINKO_KEYS_PER_GOLD_CHARGE - 1,
+    )
+    .or_else(|| {
+        pachinko_opt_u64(
+            fallback_obj,
+            "goldChargeProgress",
+            PACHINKO_KEYS_PER_GOLD_CHARGE - 1,
+        )
+    })
+    .unwrap_or(0);
+    let focus_marbles = pachinko_opt_u64(auth_obj, "focusMarbles", 999)
+        .or_else(|| pachinko_opt_u64(fallback_obj, "focusMarbles", 999))
+        .unwrap_or(PACHINKO_INITIAL_FOCUS_MARBLES);
+    let charged_gold_marbles =
+        pachinko_opt_u64(auth_obj, "chargedGoldMarbles", PACHINKO_MAX_CHARGED_GOLD_MARBLES)
+            .or_else(|| {
+                pachinko_opt_u64(
+                    fallback_obj,
+                    "chargedGoldMarbles",
+                    PACHINKO_MAX_CHARGED_GOLD_MARBLES,
+                )
+            })
+            .unwrap_or(1);
+    let mcp_trigger = auth_obj
+        .and_then(|o| json_bool(o, "mcpTrigger"))
+        .or_else(|| fallback_obj.and_then(|o| json_bool(o, "mcpTrigger")))
+        .unwrap_or(true);
+
+    let mut out = Map::new();
+    out.insert("ruleMode".to_string(), Value::String(rule_mode.to_string()));
+    out.insert("playMode".to_string(), Value::String(play_mode.to_string()));
+    out.insert("boardId".to_string(), Value::String(board_id.to_string()));
+    out.insert("themeId".to_string(), Value::String(theme_id));
+    out.insert(
+        "highScore".to_string(),
+        Value::Number(Number::from(high_score)),
+    );
+    out.insert(
+        "bestCombo".to_string(),
+        Value::Number(Number::from(best_combo)),
+    );
+    out.insert(
+        "bestSingleBall".to_string(),
+        Value::Number(Number::from(best_single_ball)),
+    );
+    out.insert(
+        "totalScore".to_string(),
+        Value::Number(Number::from(total_score)),
+    );
+    out.insert(
+        "totalPegsHit".to_string(),
+        Value::Number(Number::from(total_pegs_hit)),
+    );
+    out.insert(
+        "runsPlayed".to_string(),
+        Value::Number(Number::from(runs_played)),
+    );
+    out.insert(
+        "boardsCleared".to_string(),
+        Value::Number(Number::from(boards_cleared)),
+    );
+    out.insert(
+        "chestsCracked".to_string(),
+        Value::Number(Number::from(chests_cracked)),
+    );
+    out.insert(
+        "treatsEarned".to_string(),
+        Value::Number(Number::from(treats_earned)),
+    );
+    out.insert(
+        "typingLaunches".to_string(),
+        Value::Number(Number::from(typing_launches)),
+    );
+    out.insert(
+        "typingProgress".to_string(),
+        Value::Number(Number::from(typing_progress)),
+    );
+    out.insert(
+        "typingTotalKeys".to_string(),
+        Value::Number(Number::from(typing_total_keys)),
+    );
+    out.insert(
+        "goldChargeProgress".to_string(),
+        Value::Number(Number::from(gold_charge_progress)),
+    );
+    out.insert(
+        "focusMarbles".to_string(),
+        Value::Number(Number::from(focus_marbles)),
+    );
+    out.insert(
+        "chargedGoldMarbles".to_string(),
+        Value::Number(Number::from(charged_gold_marbles)),
+    );
+    out.insert(
+        "starOrbitTier".to_string(),
+        Value::Number(Number::from(star_orbit_tier)),
+    );
+    out.insert("wearStarOrbit".to_string(), Value::Bool(wear_star_orbit));
+    out.insert("mcpTrigger".to_string(), Value::Bool(mcp_trigger));
+    out.insert(
+        "discoveredRelics".to_string(),
+        Value::Array(discovered_relics.into_iter().map(Value::String).collect()),
+    );
+    out.insert(
+        "unlockedThemes".to_string(),
+        Value::Array(unlocked_themes.into_iter().map(Value::String).collect()),
     );
 
     Value::Object(out)
@@ -1337,6 +1808,70 @@ pub fn save_knitting_state(incoming: &Value) -> Result<Value, String> {
     save_knitting_state_at(&knitting_path(), incoming, true)
 }
 
+fn load_pachinko_state_at(path: &Path, allow_legacy_recovery: bool) -> Option<Value> {
+    if let Some(on_disk) = load_json_with_backup(path, is_valid_pachinko_json) {
+        return Some(merge_pachinko_json(None, &on_disk));
+    }
+    #[cfg(windows)]
+    if allow_legacy_recovery {
+        PACHINKO_LEGACY_CHECKED.store(true, Ordering::Relaxed);
+        if let Some(recovered) = recover_legacy_webview2_local_storage(
+            PACHINKO_STORAGE_KEY,
+            is_valid_pachinko_json,
+            merge_pachinko_json,
+        ) {
+            if !path.exists() && !backup_path_for(path).exists() {
+                let _ = save_json_atomic(path, &recovered, is_valid_pachinko_json);
+            }
+            return Some(recovered);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = allow_legacy_recovery;
+    None
+}
+
+fn save_pachinko_state_at(
+    path: &Path,
+    incoming: &Value,
+    allow_legacy_recovery: bool,
+) -> Result<Value, String> {
+    let mut existing = load_json_with_backup(path, is_valid_pachinko_json);
+    #[cfg(windows)]
+    if existing.is_none()
+        && allow_legacy_recovery
+        && !PACHINKO_LEGACY_CHECKED.swap(true, Ordering::Relaxed)
+        && !path.exists()
+        && !backup_path_for(path).exists()
+    {
+        existing = recover_legacy_webview2_local_storage(
+            PACHINKO_STORAGE_KEY,
+            is_valid_pachinko_json,
+            merge_pachinko_json,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = allow_legacy_recovery;
+
+    let merged = merge_pachinko_json(existing.as_ref(), incoming);
+    save_json_atomic(path, &merged, is_valid_pachinko_json)?;
+    Ok(merged)
+}
+
+/// Loads durable Starlight Pachinko progress from `<app_data_dir>/pachinko.json` (with `.bak`
+/// fallback and read-only legacy Windows WebView2 LevelDB rescue on first migration).
+pub fn load_pachinko_state() -> Option<Value> {
+    let _guard = pachinko_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_pachinko_state_at(&pachinko_path(), true)
+}
+
+/// Monotonically merges `incoming` with existing on-disk Starlight Pachinko progress, writes
+/// atomically with `.bak` backup, and returns the canonical merged JSON value.
+pub fn save_pachinko_state(incoming: &Value) -> Result<Value, String> {
+    let _guard = pachinko_lock().lock().unwrap_or_else(|e| e.into_inner());
+    save_pachinko_state_at(&pachinko_path(), incoming, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1779,6 +2314,182 @@ mod tests {
         assert_eq!(rescued["goldRodUnlocked"].as_bool(), Some(true));
         assert_eq!(rescued["caughtCount"].as_u64(), Some(15));
         assert_eq!(rescued["dexCounts"]["crown"].as_u64(), Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_pachinko_is_monotonic_and_guards_unhydrated_default() {
+        let existing = json!({
+            "ruleMode": "focus",
+            "playMode": "manual",
+            "boardId": "crown_vault",
+            "themeId": "sakura",
+            "highScore": 3600,
+            "bestCombo": 12,
+            "bestSingleBall": 1400,
+            "totalScore": 5400,
+            "totalPegsHit": 220,
+            "runsPlayed": 7,
+            "boardsCleared": 3,
+            "chestsCracked": 4,
+            "treatsEarned": 5,
+            "typingLaunches": 40,
+            "typingProgress": 88,
+            "typingTotalKeys": 4200,
+            "goldChargeProgress": 64,
+            "focusMarbles": 14,
+            "chargedGoldMarbles": 3,
+            "starOrbitTier": 3,
+            "wearStarOrbit": true,
+            "mcpTrigger": false,
+            "discoveredRelics": ["chain_bolt", "prism_echo"],
+            "unlockedThemes": ["skin_sync", "starlight", "sakura", "cyber", "prism"]
+        });
+
+        let unhydrated_default = json!({
+            "ruleMode": "casual",
+            "playMode": "companion",
+            "boardId": "archway",
+            "themeId": "skin_sync",
+            "highScore": 0,
+            "bestCombo": 0,
+            "bestSingleBall": 0,
+            "totalScore": 0,
+            "totalPegsHit": 0,
+            "runsPlayed": 0,
+            "boardsCleared": 0,
+            "chestsCracked": 0,
+            "treatsEarned": 0,
+            "typingLaunches": 0,
+            "typingProgress": 0,
+            "typingTotalKeys": 0,
+            "goldChargeProgress": 0,
+            "focusMarbles": 5,
+            "chargedGoldMarbles": 1,
+            "starOrbitTier": 0,
+            "wearStarOrbit": false,
+            "mcpTrigger": true,
+            "discoveredRelics": [],
+            "unlockedThemes": ["skin_sync", "starlight"]
+        });
+
+        // 1. Fresh elevated profile default must NOT wipe existing progress, orbit, or balances.
+        let preserved = merge_pachinko_json(Some(&existing), &unhydrated_default);
+        assert_eq!(preserved["totalScore"].as_u64(), Some(5400));
+        assert_eq!(preserved["highScore"].as_u64(), Some(3600));
+        assert_eq!(preserved["starOrbitTier"].as_u64(), Some(3));
+        assert_eq!(preserved["wearStarOrbit"].as_bool(), Some(true));
+        assert_eq!(preserved["ruleMode"].as_str(), Some("focus"));
+        assert_eq!(preserved["playMode"].as_str(), Some("manual"));
+        assert_eq!(preserved["boardId"].as_str(), Some("crown_vault"));
+        assert_eq!(preserved["themeId"].as_str(), Some("sakura"));
+        assert_eq!(preserved["focusMarbles"].as_u64(), Some(14));
+        assert_eq!(preserved["chargedGoldMarbles"].as_u64(), Some(3));
+        assert_eq!(preserved["mcpTrigger"].as_bool(), Some(false));
+
+        // 2. Hydrated user legitimately unequips orbit, switches preferences, spends marbles,
+        //    and discovers a new relic.
+        let hydrated = json!({
+            "ruleMode": "casual",
+            "playMode": "companion",
+            "boardId": "cascade",
+            "themeId": "cyber",
+            "highScore": 2000,
+            "bestCombo": 5,
+            "totalScore": 5800,
+            "boardsCleared": 3,
+            "focusMarbles": 11,
+            "chargedGoldMarbles": 2,
+            "starOrbitTier": 3,
+            "wearStarOrbit": false,
+            "mcpTrigger": true,
+            "discoveredRelics": ["midas_touch"],
+            "unlockedThemes": ["skin_sync", "starlight"]
+        });
+        let updated = merge_pachinko_json(Some(&preserved), &hydrated);
+        assert_eq!(updated["totalScore"].as_u64(), Some(5800));
+        assert_eq!(updated["highScore"].as_u64(), Some(3600));
+        assert_eq!(updated["bestCombo"].as_u64(), Some(12));
+        assert_eq!(updated["starOrbitTier"].as_u64(), Some(3));
+        assert_eq!(updated["wearStarOrbit"].as_bool(), Some(false));
+        assert_eq!(updated["ruleMode"].as_str(), Some("casual"));
+        assert_eq!(updated["playMode"].as_str(), Some("companion"));
+        assert_eq!(updated["boardId"].as_str(), Some("cascade"));
+        assert_eq!(updated["themeId"].as_str(), Some("cyber"));
+        assert_eq!(updated["focusMarbles"].as_u64(), Some(11));
+        assert_eq!(updated["chargedGoldMarbles"].as_u64(), Some(2));
+        assert_eq!(updated["mcpTrigger"].as_bool(), Some(true));
+        let relics = updated["discoveredRelics"].as_array().unwrap();
+        assert_eq!(relics.len(), 3);
+        let themes = updated["unlockedThemes"].as_array().unwrap();
+        assert!(themes.iter().any(|v| v.as_str() == Some("prism")));
+        assert!(themes.iter().any(|v| v.as_str() == Some("cyber")));
+    }
+
+    #[test]
+    fn pachinko_atomic_save_backup_fallback_and_leveldb_rescue() {
+        let dir = make_temp_dir("pachinko_persist");
+        let pachinko_file = dir.join("pachinko.json");
+
+        let snap = json!({
+            "ruleMode": "focus",
+            "playMode": "manual",
+            "boardId": "constellation",
+            "themeId": "sakura",
+            "highScore": 2100,
+            "totalScore": 2100,
+            "boardsCleared": 2,
+            "focusMarbles": 9,
+            "chargedGoldMarbles": 2,
+            "starOrbitTier": 1,
+            "wearStarOrbit": true,
+            "mcpTrigger": false,
+            "discoveredRelics": ["chain_bolt"]
+        });
+        let saved = save_pachinko_state_at(&pachinko_file, &snap, false)
+            .expect("pachinko save should succeed");
+        assert_eq!(saved["totalScore"].as_u64(), Some(2100));
+        assert_eq!(saved["wearStarOrbit"].as_bool(), Some(true));
+
+        // Corrupt primary pachinko.json and verify transparent `.bak` fallback.
+        fs::write(&pachinko_file, b"{corrupt").unwrap();
+        let loaded = load_pachinko_state_at(&pachinko_file, false)
+            .expect("pachinko should fall back to .bak");
+        assert_eq!(loaded["totalScore"].as_u64(), Some(2100));
+        assert_eq!(loaded["focusMarbles"].as_u64(), Some(9));
+        assert_eq!(loaded["mcpTrigger"].as_bool(), Some(false));
+
+        // Multi-profile WebView2 LevelDB rescue across EBWebView + EBWebView-Admin.
+        let std_root = dir.join("EBWebView");
+        let admin_root = dir.join("EBWebView-Admin");
+        let std_ldb = std_root.join("Default").join("Local Storage").join("leveldb");
+        let admin_ldb = admin_root
+            .join("EBWebView")
+            .join("Default")
+            .join("Local Storage")
+            .join("leveldb");
+        fs::create_dir_all(&std_ldb).unwrap();
+        fs::create_dir_all(&admin_ldb).unwrap();
+
+        let std_log = b"_http://tauri.localhost\x00\x01kurocat_pachinko_v1\x01{\"totalScore\":1200,\"highScore\":1200,\"starOrbitTier\":1,\"wearStarOrbit\":true,\"discoveredRelics\":[\"chain_bolt\"]}";
+        fs::write(std_ldb.join("000003.log"), std_log).unwrap();
+        let admin_log = b"_http://tauri.localhost\x00\x01kurocat_pachinko_v1\x01{\"totalScore\":3800,\"highScore\":2400,\"boardsCleared\":3,\"starOrbitTier\":2,\"wearStarOrbit\":true,\"focusMarbles\":12,\"discoveredRelics\":[\"prism_echo\"]}";
+        fs::write(admin_ldb.join("000004.log"), admin_log).unwrap();
+
+        let leveldb_dirs = collect_leveldb_dirs_for_profile_roots(&[std_root, admin_root]);
+        let rescued = recover_from_leveldb_dirs(
+            &leveldb_dirs,
+            PACHINKO_STORAGE_KEY,
+            is_valid_pachinko_json,
+            merge_pachinko_json,
+        )
+        .expect("should rescue pachinko progress across EBWebView profiles");
+        assert_eq!(rescued["totalScore"].as_u64(), Some(3800));
+        assert_eq!(rescued["highScore"].as_u64(), Some(2400));
+        assert_eq!(rescued["starOrbitTier"].as_u64(), Some(2));
+        assert_eq!(rescued["wearStarOrbit"].as_bool(), Some(true));
+        assert_eq!(rescued["discoveredRelics"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

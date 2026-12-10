@@ -63,6 +63,7 @@ import {
   buildPachinkoSnapshot,
   ensureLuminousHex,
   loadPachinkoPersisted,
+  mergePachinkoPersisted,
   normalizePachinkoPersisted,
   resolvePaletteForTheme,
   savePachinkoPersisted,
@@ -1352,7 +1353,7 @@ function startTreatModeDesktop(flavor?: string): void {
   closeContextMenu();
   engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (cafeModeActive) stopCafeDesktop();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
@@ -1393,6 +1394,8 @@ let pachinkoPersisted: PachinkoPersistedState = loadPachinkoPersisted();
 let pachinkoSnapshot: PachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, { active: false });
 let pachinkoController: PachinkoOverlayController | null = null;
 let pachinkoLoadingPromise: Promise<PachinkoOverlayController | null> | null = null;
+let pachinkoStartSeq = 0;
+let pachinkoStartPending = false;
 let pachinkoIdleDisposeTimer: number | null = null;
 let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
@@ -1513,7 +1516,12 @@ function syncPachinkoOverlayCapture(force = false): void {
 
 function broadcastPachinkoSnapshot(saveDisk = true): void {
   if (saveDisk) {
-    savePachinkoPersisted(pachinkoPersisted);
+    if (!isTauriRuntime || progressHydrated) {
+      savePachinkoPersisted(pachinkoPersisted);
+    }
+    if (isTauriRuntime && progressHydrated) {
+      void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
+    }
   }
   try {
     pachinkoChannel?.postMessage({ type: 'state', snapshot: pachinkoSnapshot });
@@ -1523,6 +1531,15 @@ function broadcastPachinkoSnapshot(saveDisk = true): void {
   if (isTauriRuntime) {
     void emit('kuro-pachinko-state', pachinkoSnapshot).catch(() => {});
   }
+}
+
+function isPachinkoActiveOrStarting(): boolean {
+  return pachinkoSnapshot.active || pachinkoStartPending;
+}
+
+function cancelPendingPachinkoStart(): void {
+  pachinkoStartSeq += 1;
+  pachinkoStartPending = false;
 }
 
 function cancelPendingPachinkoDispose(): void {
@@ -1707,6 +1724,8 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
 async function startPachinkoDesktop(): Promise<void> {
   cancelPendingPachinkoDispose();
   if (privacyActive || displaySleeping) return;
+  const startSeq = ++pachinkoStartSeq;
+  pachinkoStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
@@ -1724,7 +1743,26 @@ async function startPachinkoDesktop(): Promise<void> {
   }
 
   const ctrl = await ensurePachinkoController();
+  if (startSeq === pachinkoStartSeq) {
+    pachinkoStartPending = false;
+  }
   if (!ctrl) return;
+  if (
+    startSeq !== pachinkoStartSeq ||
+    privacyActive ||
+    displaySleeping ||
+    treatModeActive ||
+    fishingSnapshot.active ||
+    cafeModeActive ||
+    cafePendingStart ||
+    tailPickerOpen ||
+    tailPickerLoading
+  ) {
+    if (!pachinkoSnapshot.active) {
+      schedulePendingPachinkoDispose();
+    }
+    return;
+  }
   if (isTauriRuntime) {
     void getCurrentWindow().show().catch(() => {});
   }
@@ -1745,6 +1783,7 @@ async function startPachinkoDesktop(): Promise<void> {
 }
 
 function stopPachinkoDesktop(): void {
+  cancelPendingPachinkoStart();
   if (pachinkoController?.isActive()) {
     pachinkoController.stop();
   }
@@ -1768,7 +1807,7 @@ function stopPachinkoDesktop(): void {
 function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
   if (!cmd || typeof cmd.action !== 'string') return;
   if (cmd.action === 'toggle') {
-    if (pachinkoSnapshot.active) stopPachinkoDesktop();
+    if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
     else void startPachinkoDesktop();
   } else if (cmd.action === 'start') {
     void startPachinkoDesktop();
@@ -2170,7 +2209,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   engine3d?.cancelHandover();
   if (tailPickerOpen) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (cafeModeActive) stopCafeDesktop();
   if (
     currentPeekEdge !== 'none' ||
@@ -2508,7 +2547,7 @@ async function startCafeDesktop(): Promise<void> {
   if (tailPickerOpen) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
   if (fishingSnapshot.active) stopFishingDesktop();
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -4461,7 +4500,7 @@ async function openTailPicker(): Promise<void> {
   if (fishingSnapshot.active) {
     stopFishingDesktop();
   }
-  if (pachinkoSnapshot.active) {
+  if (isPachinkoActiveOrStarting()) {
     stopPachinkoDesktop();
   }
   if (cafeModeActive) {
@@ -5056,6 +5095,7 @@ async function bootstrap(): Promise<void> {
       loadedAdmin,
       loadedFishing,
       loadedKnitting,
+      loadedPachinko,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -5068,6 +5108,7 @@ async function bootstrap(): Promise<void> {
       })),
       invoke<unknown>('get_fishing_state').catch(() => null),
       invoke<unknown>('get_knitting_state').catch(() => null),
+      invoke<unknown>('get_pachinko_state').catch(() => null),
     ]);
     wardrobeState = loadedWardrobe;
     settings = loadedSettings;
@@ -5148,13 +5189,35 @@ async function bootstrap(): Promise<void> {
         ? mergeKnittingPersisted(normalizeKnittingPersisted(loadedKnitting), knittingPersisted)
         : normalizeKnittingPersisted(loadedKnitting);
     }
+    if (loadedPachinko && typeof loadedPachinko === 'object') {
+      let hasLocalPachinko = false;
+      try {
+        hasLocalPachinko = Boolean(window.localStorage.getItem(PACHINKO_STORAGE_KEY));
+      } catch {
+        hasLocalPachinko = false;
+      }
+      pachinkoPersisted = hasLocalPachinko
+        ? mergePachinkoPersisted(normalizePachinkoPersisted(loadedPachinko), pachinkoPersisted)
+        : normalizePachinkoPersisted(loadedPachinko);
+      if (pachinkoController) {
+        pachinkoController.applyPersistedState(pachinkoPersisted);
+        pachinkoSnapshot = pachinkoController.getSnapshot();
+      } else {
+        pachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, {
+          active: pachinkoSnapshot.active,
+        });
+      }
+    }
     progressHydrated = true;
     saveFishingSnapshot(fishingSnapshot);
     saveKnittingPersisted(knittingPersisted);
+    savePachinkoPersisted(pachinkoPersisted);
     if (isTauriRuntime) {
       void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
       void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+      void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
     }
+    syncStarOrbitToEngines();
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
       list.filter(
         (c) =>
@@ -6128,7 +6191,7 @@ async function bootstrap(): Promise<void> {
       if (treatModeActive) {
         cleanupTreatModeDesktop(true);
       }
-      if (pachinkoSnapshot.active) {
+      if (isPachinkoActiveOrStarting()) {
         stopPachinkoDesktop();
       }
       if (cafeModeActive) {
@@ -6151,7 +6214,7 @@ async function bootstrap(): Promise<void> {
     if (fishingSnapshot.active) {
       stopFishingDesktop();
     }
-    if (pachinkoSnapshot.active) {
+    if (isPachinkoActiveOrStarting()) {
       stopPachinkoDesktop();
     }
     if (cafeModeActive) {
@@ -6181,6 +6244,9 @@ async function bootstrap(): Promise<void> {
     const sleeping = Boolean(ev.payload);
     if (displaySleeping === sleeping) return;
     displaySleeping = sleeping;
+    if (sleeping && pachinkoStartPending) {
+      cancelPendingPachinkoStart();
+    }
     fishingController?.onDisplaySleep?.(sleeping);
     pachinkoController?.onDisplaySleep(sleeping);
     engine?.setDisplaySleeping(sleeping);
