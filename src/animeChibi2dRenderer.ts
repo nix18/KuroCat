@@ -184,11 +184,19 @@ export class AnimeChibi2DRenderer {
   }
 
   public clear(): void {
+    this.celebrateUntil = 0;
     if (this.spec !== null) {
       this.spec = null;
       this.specSig = '';
       this.releaseSprites();
     }
+  }
+
+  private celebrateUntil = 0;
+
+  public triggerCelebration(durationMs = 1200): void {
+    this.celebrateUntil = Math.max(this.celebrateUntil, performance.now() + Math.max(300, durationMs));
+    this.bodyBob = Math.min(this.bodyBob, -10);
   }
 
   public setSpec(spec: Sprite2DSpec | null): void {
@@ -432,7 +440,7 @@ export class AnimeChibi2DRenderer {
 
     this.bodyBob *= Math.exp(-12 * safeDt);
 
-    const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const isHappy = !layout.privacyMode && (layout.petEnergy > 0.25 || now < this.celebrateUntil);
     const isTyping =
       !layout.privacyMode &&
       (now - this.lastKeyAt < 1800 ||
@@ -563,7 +571,9 @@ export class AnimeChibi2DRenderer {
         this.rightHand.heldVks.size > 0);
 
     let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
-    if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
+    if (!layout.privacyMode && !isHappy && !isPeeking && layout.externalGaze) {
+      gazeTarget = layout.externalGaze;
+    } else if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
       gazeTarget = { x: this.lastKeyPtX, y: this.lastKeyPtY };
     } else if (!gazeTarget && !isPeeking && (activeMouseClick || mouseMode)) {
       gazeTarget = { x: layout.mouseBtnX, y: layout.mouseBtnY };
@@ -1046,7 +1056,7 @@ export class AnimeChibi2DRenderer {
     const sprites = this.sprites;
     if (!sprites) return;
     const g = this.computeGeom(layout);
-    const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const isHappy = !layout.privacyMode && (layout.petEnergy > 0.25 || now < this.celebrateUntil);
     const isBlinking = now < this.blinkUntil;
     const peekP = Math.max(0, Math.min(1, peekAmount));
 
@@ -1111,7 +1121,7 @@ export class AnimeChibi2DRenderer {
     const shL = g.spritePointToWorld(0.246, 0.814);
     const shR = g.spritePointToWorld(0.770, 0.814);
 
-    const isHappy = !layout.privacyMode && layout.petEnergy > 0.25;
+    const isHappy = !layout.privacyMode && (layout.petEnergy > 0.25 || now < this.celebrateUntil);
     const mouseMode = !isHappy && this.isMouseActiveNow(now, layout);
     const inTypingSession =
       !layout.privacyMode &&

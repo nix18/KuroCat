@@ -3545,6 +3545,70 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
   grid-column: 1 / -1;
 }
 
+.interact-mode-tile-wide {
+  grid-column: 1 / -1;
+}
+
+.pachinko-setting-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.pachinko-board-seg .seg-btn {
+  padding: 5px 2px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.pachinko-theme-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  width: 100%;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.pachinko-theme-row .seg-btn {
+  position: relative;
+  min-width: 0;
+  height: 24px;
+  padding: 0 2px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pachinko-theme-row .seg-btn.is-locked {
+  opacity: 0.45;
+  cursor: help;
+}
+
+.pachinko-theme-row .seg-btn.is-locked::after {
+  content: '';
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(251, 191, 36, 0.85);
+}
+
+.pachinko-card-meta {
+  margin-top: 6px;
+  padding-bottom: 4px;
+  font-size: 10.5px;
+  color: rgba(203, 213, 225, 0.8);
+  line-height: 1.4;
+}
+
 .interact-tile-main {
   flex: 1;
   min-width: 0;
@@ -3891,8 +3955,8 @@ html.win7-ulw-mode .interact-mode-tile {
   background: linear-gradient(
     180deg,
     rgba(20, 22, 27, 0) 0%,
-    rgba(20, 22, 27, 0.94) 22%,
-    rgba(20, 22, 27, 0.99) 100%
+    rgba(20, 22, 27, 0.98) 14%,
+    #14161b 100%
   );
 }
 

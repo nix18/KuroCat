@@ -36,6 +36,8 @@ export interface DaFeiYuLayout {
   gamepadStickY?: number;
   gamepadInputLive?: boolean;
   gamepadLastInputAt?: number;
+  /** Optional high-priority gaze target in logical canvas pixels (e.g. Pachinko marble tracking). */
+  externalGaze?: { x: number; y: number } | null;
 }
 
 export interface DaFeiYuFishingPose {
@@ -554,7 +556,9 @@ export class DaFeiYuRenderer {
         this.tail.heldVks.size > 0);
 
     let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
-    if (
+    if (!layout.privacyMode && !isHappy && !isPeeking && layout.externalGaze) {
+      gazeTarget = layout.externalGaze;
+    } else if (
       gamepadMode &&
       layout.gamepadLeftHand &&
       layout.gamepadRightHand &&

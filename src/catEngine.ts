@@ -38,6 +38,8 @@ import { computeAnchoredScreenGaze, type ScreenGazeAnchorPoint } from './obsEyeA
 import { computeBodySpotTransform, computeDesktop2DViewportTransform } from './cat2dMath';
 import { drawGoldenCrown2D } from './fishing2dCrown';
 import { drawSantaHat2D } from './knitting2dSantaHat';
+import { drawStarOrbit2DBack, drawStarOrbit2DFront, type StarOrbit2DStyle } from './pachinkoAura2d';
+import type { PachinkoPetAction } from './pachinkoTypes';
 import { PlazaSprite2DRenderer } from './plazaSprite2dRenderer';
 import type { Sprite2DPeripheralTheme, Sprite2DSpec } from './wardrobeTypes';
 
@@ -355,6 +357,19 @@ export class KuroCatEngine {
   private crownVisible = false;
   private santaHatVisible = false;
   private santaHatPhase = 0;
+  private starOrbitVisible = false;
+  private starOrbitStyle: StarOrbit2DStyle = {
+    tier: 1,
+    primary: '#7dd3fc',
+    secondary: '#c4b5fd',
+    glow: '#38bdf8',
+    pulse: 0,
+  };
+  private starOrbitPhase = 0;
+  private starOrbitPulse = 0;
+  private externalGaze: { nx: number; ny: number; until: number } | null = null;
+  private pachinkoFeverUntil = 0;
+  private pachinkoFeverPhase = 0;
   private whiteKeyboard = false;
   private readonly pad = new Trackpad();
   private readonly padWidth = 80;
@@ -2240,6 +2255,13 @@ export class KuroCatEngine {
       gamepadStickY: this.gpSmLy,
       gamepadInputLive: this.gpInputLive,
       gamepadLastInputAt: this.gpLastInputAt,
+      externalGaze:
+        this.externalGaze && performance.now() < this.externalGaze.until
+          ? {
+              x: this.externalGaze.nx * this.logicalW,
+              y: this.externalGaze.ny * this.logicalH,
+            }
+          : null,
     };
   }
 
@@ -2845,6 +2867,92 @@ export class KuroCatEngine {
     }
   }
 
+  public setStarOrbitVisible(
+    visible: boolean,
+    style?: { tier?: 1 | 2 | 3 | 4; primary?: string; secondary?: string; glow?: string },
+  ): void {
+    const next = Boolean(visible);
+    if (style) {
+      if (style.tier) this.starOrbitStyle.tier = style.tier;
+      if (style.primary) this.starOrbitStyle.primary = style.primary;
+      if (style.secondary) this.starOrbitStyle.secondary = style.secondary;
+      if (style.glow) this.starOrbitStyle.glow = style.glow;
+    }
+    if (next !== this.starOrbitVisible) {
+      this.starOrbitVisible = next;
+      this.wakeAction();
+    }
+  }
+
+  public pulseStarOrbit(strength = 0.7): void {
+    if (!this.starOrbitVisible) return;
+    this.starOrbitPulse = Math.min(1, Math.max(this.starOrbitPulse, strength));
+  }
+
+  public setExternalGaze(nx: number | null, ny = 0.5, ttlMs = 450): void {
+    if (nx === null || !Number.isFinite(nx) || !Number.isFinite(ny)) {
+      this.externalGaze = null;
+      return;
+    }
+    this.externalGaze = {
+      nx: Math.max(0, Math.min(1, nx)),
+      ny: Math.max(0, Math.min(1, ny)),
+      until: performance.now() + Math.max(120, ttlMs),
+    };
+  }
+
+  public triggerPachinkoReaction(
+    action: PachinkoPetAction,
+    opts?: { side?: -1 | 1; intensity?: number; durationMs?: number },
+  ): void {
+    if (this.privacyMode) return;
+    const now = performance.now();
+    const k = Math.max(0.4, Math.min(1.5, opts?.intensity ?? 1));
+    const side = opts?.side ?? 1;
+    const dur = opts?.durationMs ?? 1400;
+
+    if (action === 'charge') {
+      this.wakeCat(now, 'gentle');
+      this.squashSpring.kick(0.75 * k);
+      this.spineLeanSpring.kick(side * 0.42 * k);
+      this.curiousUntil = Math.max(this.curiousUntil, now + Math.min(800, dur));
+      this.wakeAction(now);
+    } else if (action === 'bat') {
+      this.wakeCat(now, 'gentle');
+      this.squashSpring.kick(-0.9 * k);
+      this.spineLeanSpring.kick(side * 0.55 * k);
+      this.previewTailTap('enter');
+      this.pulseStarOrbit(0.95);
+      this.wakeAction(now);
+    } else if (action === 'combo_happy') {
+      this.triggerHappyDemo(Math.max(900, dur));
+      this.squashSpring.kick(-1.45 * k);
+      this.chinScratchEnergy = Math.max(this.chinScratchEnergy, 0.7 * k);
+      this.pulseStarOrbit(1);
+      this.wakeAction(now);
+    } else if (action === 'fever_dance') {
+      this.wakeCat(now, 'gentle');
+      this.pachinkoFeverUntil = Math.max(this.pachinkoFeverUntil, now + Math.max(1400, dur));
+      this.petEnergy = Math.max(this.petEnergy, 1.15);
+      if (this.animeChibi.isActive()) {
+        this.animeChibi.triggerCelebration(Math.max(1400, dur));
+      }
+      this.pulseStarOrbit(1);
+      this.wakeAction(now);
+    } else if (action === 'miss_pout') {
+      this.triggerCrossDemo();
+      this.headTiltSpring.kick(side * 0.85);
+    } else if (action === 'dizzy') {
+      if (this.isAnimeSprite2DBreed()) {
+        this.headTiltSpring.kick(side * 1.15);
+        this.squashSpring.kick(1.0);
+        this.wakeAction(now);
+      } else {
+        this.triggerDizzyDemo(Math.max(1600, dur));
+      }
+    }
+  }
+
   public isFishing2DSceneActive(): boolean {
     return Boolean(this.fishing2dHook && !this.treatActive);
   }
@@ -3416,6 +3524,9 @@ export class KuroCatEngine {
     this.annoy = 0;
     this.curiousUntil = -10000;
     this.petEnergy = Math.max(this.petEnergy, Math.min(3.5, 0.8 + durationMs / 1000));
+    if (this.animeChibi.isActive()) {
+      this.animeChibi.triggerCelebration(durationMs);
+    }
   }
 
   /** AI Companion trigger: gently wakes up the cat from sleep and clears transient expressions. */
@@ -4443,6 +4554,19 @@ export class KuroCatEngine {
     if (this.santaHatVisible) {
       this.santaHatPhase = (this.santaHatPhase + dt * 2.2) % (Math.PI * 2);
     }
+    if (this.starOrbitVisible && this.sleepAmount < 0.92) {
+      const orbitSpeed = 1.25 + this.starOrbitPulse * 2.1 + (now < this.pachinkoFeverUntil ? 1.4 : 0);
+      this.starOrbitPhase = (this.starOrbitPhase + dt * orbitSpeed) % (Math.PI * 2);
+      if (this.starOrbitPulse > 0) {
+        this.starOrbitPulse = Math.max(0, this.starOrbitPulse - dt * 2.4);
+      }
+      this.starOrbitStyle.pulse = this.starOrbitPulse;
+    }
+    if (now < this.pachinkoFeverUntil && !this.privacyMode) {
+      this.pachinkoFeverPhase = (this.pachinkoFeverPhase + dt * 6.8) % (Math.PI * 2);
+      this.headTiltSpring.kick(Math.sin(this.pachinkoFeverPhase) * dt * 5.2);
+      this.squashSpring.kick(Math.cos(this.pachinkoFeverPhase * 2) * dt * 3.4);
+    }
 
     // Cross-platform lost-MouseUp safety fallback (Fixes #4 on macOS/Linux/web; Windows also reconciles via GetAsyncKeyState)
     const MOUSE_STUCK_FALLBACK_MS = 10_000;
@@ -5438,6 +5562,13 @@ export class KuroCatEngine {
       const huffX = this.crossHuffDir * 0.72 * this.crossAmount;
       targetGazeX = targetGazeX * (1 - this.crossAmount * 0.62) + huffX * 0.62;
     }
+    const extGazeActive = Boolean(this.externalGaze && now < this.externalGaze.until && !this.privacyMode);
+    if (extGazeActive && this.externalGaze) {
+      const egx = Math.tanh((this.externalGaze.nx - 0.5) * 2.6);
+      const egy = Math.tanh((this.externalGaze.ny - 0.36) * 2.4);
+      targetGazeX = egx;
+      targetGazeY = egy;
+    }
     if (this.treatActive && this.treatPhase !== 'idle') {
       const mouth = this.getTreatMouth2D();
       targetGazeX = Math.tanh((this.treatTipX - mouth.x) / 76);
@@ -5457,6 +5588,7 @@ export class KuroCatEngine {
     const lookFace = act && act.kind === 'look' ? act.side * 5.5 * actEnv : 0;
     const tailGlanceFace = this.tailGlanceAmount * 7.0;
     const thinkFace = (-3.8 + Math.sin(this.thinkPhase * 0.5) * 2.2) * this.thinkAmt;
+    const extGazeFace = extGazeActive && this.externalGaze ? Math.tanh((this.externalGaze.nx - 0.5) * 2.4) * 8.2 : 0;
     const treatFace =
       this.treatActive && this.treatPhase !== 'idle'
         ? this.treatPhase === 'afterglow'
@@ -5467,14 +5599,16 @@ export class KuroCatEngine {
       ? 0
       : this.treatActive && this.treatPhase !== 'idle'
         ? treatFace
-        : gx * (5.2 + curiousClamped * 3.8) * (1 - this.crossAmount * 0.75) * (1 - this.tailGlanceAmount * 0.7) * (1 - this.thinkAmt * 0.75) +
-          huffFace +
-          lookFace +
-          tailGlanceFace +
-          thinkFace +
-          this.spineLean * 8.0 +
-          this.typingSway * 8.5 +
-          pureTypingGlance * 1.5;
+        : extGazeActive
+          ? extGazeFace + this.spineLean * 6.0
+          : gx * (5.2 + curiousClamped * 3.8) * (1 - this.crossAmount * 0.75) * (1 - this.tailGlanceAmount * 0.7) * (1 - this.thinkAmt * 0.75) +
+            huffFace +
+            lookFace +
+            tailGlanceFace +
+            thinkFace +
+            this.spineLean * 8.0 +
+            this.typingSway * 8.5 +
+            pureTypingGlance * 1.5;
     this.faceTurnX = this.faceTurnSpring.step(targetFaceTurn, dt);
 
     for (const anim of this.keyAnims.values()) {
@@ -5959,6 +6093,20 @@ export class KuroCatEngine {
         ctx.rotate(rot);
         ctx.translate(-pivotX, -pivotY);
       }
+      const showAnimeOrbit = this.starOrbitVisible && !this.privacyMode && !this.treatActive && peekP < 0.35;
+      const animeOrbitAnchor = showAnimeOrbit ? anime.getDesktopCrownAnchor(now, layout) : null;
+      if (showAnimeOrbit && animeOrbitAnchor) {
+        this.starOrbitStyle.headwearLift = this.crownVisible || this.santaHatVisible ? 14 : 4;
+        drawStarOrbit2DBack(
+          ctx,
+          animeOrbitAnchor.x,
+          animeOrbitAnchor.y,
+          56,
+          animeOrbitAnchor.tilt,
+          this.starOrbitPhase,
+          this.starOrbitStyle,
+        );
+      }
       anime.renderBody(ctx, now, layout, peekP);
       if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = anime.getDesktopCrownAnchor(now, layout);
@@ -5966,6 +6114,17 @@ export class KuroCatEngine {
       } else if (this.santaHatVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = anime.getDesktopCrownAnchor(now, layout);
         drawSantaHat2D(ctx, anchor.x, anchor.y - 14, anchor.tilt, this.santaHatPhase, 0.94);
+      }
+      if (showAnimeOrbit && animeOrbitAnchor) {
+        drawStarOrbit2DFront(
+          ctx,
+          animeOrbitAnchor.x,
+          animeOrbitAnchor.y,
+          56,
+          animeOrbitAnchor.tilt,
+          this.starOrbitPhase,
+          this.starOrbitStyle,
+        );
       }
       ctx.restore();
 
@@ -6125,6 +6284,20 @@ export class KuroCatEngine {
         ctx.rotate(rot);
         ctx.translate(-pivotX, -pivotY);
       }
+      const showPlazaOrbit = this.starOrbitVisible && !this.privacyMode && !this.treatActive && peekP < 0.35;
+      const plazaOrbitAnchor = showPlazaOrbit ? this.plazaSprite2d.getCrownAnchor() : null;
+      if (showPlazaOrbit && plazaOrbitAnchor) {
+        this.starOrbitStyle.headwearLift = this.crownVisible || this.santaHatVisible ? 12 : 2;
+        drawStarOrbit2DBack(
+          ctx,
+          plazaOrbitAnchor.x,
+          plazaOrbitAnchor.y,
+          54,
+          plazaOrbitAnchor.tilt,
+          this.starOrbitPhase,
+          this.starOrbitStyle,
+        );
+      }
       this.plazaSprite2d.renderBody(ctx, spriteState);
       if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = this.plazaSprite2d.getCrownAnchor();
@@ -6132,6 +6305,17 @@ export class KuroCatEngine {
       } else if (this.santaHatVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
         const anchor = this.plazaSprite2d.getCrownAnchor();
         drawSantaHat2D(ctx, anchor.x, anchor.y - 12, anchor.tilt, this.santaHatPhase, 0.92);
+      }
+      if (showPlazaOrbit && plazaOrbitAnchor) {
+        drawStarOrbit2DFront(
+          ctx,
+          plazaOrbitAnchor.x,
+          plazaOrbitAnchor.y,
+          54,
+          plazaOrbitAnchor.tilt,
+          this.starOrbitPhase,
+          this.starOrbitStyle,
+        );
       }
       ctx.restore();
 
@@ -6266,6 +6450,18 @@ export class KuroCatEngine {
       ctx.restore();
     }
 
+    const showCatOrbit = !fishingRc && this.starOrbitVisible && !this.privacyMode && !this.treatActive && peekP < 0.35;
+    let catOrbitCx = 0;
+    let catOrbitCy = 0;
+    if (showCatOrbit) {
+      const headCenter = this.spinePoint(0.24, breath);
+      const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
+      catOrbitCx = headCenter.x + purrShift - crownRelY * Math.sin(this.headTilt);
+      catOrbitCy = headCenter.y + crownRelY * Math.cos(this.headTilt);
+      this.starOrbitStyle.headwearLift = this.crownVisible || this.santaHatVisible || this.headphonesOn ? 14 : 4;
+      drawStarOrbit2DBack(ctx, catOrbitCx, catOrbitCy, 52, this.headTilt, this.starOrbitPhase, this.starOrbitStyle);
+    }
+
     // Layer 3: Exact measured spine-deformable cat silhouette (ears, cheeks, neck, pear belly, grounded hind feet, eyes & tiny whiskers)
     this.drawCatBody(ctx, breath, purrShift);
 
@@ -6336,6 +6532,9 @@ export class KuroCatEngine {
         const cx = hcx - crownRelY * Math.sin(this.headTilt);
         const cy = hcy + crownRelY * Math.cos(this.headTilt);
         drawSantaHat2D(ctx, cx, cy - 8, this.headTilt, this.santaHatPhase, 1.02);
+      }
+      if (showCatOrbit) {
+        drawStarOrbit2DFront(ctx, catOrbitCx, catOrbitCy, 52, this.headTilt, this.starOrbitPhase, this.starOrbitStyle);
       }
       this.drawCatAliveFx(ctx, performance.now(), breath);
     }
