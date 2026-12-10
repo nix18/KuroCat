@@ -56,6 +56,9 @@ import {
 } from './knittingState';
 import {
   MAX_CHARGED_GOLD_MARBLES,
+  MOUSE_CLICK_CHARGE_WEIGHT,
+  MOUSE_CLICK_COMPANION_WEIGHT,
+  MOUSE_WHEEL_COMPANION_WEIGHT,
   PACHINKO_CHANNEL_NAME,
   PACHINKO_STORAGE_KEY,
   applySilentTypingCharge,
@@ -1398,6 +1401,7 @@ let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
 let pachinkoLastOverlayCapture = false;
 let pachinkoCompanionUiHovered = false;
+let lastPachinkoMouseWheelAt = 0;
 const PACHINKO_IDLE_DISPOSE_MS = 8000;
 const pachinkoChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(PACHINKO_CHANNEL_NAME) : null;
@@ -5868,6 +5872,31 @@ async function bootstrap(): Promise<void> {
         if (!isFishingSelfClick) {
           recordFocusFishingInput({ kind: 'mouse' });
         }
+        const isPachinkoSelfClick =
+          pachinkoSnapshot.active &&
+          (pachinkoPersisted.playMode === 'manual' ||
+            pachinkoCompanionUiHovered ||
+            Boolean(pachinkoController?.isModalOpen()));
+        if (!isFishingSelfClick && !isPachinkoSelfClick) {
+          recordPachinkoTypingCharge(MOUSE_CLICK_CHARGE_WEIGHT);
+          if (!privacyActive) {
+            const btn = p.button === 'right' ? 'right' : p.button === 'middle' ? 'middle' : 'left';
+            const pulseAmt = btn === 'middle' ? 0.85 : 0.55;
+            if (active3d && engine3d) engine3d.pulseStarOrbit(pulseAmt);
+            else engine?.pulseStarOrbit(pulseAmt);
+            if (pachinkoSnapshot.active && pachinkoController) {
+              // Desk mouse sits on the left flank (~0.18) in cat view / right flank (~0.82) in viewer view
+              const mouseNormX = settings.keyboardOrientation === 'viewer' ? 0.82 : 0.18;
+              const normX = btn === 'right' ? 1 - mouseNormX : mouseNormX;
+              pachinkoController.onGlobalMouseInput({
+                button: btn,
+                normX,
+                weight: MOUSE_CLICK_COMPANION_WEIGHT,
+                triggerTailWhip: btn === 'middle',
+              });
+            }
+          }
+        }
         if (fishingSnapshot.active || cafeModeActive) {
           if (cafeModeActive && !privacyActive && !document.hasFocus()) {
             cafeController?.onTypingActivity();
@@ -5924,6 +5953,28 @@ async function bootstrap(): Promise<void> {
           break;
         }
         agentCompanion.notifyRealUserInput();
+        if (!privacyActive) {
+          const wheelNow = performance.now();
+          if (wheelNow - lastPachinkoMouseWheelAt >= 240) {
+            lastPachinkoMouseWheelAt = wheelNow;
+            recordPachinkoTypingCharge(MOUSE_WHEEL_COMPANION_WEIGHT);
+            if (active3d && engine3d) engine3d.pulseStarOrbit(0.28);
+            else engine?.pulseStarOrbit(0.28);
+            if (
+              pachinkoSnapshot.active &&
+              pachinkoController &&
+              pachinkoPersisted.playMode === 'companion' &&
+              !pachinkoController.isModalOpen()
+            ) {
+              const wheelNormX = settings.keyboardOrientation === 'viewer' ? 0.82 : 0.18;
+              pachinkoController.onGlobalMouseInput({
+                button: 'wheel',
+                normX: wheelNormX,
+                weight: MOUSE_WHEEL_COMPANION_WEIGHT,
+              });
+            }
+          }
+        }
         if (active3d && engine3d) engine3d.onMouseWheel(p.delta);
         else engine?.onMouseWheel(p.delta);
         break;

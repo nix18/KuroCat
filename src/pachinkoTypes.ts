@@ -33,11 +33,25 @@ export interface PachinkoGlobalKeyInput {
   isEnterOrSpace: boolean;
 }
 
+export interface PachinkoGlobalMouseInput {
+  button: 'left' | 'right' | 'middle' | 'wheel';
+  /** Normalized launch/ripple X coordinate in [0.12, 0.88]. */
+  normX: number;
+  /** Weighted progress toward KEYS_PER_COMPANION_LAUNCH (mouse clicks count 4x vs single keys). */
+  weight: number;
+  triggerTailWhip?: boolean;
+}
+
 export const PACHINKO_STORAGE_KEY = 'kurocat_pachinko_v1';
 export const PACHINKO_CHANNEL_NAME = 'kurocat-pachinko-v1';
 export const KEYS_PER_PACHINKO_MARBLE = 150;
 export const KEYS_PER_GOLD_CHARGE = 120;
 export const KEYS_PER_COMPANION_LAUNCH = 12;
+/** Mouse clicks happen much less often than typing: 3 clicks (3 * 4 = 12) launch a companion starball! */
+export const MOUSE_CLICK_COMPANION_WEIGHT = 4;
+/** Silent Gold/Focus marble charge weight per mouse click (4x a single keystroke). */
+export const MOUSE_CLICK_CHARGE_WEIGHT = 4;
+export const MOUSE_WHEEL_COMPANION_WEIGHT = 1;
 export const INITIAL_FOCUS_MARBLES = 5;
 export const MAX_CHARGED_GOLD_MARBLES = 5;
 export const MARBLES_PER_RUN = 5;

@@ -212,4 +212,10 @@ test('V3 typing-linked pinball: keycap launch, paw flippers, tail whip, crystal 
   assert.equal(norm.starOrbitTier, 2);
   assert.equal(norm.wearStarOrbit, true);
   assert.equal(norm.playMode, 'companion');
+
+  // 7. Mouse lower-threshold trigger weights (3 clicks = 1 companion starball, 4x silent gold charge)
+  assert.equal(types.KEYS_PER_COMPANION_LAUNCH / types.MOUSE_CLICK_COMPANION_WEIGHT, 3);
+  assert.ok(types.MOUSE_CLICK_CHARGE_WEIGHT >= 4);
+  const after30Clicks = types.applySilentTypingCharge(types.normalizePachinkoPersisted({}), 30 * types.MOUSE_CLICK_CHARGE_WEIGHT);
+  assert.equal(after30Clicks.gainedGoldMarbles, 1, '30 mouse clicks must silently charge 1 Gold Marble');
 });

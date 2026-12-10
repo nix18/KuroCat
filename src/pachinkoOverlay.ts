@@ -15,6 +15,7 @@ import {
   type PachinkoBoardId,
   type PachinkoCallbacks,
   type PachinkoGlobalKeyInput,
+  type PachinkoGlobalMouseInput,
   type PachinkoMenuCommand,
   type PachinkoPersistedState,
   type PachinkoPlayMode,
@@ -384,24 +385,65 @@ export class PachinkoOverlayController {
 
     // Companion Mode: every KEYS_PER_COMPANION_LAUNCH keystrokes pops a Starball right off that keycap!
     if (this.persisted.playMode === 'companion') {
-      this.companionKeyCounter += 1;
-      if (this.companionKeyCounter >= KEYS_PER_COMPANION_LAUNCH) {
-        this.companionKeyCounter = 0;
-        const useGold = this.persisted.chargedGoldMarbles > 0;
-        if (this.sim.launchFromKeycap(input.keyNormX, useGold, false)) {
-          if (useGold) {
-            this.persisted.chargedGoldMarbles = Math.max(0, this.persisted.chargedGoldMarbles - 1);
-          }
-          this.persisted.typingLaunches += 1;
-          this.audio.playLaunch();
-          this.callbacks.onPetAction?.('charge', {
-            side: input.isLeftHalf ? -1 : 1,
-            intensity: 0.72,
-            durationMs: 420,
-          });
-          this.flushCompanionProgress();
-          this.emitSnapshot();
+      this.advanceCompanionLaunch(1, input.keyNormX, input.isLeftHalf);
+    }
+  }
+
+  /**
+   * Real-time OS global mouse handler with a much lower trigger threshold than keyboard
+   * (e.g. 3 mouse clicks = 1 companion starball, plus paw flipper saves & wheel charge).
+   */
+  onGlobalMouseInput(input: PachinkoGlobalMouseInput): void {
+    if (!this.active || this.sleeping) return;
+    const nowSec = performance.now() / 1000;
+    const ch = this.callbacks.getCharacterTheme();
+    const pal = resolvePaletteForTheme(this.persisted.themeId, ch);
+
+    this.idleQuietSec = 0;
+    this.wakeLoop();
+
+    const normX = Math.max(0.12, Math.min(0.88, input.normX));
+    const isLeftHalf = input.button === 'left' || (input.button === 'wheel' && normX < 0.5);
+    const impulseEvents = this.sim.applyTypingImpulse(
+      nowSec,
+      normX,
+      isLeftHalf,
+      input.button === 'right' ? pal.secondary : pal.primary,
+    );
+    if (impulseEvents.length > 0) {
+      this.handleEvents(impulseEvents);
+    }
+
+    if (input.triggerTailWhip) {
+      const tailEvents = this.sim.triggerTailWhip(normX);
+      if (tailEvents.length > 0) {
+        this.handleEvents(tailEvents);
+      }
+    }
+
+    if (this.persisted.playMode === 'companion' && input.weight > 0) {
+      this.advanceCompanionLaunch(input.weight, normX, isLeftHalf);
+    }
+  }
+
+  private advanceCompanionLaunch(weight: number, normX: number, isLeftHalf: boolean): void {
+    this.companionKeyCounter += Math.max(1, Math.round(weight));
+    if (this.companionKeyCounter >= KEYS_PER_COMPANION_LAUNCH) {
+      this.companionKeyCounter = this.companionKeyCounter % KEYS_PER_COMPANION_LAUNCH;
+      const useGold = this.persisted.chargedGoldMarbles > 0;
+      if (this.sim.launchFromKeycap(normX, useGold, false)) {
+        if (useGold) {
+          this.persisted.chargedGoldMarbles = Math.max(0, this.persisted.chargedGoldMarbles - 1);
         }
+        this.persisted.typingLaunches += 1;
+        this.audio.playLaunch();
+        this.callbacks.onPetAction?.('charge', {
+          side: isLeftHalf ? -1 : 1,
+          intensity: 0.72,
+          durationMs: 420,
+        });
+        this.flushCompanionProgress();
+        this.emitSnapshot();
       }
     }
   }
