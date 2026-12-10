@@ -1751,6 +1751,14 @@ function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
       syncStarOrbitToEngines();
       broadcastPachinkoSnapshot(true);
     }
+  } else if (cmd.action === 'set-mcp-trigger') {
+    const enabled = Boolean(cmd.enabled);
+    pachinkoPersisted = { ...pachinkoPersisted, mcpTrigger: enabled };
+    pachinkoController?.setMcpTrigger(enabled);
+    pachinkoSnapshot = pachinkoController
+      ? pachinkoController.getSnapshot()
+      : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+    broadcastPachinkoSnapshot(true);
   }
 }
 
@@ -3048,6 +3056,35 @@ const agentCompanion = new AgentCompanionController({
     !settings.soundMuted &&
     normalizeVolume(settings.soundVolume) > 0.001,
   isTypingBlocked: () => Boolean(fishingSnapshot.active || fishingController?.isActive() || treatModeActive || cafeModeActive),
+  onSyntheticKeyDown: (vk, kind) => {
+    if (!pachinkoPersisted.mcpTrigger || privacyActive) return;
+    recordPachinkoTypingCharge(1);
+    const spec = resolveKeyByVk(vk, settings.keyboardLayout);
+    const kbDef = getKeyboardLayout(settings.keyboardLayout);
+    const rawNormX = spec
+      ? (spec.uStart + spec.uWidth * 0.5) / Math.max(1, kbDef.totalUnits)
+      : 0.5;
+    const keyNormX = settings.keyboardOrientation === 'cat' ? 1 - rawNormX : rawNormX;
+    const isEnterOrSpace = vk === 13 || vk === 32 || spec?.id === 'enter' || spec?.id === 'space';
+    const isTailKey = kind === 'tail_pat' || isEnterOrSpace;
+    const pulseAmt = isTailKey ? 0.85 : 0.42;
+    if (active3d && engine3d) engine3d.pulseStarOrbit(pulseAmt);
+    else engine?.pulseStarOrbit(pulseAmt);
+    if (
+      pachinkoSnapshot.active &&
+      pachinkoController &&
+      pachinkoPersisted.playMode === 'companion' &&
+      !pachinkoController.isModalOpen()
+    ) {
+      pachinkoController.onGlobalKeyDown({
+        vk,
+        keyNormX: Math.max(0.12, Math.min(0.88, keyNormX)),
+        isLeftHalf: keyNormX < 0.5,
+        isTailKey,
+        isEnterOrSpace,
+      });
+    }
+  },
   onLayoutChange: () => scheduleAgentBubbleLayout(),
 });
 

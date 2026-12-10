@@ -13545,13 +13545,13 @@ mod release_url_tests {
     fn fork_repo_release_urls_are_allowed_and_version_matches_release_tag() {
         assert!(is_allowed_release_url(updater::REPO_RELEASES_PAGE));
         assert!(is_allowed_release_url(
-            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.5"
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.6"
         ));
         assert!(is_allowed_release_url(
             "https://github.com/qianyiai/KuroCat/releases/latest"
         ));
         assert!(!is_allowed_release_url("https://github.com/evil/KuroCat/releases"));
         assert!(!is_allowed_release_url("https://github.com/nix18/KuroCat/\nfoo"));
-        assert_eq!(updater::CURRENT_VERSION, "5.2.3.5");
+        assert_eq!(updater::CURRENT_VERSION, "5.2.3.6");
     }
 }

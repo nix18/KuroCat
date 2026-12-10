@@ -188,6 +188,8 @@ export interface AgentCompanionOptions {
   allowSound: () => boolean;
   /** Returns true when pet is busy in an exclusive activity (e.g. fishing / treat feeding) — keeps status bubble visible while pausing virtual typing & disruptive pet actions. */
   isTypingBlocked?: () => boolean;
+  /** Optional hook fired whenever MCP / AI companion drives a synthetic coding key or tail pat. */
+  onSyntheticKeyDown?: (vk: number, kind: 'typing' | 'tail_pat') => void;
   onLayoutChange?: () => void;
 }
 
@@ -197,6 +199,7 @@ export class AgentCompanionController {
   private readonly is3DTarget: () => boolean;
   private readonly allowSound: () => boolean;
   private readonly isTypingBlocked?: () => boolean;
+  private readonly onSyntheticKeyDown?: (vk: number, kind: 'typing' | 'tail_pat') => void;
   private readonly onLayoutChange?: () => void;
 
   private activeStatus: AgentStatusKind = 'idle';
@@ -234,6 +237,7 @@ export class AgentCompanionController {
     this.is3DTarget = opts.is3DTarget;
     this.allowSound = opts.allowSound;
     this.isTypingBlocked = opts.isTypingBlocked;
+    this.onSyntheticKeyDown = opts.onSyntheticKeyDown;
     this.onLayoutChange = opts.onLayoutChange;
   }
 
@@ -533,6 +537,7 @@ export class AgentCompanionController {
           target.onKeyDown(0x0d, false);
           window.setTimeout(() => target.onKeyUp(0x0d), 140);
         }
+        this.onSyntheticKeyDown?.(0x0d, 'tail_pat');
         break;
     }
   }
@@ -642,6 +647,7 @@ export class AgentCompanionController {
       if (target) {
         const vk = this.pickNextCodingVk(endOfBurst);
         target.onKeyDown(vk, false, false, true);
+        this.onSyntheticKeyDown?.(vk, 'typing');
         this.heldVirtualVks.add(vk);
         const holdMs = 42 + Math.floor(Math.random() * 73);
         const rid = window.setTimeout(() => {

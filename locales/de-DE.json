@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} +1 Aurora-Sternbonbon",
     "loot_candy_chest": "{icon} +1 Truhen-Sternbonbon",
     "loot_feed_now": "Füttern",
-    "loot_celebrate_now": "Feiern ✨"
+    "loot_celebrate_now": "Feiern ✨",
+    "mcp_trigger_label": "🤖 MCP / AI-Auslöser"
   }
 }

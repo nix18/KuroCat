@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} +1 doce aurora",
     "loot_candy_chest": "{icon} +1 doce do baú",
     "loot_feed_now": "Dar agora",
-    "loot_celebrate_now": "Celebrar ✨"
+    "loot_celebrate_now": "Celebrar ✨",
+    "mcp_trigger_label": "🤖 Gatilho MCP / IA"
   }
 }

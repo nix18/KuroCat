@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} +1 Aurora Star Candy",
     "loot_candy_chest": "{icon} +1 Chest Star Candy",
     "loot_feed_now": "Feed Now",
-    "loot_celebrate_now": "Celebrate ✨"
+    "loot_celebrate_now": "Celebrate ✨",
+    "mcp_trigger_label": "🤖 MCP / AI Trigger"
   }
 }

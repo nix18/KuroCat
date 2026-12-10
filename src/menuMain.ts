@@ -664,6 +664,7 @@ function syncPachinkoUI(): void {
   }
   setToggleSwitch('sw-wear-star-orbit', wearOrbit);
   setToggleSwitch('sw-pachinko-wear-star-orbit', wearOrbit);
+  setToggleSwitch('sw-pachinko-mcp-trigger', Boolean(pachinkoState.mcpTrigger));
 
   document.querySelectorAll<HTMLButtonElement>('[data-pachinkoplay]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.pachinkoplay === pachinkoState.playMode);
@@ -2671,6 +2672,13 @@ async function bootstrap(): Promise<void> {
             sendPachinkoCommand({ action: 'set-wear-star-orbit', wear: nextWear });
           }
           break;
+        case 'toggle-pachinko-mcp-trigger': {
+          const nextMcp = !pachinkoState.mcpTrigger;
+          pachinkoState.mcpTrigger = nextMcp;
+          syncPachinkoUI();
+          sendPachinkoCommand({ action: 'set-mcp-trigger', enabled: nextMcp });
+          break;
+        }
         case 'toggle-gold-rod':
           if (fishingState.goldRodUnlocked || fishingState.crownUnlocked) {
             const nextUse = !fishingState.useGoldRod;

@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} オーロラ星キャンディ ×1",
     "loot_candy_chest": "{icon} 宝箱星キャンディ ×1",
     "loot_feed_now": "今すぐあげる",
-    "loot_celebrate_now": "お祝い ✨"
+    "loot_celebrate_now": "お祝い ✨",
+    "mcp_trigger_label": "🤖 MCP / AI 連動"
   }
 }

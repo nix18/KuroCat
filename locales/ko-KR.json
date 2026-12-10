@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} 오로라 별사탕 ×1",
     "loot_candy_chest": "{icon} 상자 별사탕 ×1",
     "loot_feed_now": "바로 주기",
-    "loot_celebrate_now": "축하하기 ✨"
+    "loot_celebrate_now": "축하하기 ✨",
+    "mcp_trigger_label": "🤖 MCP / AI 연동"
   }
 }

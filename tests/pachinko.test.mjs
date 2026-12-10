@@ -218,4 +218,8 @@ test('V3 typing-linked pinball: keycap launch, paw flippers, tail whip, crystal 
   assert.ok(types.MOUSE_CLICK_CHARGE_WEIGHT >= 4);
   const after30Clicks = types.applySilentTypingCharge(types.normalizePachinkoPersisted({}), 30 * types.MOUSE_CLICK_CHARGE_WEIGHT);
   assert.equal(after30Clicks.gainedGoldMarbles, 1, '30 mouse clicks must silently charge 1 Gold Marble');
+
+  // 8. Optional MCP / AI synthetic key trigger defaults true & persists false cleanly
+  assert.equal(types.normalizePachinkoPersisted({}).mcpTrigger, true);
+  assert.equal(types.normalizePachinkoPersisted({ mcpTrigger: false }).mcpTrigger, false);
 });

@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} +1 caramelo aurora",
     "loot_candy_chest": "{icon} +1 caramelo de cofre",
     "loot_feed_now": "Dar ahora",
-    "loot_celebrate_now": "Celebrar ✨"
+    "loot_celebrate_now": "Celebrar ✨",
+    "mcp_trigger_label": "🤖 Disparo MCP / IA"
   }
 }

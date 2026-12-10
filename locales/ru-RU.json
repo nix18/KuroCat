@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} +1 звёздная конфета",
     "loot_candy_chest": "{icon} +1 конфета из сундука",
     "loot_feed_now": "Покормить",
-    "loot_celebrate_now": "Отметить ✨"
+    "loot_celebrate_now": "Отметить ✨",
+    "mcp_trigger_label": "🤖 Триггер MCP / ИИ"
   }
 }

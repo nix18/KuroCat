@@ -333,6 +333,13 @@ export class PachinkoOverlayController {
     this.emitSnapshot();
   }
 
+  setMcpTrigger(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.persisted.mcpTrigger === next) return;
+    this.persisted.mcpTrigger = next;
+    this.emitSnapshot();
+  }
+
   setBoard(boardId: PachinkoBoardId): void {
     this.persisted.boardId = boardId;
     this.sim.setBoard(boardId);

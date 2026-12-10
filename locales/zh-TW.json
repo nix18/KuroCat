@@ -674,6 +674,7 @@
     "loot_candy_clear": "{icon} 極光清台星糖 ×1",
     "loot_candy_chest": "{icon} 星晶寶箱星糖 ×1",
     "loot_feed_now": "立刻餵 TA",
-    "loot_celebrate_now": "餵星糖 ✨"
+    "loot_celebrate_now": "餵星糖 ✨",
+    "mcp_trigger_label": "🤖 MCP / AI 連動"
   }
 }

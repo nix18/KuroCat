@@ -179,6 +179,8 @@ export interface PachinkoPersistedState {
   chargedGoldMarbles: number;
   starOrbitTier: PachinkoStarOrbitTier;
   wearStarOrbit: boolean;
+  /** Whether synthetic key/tail actions driven by MCP / AI coding companion also trigger Starlight Pachinko. */
+  mcpTrigger: boolean;
   discoveredRelics: PachinkoRelicId[];
   unlockedThemes: PachinkoThemeId[];
 }
@@ -200,7 +202,8 @@ export type PachinkoMenuCommand =
   | { action: 'set-play-mode'; mode: PachinkoPlayMode }
   | { action: 'set-board'; boardId: PachinkoBoardId }
   | { action: 'set-theme'; themeId: PachinkoThemeId }
-  | { action: 'set-wear-star-orbit'; wear: boolean };
+  | { action: 'set-wear-star-orbit'; wear: boolean }
+  | { action: 'set-mcp-trigger'; enabled: boolean };
 
 export interface PachinkoCallbacks {
   onSnapshotChange(snapshot: PachinkoSnapshot): void;
@@ -248,6 +251,7 @@ export const DEFAULT_PACHINKO_PERSISTED: PachinkoPersistedState = {
   chargedGoldMarbles: 1,
   starOrbitTier: 0,
   wearStarOrbit: false,
+  mcpTrigger: true,
   discoveredRelics: [],
   unlockedThemes: ['skin_sync', 'starlight'],
 };
@@ -420,6 +424,7 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
     chargedGoldMarbles: nonNegInt(obj.chargedGoldMarbles, 1, MAX_CHARGED_GOLD_MARBLES),
     starOrbitTier,
     wearStarOrbit,
+    mcpTrigger: typeof obj.mcpTrigger === 'boolean' ? obj.mcpTrigger : true,
     discoveredRelics,
     unlockedThemes,
   };
