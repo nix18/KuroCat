@@ -353,6 +353,7 @@ pub(crate) struct LinuxInputRegionSpec {
     pub right_offset_log: i32,
     pub is_2d_stage: bool,
     pub picker_rects: Option<[(i32, i32, i32, i32); 3]>,
+    pub overlay_control_rects: Vec<(i32, i32, i32, i32)>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -437,6 +438,27 @@ fn push_oval_scanline_bands(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn push_clamped_logical_rect(
+    rects: &mut Vec<(i32, i32, i32, i32)>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    win_w: i32,
+    win_h: i32,
+) {
+    if w > 0 && h > 0 {
+        let cx0 = x.clamp(0, win_w);
+        let cy0 = y.clamp(0, win_h);
+        let cx1 = (x + w).clamp(cx0, win_w);
+        let cy1 = (y + h).clamp(cy0, win_h);
+        if cx1 > cx0 && cy1 > cy0 {
+            rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
+        }
+    }
+}
+
 /// Computes the exact logical-pixel input region matching `is_over_interactive_silhouette`,
 /// update banner, and tail-picker overlays.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -476,6 +498,9 @@ pub(crate) fn build_linux_input_region_shape(
             .ceil() as i32)
                 .clamp(1, spec.win_log_h);
             locked_rects.push((0, 0, spec.win_log_w, top_h));
+        }
+        for &(x, y, w, h) in &spec.overlay_control_rects {
+            push_clamped_logical_rect(&mut locked_rects, x, y, w, h, spec.win_log_w, spec.win_log_h);
         }
         return if locked_rects.is_empty() {
             LinuxInputRegionShape::Empty
@@ -610,16 +635,11 @@ pub(crate) fn build_linux_input_region_shape(
 
     if let Some(picker_rects) = spec.picker_rects {
         for &(x, y, w, h) in &picker_rects {
-            if w > 0 && h > 0 {
-                let cx0 = x.clamp(0, win_w);
-                let cy0 = y.clamp(0, win_h);
-                let cx1 = (x + w).clamp(cx0, win_w);
-                let cy1 = (y + h).clamp(cy0, win_h);
-                if cx1 > cx0 && cy1 > cy0 {
-                    rects.push((cx0, cy0, cx1 - cx0, cy1 - cy0));
-                }
-            }
+            push_clamped_logical_rect(&mut rects, x, y, w, h, win_w, win_h);
         }
+    }
+    for &(x, y, w, h) in &spec.overlay_control_rects {
+        push_clamped_logical_rect(&mut rects, x, y, w, h, win_w, win_h);
     }
 
     if rects.is_empty() {
@@ -723,6 +743,7 @@ mod tests {
             right_offset_log: 0,
             is_2d_stage: false,
             picker_rects: None,
+            overlay_control_rects: Vec::new(),
         };
         let shape = build_linux_input_region_shape(&base);
         // Cat center, tail, and keyboard must ALWAYS be clickable
@@ -857,8 +878,19 @@ mod tests {
         let restored_locked = build_linux_input_region_shape(&LinuxInputRegionSpec {
             full_capture: false,
             locked: true,
-            ..base
+            ..base.clone()
         });
         assert_eq!(restored_locked, LinuxInputRegionShape::Empty);
+
+        // Companion overlay passthrough keeps static toolbar/modal control rects in the native
+        // input region even while `locked = true` so Wayland/XWayland pointer re-entry never deadlocks.
+        let companion_passthrough = build_linux_input_region_shape(&LinuxInputRegionSpec {
+            full_capture: false,
+            locked: true,
+            overlay_control_rects: vec![(110, 404, 200, 32)],
+            ..base
+        });
+        assert!(point_in_shape(&companion_passthrough, 200, 418)); // toolbar remains clickable
+        assert!(!point_in_shape(&companion_passthrough, 200, 215)); // pet center passes through
     }
 }

@@ -65,6 +65,7 @@ import {
   buildPachinkoSnapshot,
   ensureLuminousHex,
   loadPachinkoPersisted,
+  mergePachinkoPersisted,
   normalizePachinkoPersisted,
   resolvePaletteForTheme,
   savePachinkoPersisted,
@@ -1354,9 +1355,10 @@ function startTreatModeDesktop(flavor?: string): void {
   }
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
@@ -1396,10 +1398,16 @@ let pachinkoPersisted: PachinkoPersistedState = loadPachinkoPersisted();
 let pachinkoSnapshot: PachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, { active: false });
 let pachinkoController: PachinkoOverlayController | null = null;
 let pachinkoLoadingPromise: Promise<PachinkoOverlayController | null> | null = null;
+let pachinkoStartSeq = 0;
+let pachinkoStartPending = false;
+let pachinkoLastSavedRev = pachinkoPersisted.stateRevision;
+let pachinkoLastSavedContentKey = '';
 let pachinkoIdleDisposeTimer: number | null = null;
 let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
 let pachinkoLastOverlayCapture = false;
+let pachinkoLastOverlayPassthrough = false;
+let pachinkoLastControlRectsKey = '';
 let pachinkoCompanionUiHovered = false;
 let lastPachinkoMouseWheelAt = 0;
 const PACHINKO_IDLE_DISPOSE_MS = 8000;
@@ -1467,22 +1475,72 @@ function syncKeyBubblesForPachinko(): void {
   if (engine3d) engine3d.showKeyBubbles = show;
 }
 
+function collectPachinkoControlRects(): Array<[number, number, number, number]> {
+  if (!pachinkoSnapshot.active) return [];
+  const rects: Array<[number, number, number, number]> = [];
+  for (const el of [pachinkoTopBarEl, pachinkoModalEl]) {
+    if (!el || el.classList.contains('hidden')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      rects.push([
+        Math.max(0, Math.floor(r.left - 4)),
+        Math.max(0, Math.floor(r.top - 4)),
+        Math.ceil(r.width + 8),
+        Math.ceil(r.height + 8),
+      ]);
+    }
+  }
+  return rects;
+}
+
 function syncPachinkoOverlayCapture(force = false): void {
-  const want =
+  const wantCapture =
     pachinkoSnapshot.active &&
     (pachinkoPersisted.playMode === 'manual' ||
       Boolean(pachinkoController?.isModalOpen()) ||
       pachinkoCompanionUiHovered);
-  if (!force && want === pachinkoLastOverlayCapture) return;
-  pachinkoLastOverlayCapture = want;
+  const wantPassthrough = pachinkoSnapshot.active && !wantCapture;
+  const controlRects = collectPachinkoControlRects();
+  const rectsKey = controlRects.map((r) => r.join(',')).join(';');
+  if (
+    !force &&
+    wantCapture === pachinkoLastOverlayCapture &&
+    wantPassthrough === pachinkoLastOverlayPassthrough &&
+    rectsKey === pachinkoLastControlRectsKey
+  ) {
+    return;
+  }
+  pachinkoLastOverlayCapture = wantCapture;
+  pachinkoLastOverlayPassthrough = wantPassthrough;
+  pachinkoLastControlRectsKey = rectsKey;
   if (isTauriRuntime) {
-    void invoke('set_overlay_capture', { active: want }).catch(() => {});
+    void invoke('set_overlay_capture', {
+      active: wantCapture,
+      passthrough: wantPassthrough,
+      controlRects,
+    }).catch(() => {});
   }
 }
 
+function pachinkoPersistedContentKey(state: PachinkoPersistedState): string {
+  return JSON.stringify({ ...state, stateRevision: 0 });
+}
+
 function broadcastPachinkoSnapshot(saveDisk = true): void {
-  if (saveDisk) {
-    savePachinkoPersisted(pachinkoPersisted);
+  if (saveDisk && (!isTauriRuntime || progressHydrated)) {
+    const contentKey = pachinkoPersistedContentKey(pachinkoPersisted);
+    if (contentKey !== pachinkoLastSavedContentKey) {
+      const nextRev = Math.max(pachinkoPersisted.stateRevision, pachinkoLastSavedRev) + 1;
+      pachinkoPersisted = { ...pachinkoPersisted, stateRevision: nextRev };
+      pachinkoSnapshot = { ...pachinkoSnapshot, stateRevision: nextRev };
+      pachinkoLastSavedRev = nextRev;
+      pachinkoLastSavedContentKey = contentKey;
+      pachinkoController?.syncStateRevision(nextRev);
+      savePachinkoPersisted(pachinkoPersisted);
+      if (isTauriRuntime) {
+        void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
+      }
+    }
   }
   try {
     pachinkoChannel?.postMessage({ type: 'state', snapshot: pachinkoSnapshot });
@@ -1492,6 +1550,15 @@ function broadcastPachinkoSnapshot(saveDisk = true): void {
   if (isTauriRuntime) {
     void emit('kuro-pachinko-state', pachinkoSnapshot).catch(() => {});
   }
+}
+
+function isPachinkoActiveOrStarting(): boolean {
+  return pachinkoSnapshot.active || pachinkoStartPending;
+}
+
+function cancelPendingPachinkoStart(): void {
+  pachinkoStartSeq += 1;
+  pachinkoStartPending = false;
 }
 
 function cancelPendingPachinkoDispose(): void {
@@ -1529,11 +1596,28 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
           {
             onSnapshotChange(nextSnap) {
               const prevPlayMode = pachinkoPersisted.playMode;
-              pachinkoPersisted = normalizePachinkoPersisted(nextSnap);
-              pachinkoSnapshot = nextSnap;
-              if (prevPlayMode !== pachinkoPersisted.playMode) {
+              const prevOrbitTier = pachinkoPersisted.starOrbitTier;
+              const prevWearOrbit = pachinkoPersisted.wearStarOrbit;
+              const prevThemeId = pachinkoPersisted.themeId;
+              const prevRev = pachinkoPersisted.stateRevision;
+              const normalized = normalizePachinkoPersisted(nextSnap);
+              pachinkoPersisted = {
+                ...normalized,
+                stateRevision: Math.max(prevRev, normalized.stateRevision),
+              };
+              pachinkoSnapshot = { ...nextSnap, stateRevision: pachinkoPersisted.stateRevision };
+              if (
+                prevPlayMode !== pachinkoPersisted.playMode ||
+                prevOrbitTier !== pachinkoPersisted.starOrbitTier ||
+                prevWearOrbit !== pachinkoPersisted.wearStarOrbit ||
+                prevThemeId !== pachinkoPersisted.themeId
+              ) {
                 syncStarOrbitToEngines();
+              }
+              if (prevPlayMode !== pachinkoPersisted.playMode) {
                 syncPachinkoOverlayCapture();
+              } else if (pachinkoSnapshot.active) {
+                requestAnimationFrame(() => syncPachinkoOverlayCapture());
               }
               broadcastPachinkoSnapshot(true);
             },
@@ -1583,12 +1667,33 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
               pachinkoCompanionUiHovered = false;
               syncStarOrbitToEngines();
               syncPachinkoOverlayCapture(true);
+              requestAnimationFrame(() => {
+                syncPachinkoOverlayCapture();
+                syncWin7OverlayFn?.(false);
+              });
             },
             onModalStateChange() {
               syncPachinkoOverlayCapture();
+              requestAnimationFrame(() => {
+                syncPachinkoOverlayCapture();
+                syncWin7OverlayFn?.(false);
+              });
             },
-            onWearStarOrbitChange(wear) {
-              pachinkoPersisted = { ...pachinkoPersisted, wearStarOrbit: wear };
+            onWearStarOrbitChange(wear, tier) {
+              const nextTier =
+                typeof tier === 'number' && Number.isFinite(tier)
+                  ? (Math.max(pachinkoPersisted.starOrbitTier, Math.min(4, Math.floor(tier))) as 0 | 1 | 2 | 3 | 4)
+                  : pachinkoPersisted.starOrbitTier;
+              pachinkoPersisted = {
+                ...pachinkoPersisted,
+                wearStarOrbit: Boolean(wear),
+                starOrbitTier: nextTier,
+              };
+              pachinkoSnapshot = {
+                ...pachinkoSnapshot,
+                wearStarOrbit: pachinkoPersisted.wearStarOrbit,
+                starOrbitTier: pachinkoPersisted.starOrbitTier,
+              };
               syncStarOrbitToEngines();
             },
             onGrantTreatReward(flavor: PachinkoTreatFlavor, luckyCasts: number) {
@@ -1643,12 +1748,14 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
 async function startPachinkoDesktop(): Promise<void> {
   cancelPendingPachinkoDispose();
   if (privacyActive || displaySleeping) return;
+  const startSeq = ++pachinkoStartSeq;
+  pachinkoStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (fishingSnapshot.active) stopFishingDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -1660,7 +1767,25 @@ async function startPachinkoDesktop(): Promise<void> {
   }
 
   const ctrl = await ensurePachinkoController();
+  if (startSeq === pachinkoStartSeq) {
+    pachinkoStartPending = false;
+  }
   if (!ctrl) return;
+  if (
+    startSeq !== pachinkoStartSeq ||
+    privacyActive ||
+    displaySleeping ||
+    treatModeActive ||
+    isFishingActiveOrStarting() ||
+    isCafeActiveOrStarting() ||
+    tailPickerOpen ||
+    tailPickerLoading
+  ) {
+    if (!pachinkoSnapshot.active) {
+      schedulePendingPachinkoDispose();
+    }
+    return;
+  }
   if (isTauriRuntime) {
     void getCurrentWindow().show().catch(() => {});
   }
@@ -1674,10 +1799,14 @@ async function startPachinkoDesktop(): Promise<void> {
   syncKeyBubblesForPachinko();
   syncPachinkoOverlayCapture(true);
   broadcastPachinkoSnapshot(true);
-  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+  requestAnimationFrame(() => {
+    syncPachinkoOverlayCapture();
+    syncWin7OverlayFn?.(false);
+  });
 }
 
 function stopPachinkoDesktop(): void {
+  cancelPendingPachinkoStart();
   if (pachinkoController?.isActive()) {
     pachinkoController.stop();
   }
@@ -1701,7 +1830,7 @@ function stopPachinkoDesktop(): void {
 function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
   if (!cmd || typeof cmd.action !== 'string') return;
   if (cmd.action === 'toggle') {
-    if (pachinkoSnapshot.active) stopPachinkoDesktop();
+    if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
     else void startPachinkoDesktop();
   } else if (cmd.action === 'start') {
     void startPachinkoDesktop();
@@ -1763,8 +1892,11 @@ function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
 }
 
 function recordPachinkoTypingCharge(count = 1): void {
+  const base = pachinkoController
+    ? normalizePachinkoPersisted(pachinkoController.getSnapshot())
+    : pachinkoPersisted;
   const { next, gainedFocusMarbles, gainedGoldMarbles } = applySilentTypingCharge(
-    pachinkoPersisted,
+    base,
     count,
   );
   pachinkoPersisted = next;
@@ -1799,8 +1931,10 @@ if (typeof window !== 'undefined') {
     if (ev.key === PACHINKO_STORAGE_KEY && ev.newValue) {
       try {
         const parsed = normalizePachinkoPersisted(JSON.parse(ev.newValue));
-        pachinkoPersisted = parsed;
-        pachinkoController?.applyPersistedState(parsed);
+        pachinkoPersisted = mergePachinkoPersisted(pachinkoPersisted, parsed);
+        pachinkoLastSavedRev = Math.max(pachinkoLastSavedRev, pachinkoPersisted.stateRevision);
+        pachinkoLastSavedContentKey = pachinkoPersistedContentKey(pachinkoPersisted);
+        pachinkoController?.applyPersistedState(pachinkoPersisted);
       } catch {
         // ignore malformed storage
       }
@@ -1831,7 +1965,13 @@ let fishingPostTrimTimer: number | null = null;
 const IDLE_FISHING_DISPOSE_MS = 8000;
 let fishingPendingStart = false;
 let fishingPendingTestCatch: FishingCatchId | null = null;
+let fishingStartSeq = 0;
+let fishingStartPending = false;
 let requestFishingWindowDrag: (() => void) | null = null;
+
+function isFishingActiveOrStarting(): boolean {
+  return fishingSnapshot.active || fishingPendingStart || fishingStartPending;
+}
 
 function buildFishingCallbacks(): DesktopFishingCallbacks {
   return {
@@ -1987,6 +2127,9 @@ function disposeFishingController(): void {
 }
 
 function stopFishingDesktop(): void {
+  const wasActive = fishingSnapshot.active || Boolean(fishingController?.isActive());
+  fishingStartSeq += 1;
+  fishingStartPending = false;
   fishingPendingStart = false;
   fishingPendingTestCatch = null;
   if (fishingController?.isActive()) {
@@ -1999,10 +2142,12 @@ function stopFishingDesktop(): void {
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
   }
-  if (isTauriRuntime) {
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+  if (wasActive) {
+    if (isTauriRuntime) {
+      void invoke('set_fishing_active', { active: false }).catch(() => {});
+    }
+    syncFishingSnapshotToBackend(true);
   }
-  syncFishingSnapshotToBackend(true);
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
   scheduleFishingIdleDispose();
@@ -2096,12 +2241,14 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     void invoke('set_fishing_active', { active: false }).catch(() => {});
     return;
   }
+  const startSeq = ++fishingStartSeq;
+  fishingStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
-  if (cafeModeActive) stopCafeDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
+  if (isCafeActiveOrStarting()) stopCafeDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -2112,15 +2259,30 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
   }
 
+  const isStaleStart = () =>
+    startSeq !== fishingStartSeq ||
+    privacyActive ||
+    treatModeActive ||
+    isPachinkoActiveOrStarting() ||
+    isCafeActiveOrStarting() ||
+    tailPickerOpen ||
+    tailPickerLoading;
+
   const use3d = wants3DNow();
   if (use3d) {
     if (!engine3d || !active3d) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
       fishingPendingStart = true;
       fishingPendingTestCatch = testCatchId ?? null;
       activateRenderEngine();
       return;
     }
     const ctrl = await ensureFishingController3D();
+    if (startSeq === fishingStartSeq) fishingStartPending = false;
+    if (isStaleStart()) {
+      if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+      return;
+    }
     if (!ctrl || !engine3d || !active3d) {
       void invoke('set_fishing_active', { active: false }).catch(() => {});
       return;
@@ -2162,7 +2324,13 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   if (active3d || !engine) {
     activateRenderEngine();
     const loaded = await ensureEngine2D();
+    if (isStaleStart()) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
+      if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+      return;
+    }
     if (!loaded || wants3DNow()) {
+      if (startSeq === fishingStartSeq) fishingStartPending = false;
       void invoke('set_fishing_active', { active: false }).catch(() => {});
       return;
     }
@@ -2172,6 +2340,11 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     loaded.start();
   }
   const ctrl2d = await ensureFishingController2D();
+  if (startSeq === fishingStartSeq) fishingStartPending = false;
+  if (isStaleStart()) {
+    if (!fishingSnapshot.active) scheduleFishingIdleDispose();
+    return;
+  }
   if (!ctrl2d || !engine || active3d) {
     void invoke('set_fishing_active', { active: false }).catch(() => {});
     return;
@@ -2327,6 +2500,12 @@ let cafeController: DesktopCafeController | null = null;
 let cafeControllerEngine: KuroCatEngine3D | null = null;
 let cafeLoadingPromise: Promise<DesktopCafeController | null> | null = null;
 let cafePendingStart = false;
+let cafeStartSeq = 0;
+let cafeStartPending = false;
+
+function isCafeActiveOrStarting(): boolean {
+  return cafeModeActive || cafePendingStart || cafeStartPending;
+}
 
 function broadcastCafeState(): void {
   try {
@@ -2364,6 +2543,8 @@ function disposeCafeController(): void {
 
 function stopCafeDesktop(): void {
   const wasActive = cafeModeActive || Boolean(cafeController?.isActive());
+  cafeStartSeq += 1;
+  cafeStartPending = false;
   cafePendingStart = false;
   if (cafeController?.isActive()) {
     cafeController.stop();
@@ -2433,12 +2614,14 @@ async function startCafeDesktop(): Promise<void> {
   ) {
     return;
   }
+  const startSeq = ++cafeStartSeq;
+  cafeStartPending = true;
   closeContextMenu();
   engine3d?.cancelHandover();
-  if (tailPickerOpen) closeTailPicker();
+  if (tailPickerOpen || tailPickerLoading) closeTailPicker();
   if (treatModeActive) cleanupTreatModeDesktop(true);
-  if (fishingSnapshot.active) stopFishingDesktop();
-  if (pachinkoSnapshot.active) stopPachinkoDesktop();
+  if (isFishingActiveOrStarting()) stopFishingDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -2450,12 +2633,26 @@ async function startCafeDesktop(): Promise<void> {
   }
 
   if (!engine3d || !active3d) {
+    if (startSeq === cafeStartSeq) cafeStartPending = false;
     cafePendingStart = true;
     activateRenderEngine();
     return;
   }
 
   const ctrl = await ensureCafeController();
+  if (startSeq === cafeStartSeq) cafeStartPending = false;
+  if (
+    startSeq !== cafeStartSeq ||
+    privacyActive ||
+    treatModeActive ||
+    isFishingActiveOrStarting() ||
+    isPachinkoActiveOrStarting() ||
+    tailPickerOpen ||
+    tailPickerLoading
+  ) {
+    cafePendingStart = false;
+    return;
+  }
   if (!ctrl || !engine3d || !active3d) {
     cafePendingStart = false;
     return;
@@ -3963,6 +4160,9 @@ function syncMenuUI(): void {
   pachinkoController?.refreshLocale();
   pachinkoController?.refreshCharacterTheme();
   syncStarOrbitToEngines();
+  if (pachinkoSnapshot.active) {
+    requestAnimationFrame(() => syncPachinkoOverlayCapture());
+  }
 
   if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
     setHoverFadeState(false, true);
@@ -4380,23 +4580,36 @@ function openContextMenu(clientX: number, clientY: number): void {
   });
 }
 
+let tailPickerStartSeq = 0;
+
 async function openTailPicker(): Promise<void> {
   if (tailPickerOpen || tailPickerLoading) return;
+  const startSeq = ++tailPickerStartSeq;
   if (treatModeActive) {
     cleanupTreatModeDesktop(true);
   }
-  if (fishingSnapshot.active) {
+  if (isFishingActiveOrStarting()) {
     stopFishingDesktop();
   }
-  if (pachinkoSnapshot.active) {
+  if (isPachinkoActiveOrStarting()) {
     stopPachinkoDesktop();
   }
-  if (cafeModeActive) {
+  if (isCafeActiveOrStarting()) {
     stopCafeDesktop();
   }
   tailPickerLoading = true;
   try {
     settings = await invoke<AppSettings>('get_settings');
+    if (
+      startSeq !== tailPickerStartSeq ||
+      privacyActive ||
+      treatModeActive ||
+      isFishingActiveOrStarting() ||
+      isPachinkoActiveOrStarting() ||
+      isCafeActiveOrStarting()
+    ) {
+      return;
+    }
     tailPickerSelection = new Set(settings.tailKeyIds ?? DEFAULT_TAIL_KEY_IDS);
     tailPickerStatusOverride = null;
     tailPickerOpen = true;
@@ -4404,6 +4617,19 @@ async function openTailPicker(): Promise<void> {
     syncSantaHatBubbleUI();
     tailPickerBarEl.classList.remove('hidden');
     await ensureEngine2D();
+    if (
+      startSeq !== tailPickerStartSeq ||
+      !tailPickerOpen ||
+      privacyActive ||
+      treatModeActive ||
+      isFishingActiveOrStarting() ||
+      isPachinkoActiveOrStarting() ||
+      isCafeActiveOrStarting()
+    ) {
+      tailPickerOpen = false;
+      tailPickerBarEl.classList.add('hidden');
+      return;
+    }
     syncMenuUI();
     requestAnimationFrame(() => syncWin7OverlayFn?.(true));
   } catch (error) {
@@ -4414,6 +4640,7 @@ async function openTailPicker(): Promise<void> {
 }
 
 function closeTailPicker(): void {
+  tailPickerStartSeq += 1;
   if (!tailPickerOpen || tailPickerSaving) return;
   tailPickerOpen = false;
   tailPickerStatusOverride = null;
@@ -4983,6 +5210,7 @@ async function bootstrap(): Promise<void> {
       loadedAdmin,
       loadedFishing,
       loadedKnitting,
+      loadedPachinko,
     ] = await Promise.all([
       invoke<AppSettings>('get_settings'),
       invoke<CatSkinConfig[]>('get_cats'),
@@ -4995,6 +5223,7 @@ async function bootstrap(): Promise<void> {
       })),
       invoke<unknown>('get_fishing_state').catch(() => null),
       invoke<unknown>('get_knitting_state').catch(() => null),
+      invoke<unknown>('get_pachinko_state').catch(() => null),
     ]);
     wardrobeState = loadedWardrobe;
     settings = loadedSettings;
@@ -5075,13 +5304,38 @@ async function bootstrap(): Promise<void> {
         ? mergeKnittingPersisted(normalizeKnittingPersisted(loadedKnitting), knittingPersisted)
         : normalizeKnittingPersisted(loadedKnitting);
     }
+    if (loadedPachinko && typeof loadedPachinko === 'object') {
+      let hasLocalPachinko = false;
+      try {
+        hasLocalPachinko = Boolean(window.localStorage.getItem(PACHINKO_STORAGE_KEY));
+      } catch {
+        hasLocalPachinko = false;
+      }
+      const remotePachinko = normalizePachinkoPersisted(loadedPachinko);
+      pachinkoPersisted = hasLocalPachinko
+        ? mergePachinkoPersisted(pachinkoPersisted, remotePachinko)
+        : remotePachinko;
+      if (pachinkoController) {
+        pachinkoController.applyPersistedState(pachinkoPersisted);
+        pachinkoSnapshot = pachinkoController.getSnapshot();
+      } else {
+        pachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, {
+          active: pachinkoSnapshot.active,
+        });
+      }
+    }
     progressHydrated = true;
+    pachinkoLastSavedRev = pachinkoPersisted.stateRevision;
+    pachinkoLastSavedContentKey = pachinkoPersistedContentKey(pachinkoPersisted);
     saveFishingSnapshot(fishingSnapshot);
     saveKnittingPersisted(knittingPersisted);
+    savePachinkoPersisted(pachinkoPersisted);
     if (isTauriRuntime) {
       void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
       void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
+      void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
     }
+    syncStarOrbitToEngines();
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
       list.filter(
         (c) =>
@@ -5602,7 +5856,10 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener('resize', () => {
     if (tailPickerOpen) syncTailPickerBounds();
-    if (pachinkoSnapshot.active) pachinkoController?.resize();
+    if (pachinkoSnapshot.active) {
+      pachinkoController?.resize();
+      requestAnimationFrame(() => syncPachinkoOverlayCapture());
+    }
   });
   tailPickerBarEl.addEventListener('animationend', () => {
     if (!tailPickerOpen) return;
@@ -6052,11 +6309,17 @@ async function bootstrap(): Promise<void> {
       if (treatModeActive) {
         cleanupTreatModeDesktop(true);
       }
-      if (pachinkoSnapshot.active) {
+      if (!fishingSnapshot.active && (fishingPendingStart || fishingStartPending)) {
+        stopFishingDesktop();
+      }
+      if (isPachinkoActiveOrStarting()) {
         stopPachinkoDesktop();
       }
-      if (cafeModeActive) {
+      if (isCafeActiveOrStarting()) {
         stopCafeDesktop();
+      }
+      if (tailPickerLoading) {
+        closeTailPicker();
       }
     }
     engine?.setPrivacyMode(privacyActive);
@@ -6072,16 +6335,16 @@ async function bootstrap(): Promise<void> {
     if (treatModeActive) {
       cleanupTreatModeDesktop(true);
     }
-    if (fishingSnapshot.active) {
+    if (isFishingActiveOrStarting()) {
       stopFishingDesktop();
     }
-    if (pachinkoSnapshot.active) {
+    if (isPachinkoActiveOrStarting()) {
       stopPachinkoDesktop();
     }
-    if (cafeModeActive) {
+    if (isCafeActiveOrStarting()) {
       stopCafeDesktop();
     }
-    if (tailPickerOpen) {
+    if (tailPickerOpen || tailPickerLoading) {
       closeTailPicker();
     }
     if (menuEl && !menuEl.classList.contains('hidden')) {
@@ -6105,6 +6368,9 @@ async function bootstrap(): Promise<void> {
     const sleeping = Boolean(ev.payload);
     if (displaySleeping === sleeping) return;
     displaySleeping = sleeping;
+    if (sleeping && pachinkoStartPending) {
+      cancelPendingPachinkoStart();
+    }
     fishingController?.onDisplaySleep?.(sleeping);
     pachinkoController?.onDisplaySleep(sleeping);
     engine?.setDisplaySleeping(sleeping);
@@ -7572,6 +7838,43 @@ async function bootstrap(): Promise<void> {
         kind: 'down' | 'move' | 'up' | 'cancel';
         x: number;
         y: number;
+        pressed?: boolean;
+        altKey?: boolean;
+      }>('kuro-win7-overlay-pointer', (ev) => {
+        if (
+          !pachinkoSnapshot.active ||
+          pachinkoPersisted.playMode !== 'manual' ||
+          pachinkoController?.isModalOpen() ||
+          !pachinkoHudCanvasEl ||
+          pachinkoHudCanvasEl.classList.contains('hidden')
+        ) {
+          return;
+        }
+        const { kind, x, y, pressed, altKey } = ev.payload;
+        const typeMap = {
+          down: 'pointerdown',
+          move: 'pointermove',
+          up: 'pointerup',
+          cancel: 'pointercancel',
+        } as const;
+        const ptrEv = new PointerEvent(typeMap[kind], {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: pressed ? 1 : 0,
+          clientX: x,
+          clientY: y,
+          altKey: Boolean(altKey),
+        });
+        pachinkoHudCanvasEl.dispatchEvent(ptrEv);
+      });
+      await listen<{
+        kind: 'down' | 'move' | 'up' | 'cancel';
+        x: number;
+        y: number;
       }>('kuro-win7-treat-pointer', (ev) => {
         if (!treatModeActive) return;
         const { kind, x, y } = ev.payload;
@@ -7624,9 +7927,10 @@ async function bootstrap(): Promise<void> {
             pachinkoHudCanvasEl.width > 0 &&
             pachinkoHudCanvasEl.height > 0,
         );
-        const needTreatHitBackdrop = treatModeActive;
+        const needWin7HitBackdrop =
+          treatModeActive || (pachinkoHudVisible && pachinkoPersisted.playMode === 'manual');
         let sourceCtx: CanvasRenderingContext2D = petCtx;
-        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needTreatHitBackdrop) {
+        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needWin7HitBackdrop) {
           if (!win7CompositeCanvas) {
             win7CompositeCanvas = document.createElement('canvas');
             win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
@@ -7639,10 +7943,11 @@ async function bootstrap(): Promise<void> {
               win7CompositeCanvas.height = h;
             }
             win7CompositeCtx.clearRect(0, 0, w, h);
-            if (needTreatHitBackdrop) {
+            if (needWin7HitBackdrop) {
               // Win32 UpdateLayeredWindow passes clicks through alpha == 0 pixels.
               // Keep a visually invisible alpha (~2/255) hit-catch layer during treat feeding
-              // so squeezing next to the cat's mouth always hits ulw_hwnd on Win7.
+              // and Manual Pachinko aiming so gaps between board elements hit ulw_hwnd on Win7
+              // while Companion mode stays fully alpha-0 transparent.
               win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
               win7CompositeCtx.fillRect(0, 0, w, h);
             }

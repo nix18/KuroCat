@@ -161,8 +161,11 @@ pub struct AppState {
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
+    pub overlay_passthrough: Arc<AtomicBool>,
+    pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<Value>>,
     pub knitting_snapshot: Mutex<Option<Value>>,
+    pub pachinko_snapshot: Mutex<Option<Value>>,
     pub display_sleeping: Arc<AtomicBool>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
@@ -1683,6 +1686,7 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
             };
             let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
                 || state.overlay_capture.load(Ordering::Relaxed)
+                || state.overlay_passthrough.load(Ordering::Relaxed)
             {
                 "none"
             } else {
@@ -1844,6 +1848,7 @@ fn wait_linux_drag_end(app: &AppHandle) -> bool {
                     let ins = bubble_headroom::insets_phys(app);
                     let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
                         || state.overlay_capture.load(Ordering::Relaxed)
+                        || state.overlay_passthrough.load(Ordering::Relaxed)
                     {
                         "none"
                     } else {
@@ -1915,6 +1920,7 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
 
     if state.fishing_active.load(Ordering::Relaxed)
         || state.overlay_capture.load(Ordering::Relaxed)
+        || state.overlay_passthrough.load(Ordering::Relaxed)
     {
         if let Ok(mut g) = state.peek_edge.lock() {
             *g = "none".to_string();
@@ -2657,6 +2663,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let is_treat = state.treat_active.load(Ordering::Acquire);
                 let is_fishing = state.fishing_active.load(Ordering::Acquire);
                 let is_overlay = state.overlay_capture.load(Ordering::Acquire);
+                let is_overlay_passthrough = state.overlay_passthrough.load(Ordering::Acquire);
                 let picker_bounds = *state.tail_picker_bounds.lock().unwrap();
 
                 if always_on_top && !is_menu && picker_bounds.is_none() && !is_drag {
@@ -2686,6 +2693,7 @@ fn start_hit_test_loop(app: AppHandle) {
                 let alt_pressed = input_hook::linux_hook::is_alt_pressed();
                 let alt_override = locked && alt_pressed;
                 let effective_locked = locked && !alt_override;
+                let effective_overlay_passthrough = is_overlay_passthrough && !alt_pressed;
                 let ctrl_pressed = if hover_fade_mode != "off" {
                     input_hook::linux_hook::is_ctrl_pressed()
                 } else {
@@ -2760,11 +2768,22 @@ fn start_hit_test_loop(app: AppHandle) {
                     ]
                 });
 
+                let overlay_control_rects =
+                    if effective_overlay_passthrough && !effective_locked {
+                        state
+                            .overlay_control_rects
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                 let spec = LinuxInputRegionSpec {
                     win_log_w,
                     win_log_h,
                     full_capture: is_drag || is_treat || is_fishing || is_overlay,
-                    locked: (effective_locked || ctrl_click_through) && !(is_treat || is_fishing || is_overlay),
+                    locked: (effective_locked || effective_overlay_passthrough || ctrl_click_through)
+                        && !(is_treat || is_fishing || is_overlay),
                     layout: layout_static,
                     scale_millis: (scale.clamp(0.20, 1.50) * 1000.0).round() as u16,
                     peek_edge: peek_static,
@@ -2779,6 +2798,7 @@ fn start_hit_test_loop(app: AppHandle) {
                     right_offset_log,
                     is_2d_stage,
                     picker_rects,
+                    overlay_control_rects,
                 };
                 if last_region_spec.as_ref() != Some(&spec) {
                     let shape = build_linux_input_region_shape(&spec);
@@ -3691,7 +3711,52 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
                 .get("active")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let passthrough = args
+                .get("passthrough")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let want_passthrough = !active && passthrough;
             state.overlay_capture.store(active, Ordering::Release);
+            state
+                .overlay_passthrough
+                .store(want_passthrough, Ordering::Release);
+            if let Ok(mut guard) = state.overlay_control_rects.lock() {
+                if !active && !want_passthrough {
+                    guard.clear();
+                } else if let Some(arr) = args
+                    .get("controlRects")
+                    .or_else(|| args.get("control_rects"))
+                    .and_then(|v| v.as_array())
+                {
+                    guard.clear();
+                    for item in arr.iter().take(8) {
+                        if let Some(nums) = item.as_array() {
+                            if nums.len() == 4 {
+                                let x = nums[0].as_f64();
+                                let y = nums[1].as_f64();
+                                let w = nums[2].as_f64();
+                                let h = nums[3].as_f64();
+                                if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+                                    if x.is_finite()
+                                        && y.is_finite()
+                                        && w.is_finite()
+                                        && h.is_finite()
+                                        && w > 0.0
+                                        && h > 0.0
+                                    {
+                                        guard.push((
+                                            x.floor() as i32,
+                                            y.floor() as i32,
+                                            w.ceil() as i32,
+                                            h.ceil() as i32,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if active {
                 handover_stage::cancel(app);
             }
@@ -3723,6 +3788,20 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             let mut guard = state.knitting_snapshot.lock().unwrap();
             if guard.is_none() {
                 *guard = crate::progress::load_knitting_state();
+            }
+            let snap = guard.clone();
+            IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
+        "sync_pachinko_state" => {
+            let snapshot = args.get("snapshot").cloned().unwrap_or(Value::Null);
+            let canonical = crate::progress::save_pachinko_state(&snapshot).unwrap_or(snapshot);
+            *state.pachinko_snapshot.lock().unwrap() = Some(canonical.clone());
+            IpcReply::Json(serde_json::to_string(&canonical).unwrap_or_else(|_| "null".into()))
+        }
+        "get_pachinko_state" => {
+            let mut guard = state.pachinko_snapshot.lock().unwrap();
+            if guard.is_none() {
+                *guard = crate::progress::load_pachinko_state();
             }
             let snap = guard.clone();
             IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
@@ -4198,8 +4277,11 @@ pub fn run_kylin_app() -> Result<(), String> {
         treat_active: Arc::new(AtomicBool::new(false)),
         fishing_active: Arc::new(AtomicBool::new(false)),
         overlay_capture: Arc::new(AtomicBool::new(false)),
+        overlay_passthrough: Arc::new(AtomicBool::new(false)),
+        overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
         fishing_snapshot: Mutex::new(crate::progress::load_fishing_state()),
         knitting_snapshot: Mutex::new(crate::progress::load_knitting_state()),
+        pachinko_snapshot: Mutex::new(crate::progress::load_pachinko_state()),
         display_sleeping: Arc::new(AtomicBool::new(false)),
         paused_guard: paused_arc.clone(),
         peek_edge: Arc::new(Mutex::new("none".to_string())),

@@ -1,4 +1,4 @@
-import { t } from './i18n';
+import { getActiveLocale, t } from './i18n';
 import { PachinkoAudio } from './pachinkoAudio';
 import { PachinkoSimulation, type PachinkoSimEvent } from './pachinkoPhysics';
 import {
@@ -8,9 +8,11 @@ import {
   PACHINKO_BOARDS,
   PACHINKO_RELICS,
   PACHINKO_THEMES,
+  addPachinkoScore,
   buildPachinkoSnapshot,
   computeStarOrbitTier,
   computeUnlockedThemes,
+  formatPachinkoScore,
   resolvePaletteForTheme,
   type PachinkoBoardId,
   type PachinkoCallbacks,
@@ -111,6 +113,7 @@ export class PachinkoOverlayController {
   }
 
   private syncSimLabels(): void {
+    this.sim.setLocale(getActiveLocale());
     this.sim.setLabels({
       fever: t('pachinko.fx_fever'),
       typingFever: t('pachinko.fx_typing_fever'),
@@ -157,8 +160,17 @@ export class PachinkoOverlayController {
     });
   }
 
+  syncStateRevision(rev: number): void {
+    if (rev > this.persisted.stateRevision) {
+      this.persisted.stateRevision = rev;
+    }
+  }
+
   applyPersistedState(next: PachinkoPersistedState): void {
     const prevPlayMode = this.persisted.playMode;
+    const prevFocusMarbles = this.persisted.focusMarbles;
+    const prevTypingProgress = this.persisted.typingProgress;
+    const prevRuleMode = this.persisted.ruleMode;
     this.persisted = {
       ...next,
       discoveredRelics: next.discoveredRelics.slice(),
@@ -171,6 +183,13 @@ export class PachinkoOverlayController {
       }
       if (prevPlayMode !== this.persisted.playMode) {
         this.syncCanvasInteractionMode();
+        this.syncModalUI();
+      } else if (
+        this.sim.phase === 'round_over' &&
+        (prevFocusMarbles !== this.persisted.focusMarbles ||
+          prevTypingProgress !== this.persisted.typingProgress ||
+          prevRuleMode !== this.persisted.ruleMode)
+      ) {
         this.syncModalUI();
       }
       this.renderToolbar();
@@ -218,6 +237,9 @@ export class PachinkoOverlayController {
     }
     const ch = this.callbacks.getCharacterTheme();
     this.sim.resize(w, h, ch.headwearTier, ch.is3d);
+    if (this.rafId === null) {
+      this.draw();
+    }
   }
 
   private syncCanvasInteractionMode(): void {
@@ -245,7 +267,8 @@ export class PachinkoOverlayController {
 
   stop(): void {
     if (!this.active) return;
-    if (this.persisted.playMode === 'companion') {
+    if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
       this.flushCompanionProgress();
     }
     this.active = false;
@@ -272,6 +295,13 @@ export class PachinkoOverlayController {
   onDisplaySleep(sleeping: boolean): void {
     this.sleeping = sleeping;
     if (sleeping) {
+      if (this.active && this.persisted.playMode === 'companion') {
+        this.sim.settlePendingEchoes();
+        if (this.flushCompanionProgress()) {
+          this.renderToolbar();
+          this.emitSnapshot();
+        }
+      }
       this.stopLoop();
       this.audio.dispose();
     } else if (this.active) {
@@ -290,6 +320,7 @@ export class PachinkoOverlayController {
     else if (cmd.action === 'set-board') this.setBoard(cmd.boardId);
     else if (cmd.action === 'set-theme') this.setTheme(cmd.themeId);
     else if (cmd.action === 'set-wear-star-orbit') this.setWearStarOrbit(cmd.wear);
+    else if (cmd.action === 'set-mcp-trigger') this.setMcpTrigger(cmd.enabled);
   }
 
   setRuleMode(mode: PachinkoRuleMode): void {
@@ -304,7 +335,8 @@ export class PachinkoOverlayController {
 
   setPlayMode(mode: PachinkoPlayMode): void {
     if (this.persisted.playMode === mode) return;
-    if (this.persisted.playMode === 'companion') {
+    if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
       this.flushCompanionProgress();
     }
     this.persisted.playMode = mode;
@@ -456,6 +488,10 @@ export class PachinkoOverlayController {
   }
 
   private beginFreshRun(): void {
+    if (this.active && this.sim.phase !== 'round_over') {
+      this.sim.settlePendingEchoes();
+      this.flushCompanionProgress();
+    }
     this.lastRunWasNewRecord = false;
     this.lastRunNewlyUnlockedThemes = [];
     this.committedCompanionScore = 0;
@@ -478,9 +514,22 @@ export class PachinkoOverlayController {
   private tryLaunch(): void {
     if (!this.active || this.persisted.playMode !== 'manual' || this.sim.phase !== 'aiming') return;
     if (this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles <= 0) {
+      this.sim.settlePendingEchoes();
+      const hadRunActivity =
+        this.sim.ballsFiredInRun > 0 ||
+        this.sim.score > 0 ||
+        this.sim.pegsHitInRun > 0 ||
+        this.sim.boardsClearedInRun > 0;
       this.sim.marblesLeft = 0;
+      this.sim.combo = 0;
+      this.sim.feverTimer = 0;
+      if (hadRunActivity) {
+        this.commitRunStats();
+        this.audio.playCelebration();
+      }
       this.sim.phase = 'round_over';
       this.syncModalUI();
+      this.renderToolbar();
       this.emitSnapshot();
       return;
     }
@@ -590,17 +639,23 @@ export class PachinkoOverlayController {
     }
   }
 
-  private flushCompanionProgress(): void {
+  private flushCompanionProgress(): boolean {
     const deltaScore = Math.max(0, this.sim.score - this.committedCompanionScore);
     const deltaPegs = Math.max(0, this.sim.pegsHitInRun - this.committedCompanionPegs);
     const deltaClears = Math.max(0, this.sim.boardsClearedInRun - this.committedCompanionClears);
-    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0) return;
+    let hasNewRelic = false;
+    this.sim.activeRelics.forEach((_lv, relicId) => {
+      if (this.persisted.discoveredRelics.indexOf(relicId) < 0) {
+        hasNewRelic = true;
+      }
+    });
+    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0 && !hasNewRelic) return false;
 
     this.committedCompanionScore = this.sim.score;
     this.committedCompanionPegs = this.sim.pegsHitInRun;
     this.committedCompanionClears = this.sim.boardsClearedInRun;
 
-    this.persisted.totalScore += deltaScore;
+    this.persisted.totalScore = addPachinkoScore(this.persisted.totalScore, deltaScore);
     this.persisted.totalPegsHit += deltaPegs;
     this.persisted.boardsCleared += deltaClears;
     if (this.sim.score > this.persisted.highScore) this.persisted.highScore = this.sim.score;
@@ -619,6 +674,7 @@ export class PachinkoOverlayController {
       this.persisted.unlockedThemes,
     );
     this.checkOrbitProgression();
+    return true;
   }
 
   private handleEvents(events: PachinkoSimEvent[]): void {
@@ -661,6 +717,9 @@ export class PachinkoOverlayController {
       } else if (ev.type === 'board_clear') {
         this.audio.playCelebration();
         this.persisted.treatsEarned += 1;
+        if (this.persisted.ruleMode === 'focus') {
+          this.persisted.focusMarbles = Math.min(999, this.persisted.focusMarbles + 1);
+        }
         const flavor = this.rollTreatFlavor('clear');
         this.callbacks.onGrantTreatReward?.(flavor, 1, 'clear');
         this.callbacks.onPetAction?.('combo_happy', { intensity: 1.35, durationMs: 2400 });
@@ -719,7 +778,7 @@ export class PachinkoOverlayController {
     this.committedCompanionClears = this.sim.boardsClearedInRun;
 
     this.persisted.runsPlayed += 1;
-    this.persisted.totalScore += deltaScore;
+    this.persisted.totalScore = addPachinkoScore(this.persisted.totalScore, deltaScore);
     this.persisted.totalPegsHit += deltaPegs;
     this.persisted.boardsCleared += deltaClears;
     this.lastRunWasNewRecord = this.sim.score > 0 && this.sim.score > prevHigh;
@@ -796,7 +855,15 @@ export class PachinkoOverlayController {
       if (this.persisted.playMode === 'companion' && this.sim.isVisuallyIdle()) {
         this.idleQuietSec += dt;
         if (this.idleQuietSec >= 1.5) {
-          this.flushCompanionProgress();
+          if (this.flushCompanionProgress()) {
+            this.renderToolbar();
+            this.emitSnapshot();
+          }
+          if (!this.sim.isVisuallyIdle()) {
+            this.idleQuietSec = 0;
+            this.rafId = requestAnimationFrame(tick);
+            return;
+          }
           this.rafId = null;
           return;
         }
@@ -1331,7 +1398,8 @@ export class PachinkoOverlayController {
     ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#f8fafc';
-    ctx.fillText(`${this.sim.score}`, 20, 22);
+    const scoreText = formatPachinkoScore(this.sim.score, getActiveLocale());
+    ctx.fillText(scoreText, 20, 22, Math.max(40, pillW - 64));
 
     ctx.font = '600 10px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'right';
@@ -1554,7 +1622,7 @@ export class PachinkoOverlayController {
       : this.sim.phase === 'draft'
         ? `draft:${this.sim.draftOptions.map((o) => `${o.spec.id}${o.nextLevel}`).join(',')}`
         : this.sim.phase === 'round_over'
-          ? `over:${this.sim.score}:${this.sim.marblesLeft}:${this.persisted.ruleMode}:${this.lastRunWasNewRecord ? 1 : 0}:${this.lastRunNewlyUnlockedThemes.join(',')}`
+          ? `over:${this.sim.score}:${this.sim.marblesLeft}:${this.persisted.ruleMode}:${this.persisted.focusMarbles > 0 ? 1 : 0}:${this.persisted.typingProgress}:${this.lastRunWasNewRecord ? 1 : 0}:${this.lastRunNewlyUnlockedThemes.join(',')}`
           : 'none';
     if (key === this.lastModalKey) return;
     this.lastModalKey = key;
@@ -1584,6 +1652,8 @@ export class PachinkoOverlayController {
 
       const grid = document.createElement('div');
       grid.className = 'pachinko-relic-grid';
+      const cardCount = Math.max(1, Math.min(3, this.sim.draftOptions.length));
+      grid.style.gridTemplateColumns = `repeat(${cardCount}, minmax(0, 1fr))`;
       for (let i = 0; i < this.sim.draftOptions.length; i++) {
         const opt = this.sim.draftOptions[i];
         const card = document.createElement('button');
@@ -1645,6 +1715,7 @@ export class PachinkoOverlayController {
     }
     this.modalEl.appendChild(headRow);
 
+    const loc = getActiveLocale();
     const stats = document.createElement('div');
     stats.className = 'pachinko-summary-stats';
     stats.textContent = isOutFocus
@@ -1652,8 +1723,8 @@ export class PachinkoOverlayController {
           left: String(Math.max(1, 150 - this.persisted.typingProgress)),
         })
       : t('pachinko.round_over_stats', {
-          score: String(this.sim.score),
-          best: String(this.persisted.highScore),
+          score: formatPachinkoScore(this.sim.score, loc),
+          best: formatPachinkoScore(this.persisted.highScore, loc),
           combo: String(this.sim.bestRunCombo),
         });
     this.modalEl.appendChild(stats);
@@ -1784,6 +1855,10 @@ export class PachinkoOverlayController {
     }
   };
 
+  private readonly onPointerCancel = (): void => {
+    this.pointerDownPos = null;
+  };
+
   private readonly onContextMenu = (e: MouseEvent): void => {
     if (!this.active) return;
     this.pointerDownPos = null;
@@ -1840,6 +1915,7 @@ export class PachinkoOverlayController {
     this.canvas.addEventListener('pointermove', this.onPointerMove);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('keydown', this.onKeyDown);
   }
@@ -1851,6 +1927,7 @@ export class PachinkoOverlayController {
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('keydown', this.onKeyDown);
   }

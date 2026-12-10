@@ -1383,8 +1383,11 @@ pub struct AppState {
     pub treat_active: Arc<AtomicBool>,
     pub fishing_active: Arc<AtomicBool>,
     pub overlay_capture: Arc<AtomicBool>,
+    pub overlay_passthrough: Arc<AtomicBool>,
+    pub overlay_control_rects: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
     pub fishing_snapshot: Mutex<Option<serde_json::Value>>,
     pub knitting_snapshot: Mutex<Option<serde_json::Value>>,
+    pub pachinko_snapshot: Mutex<Option<serde_json::Value>>,
     pub paused_guard: Arc<AtomicBool>,
     pub peek_edge: Arc<Mutex<String>>,
     pub peek_preview_edge: Arc<Mutex<String>>,
@@ -3967,10 +3970,42 @@ fn set_fishing_active(app: AppHandle, state: State<'_, AppState>, active: bool) 
 }
 
 #[tauri::command]
-fn set_overlay_capture(app: AppHandle, state: State<'_, AppState>, active: bool) {
+fn set_overlay_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    active: bool,
+    passthrough: Option<bool>,
+    control_rects: Option<Vec<[f64; 4]>>,
+) {
+    let want_passthrough = !active && passthrough.unwrap_or(false);
     state.overlay_capture.store(active, Ordering::Release);
+    state
+        .overlay_passthrough
+        .store(want_passthrough, Ordering::Release);
+    if let Ok(mut guard) = state.overlay_control_rects.lock() {
+        if !active && !want_passthrough {
+            guard.clear();
+        } else if let Some(raw_rects) = control_rects {
+            guard.clear();
+            for r in raw_rects.into_iter().take(8) {
+                if r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0 {
+                    guard.push((
+                        r[0].floor() as i32,
+                        r[1].floor() as i32,
+                        r[2].ceil() as i32,
+                        r[3].ceil() as i32,
+                    ));
+                }
+            }
+        }
+    }
     if active {
         handover_stage::cancel(&app);
+    } else {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::release_overlay_capture();
+        }
     }
 }
 
@@ -4012,6 +4047,25 @@ fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
     let mut guard = state.knitting_snapshot.lock().unwrap();
     if guard.is_none() {
         *guard = progress::load_knitting_state();
+    }
+    guard.clone()
+}
+
+#[tauri::command]
+fn sync_pachinko_state(
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+) -> serde_json::Value {
+    let canonical = progress::save_pachinko_state(&snapshot).unwrap_or(snapshot);
+    *state.pachinko_snapshot.lock().unwrap() = Some(canonical.clone());
+    canonical
+}
+
+#[tauri::command]
+fn get_pachinko_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    let mut guard = state.pachinko_snapshot.lock().unwrap();
+    if guard.is_none() {
+        *guard = progress::load_pachinko_state();
     }
     guard.clone()
 }
@@ -5007,7 +5061,10 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
-    if state.fishing_active.load(Ordering::Relaxed) || state.overlay_capture.load(Ordering::Relaxed) {
+    if state.fishing_active.load(Ordering::Relaxed)
+        || state.overlay_capture.load(Ordering::Relaxed)
+        || state.overlay_passthrough.load(Ordering::Relaxed)
+    {
         if let Ok(mut guard) = state.peek_edge.lock() {
             *guard = "none".to_string();
         }
@@ -8659,6 +8716,9 @@ fn start_hit_test_loop(
     let treat_active = app.state::<AppState>().treat_active.clone();
     let fishing_active = app.state::<AppState>().fishing_active.clone();
     let overlay_capture = app.state::<AppState>().overlay_capture.clone();
+    let overlay_passthrough = app.state::<AppState>().overlay_passthrough.clone();
+    #[cfg(target_os = "linux")]
+    let overlay_control_rects_state = app.state::<AppState>().overlay_control_rects.clone();
     let update_banner_height_log = app.state::<AppState>().update_banner_height_log.clone();
     let headroom_banner_open = app.state::<AppState>().headroom_banner_open.clone();
     let wardrobe_open = app.state::<AppState>().wardrobe_open.clone();
@@ -9003,6 +9063,8 @@ fn start_hit_test_loop(
                     let is_treat_l = treat_active.load(Ordering::Relaxed);
                     let is_fishing_l = fishing_active.load(Ordering::Relaxed);
                     let is_overlay_l = overlay_capture.load(Ordering::Relaxed);
+                    let effective_overlay_passthrough_l =
+                        overlay_passthrough.load(Ordering::Relaxed) && !alt_override_l;
                     let picker_l = *tail_picker_bounds.lock().unwrap();
                     let ctrl_click_through_l = should_linux_ctrl_click_through(
                         hover_fade_mode_l,
@@ -9083,11 +9145,21 @@ fn start_hit_test_loop(
                             )),
                         ]
                     });
+                    let overlay_control_rects =
+                        if effective_overlay_passthrough_l && !effective_locked_l {
+                            overlay_control_rects_state
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                     let spec = linux_webview::LinuxInputRegionSpec {
                         win_log_w,
                         win_log_h,
                         full_capture: is_drag_l || is_treat_l || is_fishing_l || is_overlay_l,
-                        locked: (effective_locked_l || ctrl_click_through_l) && !(is_treat_l || is_fishing_l || is_overlay_l),
+                        locked: (effective_locked_l || effective_overlay_passthrough_l || ctrl_click_through_l)
+                            && !(is_treat_l || is_fishing_l || is_overlay_l),
                         layout: layout_l,
                         scale_millis: (scale_l * 1000.0).round() as u16,
                         peek_edge: peek_l,
@@ -9101,6 +9173,7 @@ fn start_hit_test_loop(
                         right_offset_log,
                         is_2d_stage: is_2d_stage_l,
                         picker_rects,
+                        overlay_control_rects,
                     };
                     if last_linux_region_spec.as_ref() != Some(&spec) {
                         let shape = linux_webview::build_linux_input_region_shape(&spec);
@@ -9247,6 +9320,7 @@ fn start_hit_test_loop(
             let is_treat = treat_active.load(Ordering::Relaxed);
             let is_fishing = fishing_active.load(Ordering::Relaxed);
             let is_overlay = overlay_capture.load(Ordering::Relaxed);
+            let is_overlay_passthrough = overlay_passthrough.load(Ordering::Relaxed);
 
             // Continuous ADR-0096-style Windows Z-order guard with #40 yield & D3D exclusive safety:
             // - Always yields safely below true Direct3D/Vulkan exclusive-fullscreen games
@@ -9522,6 +9596,7 @@ fn start_hit_test_loop(
             }
             let alt_override = input_hook::is_alt_pressed();
             let effective_locked = locked && !alt_override;
+            let effective_overlay_passthrough = is_overlay_passthrough && !alt_override;
 
             // Map window-relative (rx, ry) into exact pet-local (pet_rx, pet_ry):
             // - In 2D mode (and Win7 ULW), when the window hits a min floor larger than `base * scale`,
@@ -9580,6 +9655,7 @@ fn start_hit_test_loop(
                 || is_treat
                 || is_fishing
                 || is_overlay
+                || is_overlay_passthrough
                 || picker_bounds.is_some();
             let hover_fade_active = compute_hover_fade_active(
                 hover_fade_mode,
@@ -9605,7 +9681,7 @@ fn start_hit_test_loop(
             let _ = over_interactive;
             // While click-through is locked (and Alt is not held) or hover-peek fade is active,
             // suppress petting hover so users aren't misled by squinting eyes during pass-through.
-            let over_cat = if effective_locked || hover_fade_active {
+            let over_cat = if effective_locked || effective_overlay_passthrough || hover_fade_active {
                 false
             } else {
                 raw_over_cat
@@ -9647,6 +9723,7 @@ fn start_hit_test_loop(
                 if is_drag
                     || is_win7_ulw
                     || effective_locked
+                    || effective_overlay_passthrough
                     || hover_fade_active
                     || is_menu
                     || is_banner
@@ -9734,7 +9811,7 @@ fn start_hit_test_loop(
                 || is_overlay
             {
                 false
-            } else if effective_locked || hover_fade_active {
+            } else if effective_locked || effective_overlay_passthrough || hover_fade_active {
                 true
             } else if is_win7_ulw {
                 false
@@ -9798,6 +9875,7 @@ fn start_hit_test_loop(
                 let lbtn = input_hook::macos_hook::is_left_mouse_down();
                 if is_drag
                     || effective_locked
+                    || effective_overlay_passthrough
                     || hover_fade_active
                     || is_menu
                     || is_banner
@@ -10960,8 +11038,11 @@ pub fn run() {
             treat_active: Arc::new(AtomicBool::new(false)),
             fishing_active: Arc::new(AtomicBool::new(false)),
             overlay_capture: Arc::new(AtomicBool::new(false)),
+            overlay_passthrough: Arc::new(AtomicBool::new(false)),
+            overlay_control_rects: Arc::new(Mutex::new(Vec::new())),
             fishing_snapshot: Mutex::new(progress::load_fishing_state()),
             knitting_snapshot: Mutex::new(progress::load_knitting_state()),
+            pachinko_snapshot: Mutex::new(progress::load_pachinko_state()),
             paused_guard,
             peek_edge: Arc::new(Mutex::new("none".to_string())),
             peek_preview_edge: Arc::new(Mutex::new("none".to_string())),
@@ -11518,6 +11599,8 @@ pub fn run() {
             get_fishing_state,
             sync_knitting_state,
             get_knitting_state,
+            sync_pachinko_state,
+            get_pachinko_state,
             fishing_command_from_menu,
             pachinko_command_from_menu,
             record_treat_fed,
@@ -13545,13 +13628,13 @@ mod release_url_tests {
     fn fork_repo_release_urls_are_allowed_and_version_matches_release_tag() {
         assert!(is_allowed_release_url(updater::REPO_RELEASES_PAGE));
         assert!(is_allowed_release_url(
-            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.6"
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.7"
         ));
         assert!(is_allowed_release_url(
             "https://github.com/qianyiai/KuroCat/releases/latest"
         ));
         assert!(!is_allowed_release_url("https://github.com/evil/KuroCat/releases"));
         assert!(!is_allowed_release_url("https://github.com/nix18/KuroCat/\nfoo"));
-        assert_eq!(updater::CURRENT_VERSION, "5.2.3.6");
+        assert_eq!(updater::CURRENT_VERSION, "5.2.3.7");
     }
 }

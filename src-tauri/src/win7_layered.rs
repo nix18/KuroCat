@@ -55,6 +55,7 @@ struct Win7LayeredHub {
     overlay_active: AtomicBool,
     fishing_pointer_captured: AtomicBool,
     treat_pointer_captured: AtomicBool,
+    overlay_pointer_captured: AtomicBool,
     opacity_alpha: AtomicU8,
     hover_fade: AtomicBool,
     present_queued: AtomicBool,
@@ -77,6 +78,7 @@ fn hub() -> &'static Win7LayeredHub {
         overlay_active: AtomicBool::new(false),
         fishing_pointer_captured: AtomicBool::new(false),
         treat_pointer_captured: AtomicBool::new(false),
+        overlay_pointer_captured: AtomicBool::new(false),
         opacity_alpha: AtomicU8::new(255),
         hover_fade: AtomicBool::new(false),
         present_queued: AtomicBool::new(false),
@@ -105,6 +107,7 @@ fn compute_effective_ulw_alpha(base_alpha: u8, hover_fade: bool) -> u8 {
 enum Win7LButtonAction {
     Fishing,
     Treat,
+    Overlay,
     WindowDrag,
 }
 
@@ -112,6 +115,7 @@ enum Win7LButtonAction {
 fn resolve_win7_lbutton_action(
     fishing_active: bool,
     treat_active: bool,
+    overlay_capture: bool,
     alt_pressed: bool,
 ) -> Win7LButtonAction {
     if !alt_pressed {
@@ -121,6 +125,9 @@ fn resolve_win7_lbutton_action(
         if treat_active {
             return Win7LButtonAction::Treat;
         }
+        if overlay_capture {
+            return Win7LButtonAction::Overlay;
+        }
     }
     Win7LButtonAction::WindowDrag
 }
@@ -129,14 +136,16 @@ fn resolve_win7_lbutton_action(
 fn resolve_win7_interactive(
     fishing_active: bool,
     treat_active: bool,
+    overlay_capture: bool,
+    overlay_passthrough: bool,
     click_through_locked: bool,
     alt_pressed: bool,
     hover_fade: bool,
 ) -> bool {
-    if fishing_active || treat_active {
+    if fishing_active || treat_active || overlay_capture {
         return true;
     }
-    if hover_fade && !alt_pressed {
+    if (overlay_passthrough || hover_fade) && !alt_pressed {
         return false;
     }
     !click_through_locked || alt_pressed
@@ -401,6 +410,17 @@ fn is_treat_active_now() -> bool {
     false
 }
 
+fn is_overlay_capture_active_now() -> bool {
+    let h = hub();
+    if let Some(app) = h.app.lock().unwrap().as_ref() {
+        return app
+            .state::<AppState>()
+            .overlay_capture
+            .load(Ordering::Relaxed);
+    }
+    false
+}
+
 fn is_interactive_now() -> bool {
     let h = hub();
     let hover_fade = h.hover_fade.load(Ordering::Relaxed);
@@ -408,10 +428,14 @@ fn is_interactive_now() -> bool {
         let state = app.state::<AppState>();
         let fishing_active = state.fishing_active.load(Ordering::Relaxed);
         let treat_active = state.treat_active.load(Ordering::Relaxed);
+        let overlay_capture = state.overlay_capture.load(Ordering::Relaxed);
+        let overlay_passthrough = state.overlay_passthrough.load(Ordering::Relaxed);
         let locked = state.settings.lock().unwrap().click_through_locked;
         return resolve_win7_interactive(
             fishing_active,
             treat_active,
+            overlay_capture,
+            overlay_passthrough,
             locked,
             crate::input_hook::is_alt_pressed(),
             hover_fade,
@@ -584,6 +608,32 @@ fn emit_win7_treat_pointer(hwnd: HWND, kind: &str, lparam: LPARAM) {
     );
 }
 
+fn emit_win7_overlay_pointer(hwnd: HWND, kind: &str, lparam: LPARAM, pressed: bool) {
+    let _ = hwnd;
+    let app_opt = hub().app.lock().unwrap().clone();
+    let Some(app) = app_opt else {
+        return;
+    };
+    let sf = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0)
+        .max(0.5);
+    let px = (lparam & 0xffff) as i16 as f64;
+    let py = ((lparam >> 16) & 0xffff) as i16 as f64;
+    let _ = app.emit_to(
+        "main",
+        "kuro-win7-overlay-pointer",
+        serde_json::json!({
+            "kind": kind,
+            "x": px / sf,
+            "y": py / sf,
+            "pressed": pressed,
+            "altKey": crate::input_hook::is_alt_pressed(),
+        }),
+    );
+}
+
 fn persist_hwnd_position(hwnd: HWND) {
     let mut rc = RECT {
         left: 0,
@@ -718,7 +768,8 @@ unsafe extern "system" fn ulw_wnd_proc(
         WM_APP_RELEASE_CAPTURE => {
             let had_fishing = hub().fishing_pointer_captured.swap(false, Ordering::AcqRel);
             let had_treat = hub().treat_pointer_captured.swap(false, Ordering::AcqRel);
-            if had_fishing || had_treat {
+            let had_overlay = hub().overlay_pointer_captured.swap(false, Ordering::AcqRel);
+            if had_fishing || had_treat || had_overlay {
                 let _ = ReleaseCapture();
             }
             0
@@ -742,7 +793,8 @@ unsafe extern "system" fn ulw_wnd_proc(
             if (lparam & 0xffff) == HTCLIENT as isize {
                 let want_hand = (hub().over_cat.load(Ordering::Relaxed)
                     || is_fishing_active_now()
-                    || is_treat_active_now())
+                    || is_treat_active_now()
+                    || is_overlay_capture_active_now())
                     && !hub().click_through.load(Ordering::Relaxed);
                 let cursor_id = if want_hand { IDC_HAND } else { IDC_ARROW };
                 let hcur = LoadCursorW(std::ptr::null_mut(), cursor_id);
@@ -763,10 +815,12 @@ unsafe extern "system" fn ulw_wnd_proc(
                 let state = app.state::<AppState>();
                 if state.fishing_active.load(Ordering::Relaxed)
                     || state.treat_active.load(Ordering::Relaxed)
+                    || state.overlay_capture.load(Ordering::Relaxed)
                 {
                     let had_fishing = hub().fishing_pointer_captured.swap(false, Ordering::AcqRel);
                     let had_treat = hub().treat_pointer_captured.swap(false, Ordering::AcqRel);
-                    if had_fishing || had_treat {
+                    let had_overlay = hub().overlay_pointer_captured.swap(false, Ordering::AcqRel);
+                    if had_fishing || had_treat || had_overlay {
                         let _ = ReleaseCapture();
                     }
                     crate::start_win7_native_drag(app);
@@ -785,6 +839,7 @@ unsafe extern "system" fn ulw_wnd_proc(
                 let action = resolve_win7_lbutton_action(
                     state.fishing_active.load(Ordering::Relaxed),
                     state.treat_active.load(Ordering::Relaxed),
+                    state.overlay_capture.load(Ordering::Relaxed),
                     crate::input_hook::is_alt_pressed(),
                 );
                 match action {
@@ -798,6 +853,12 @@ unsafe extern "system" fn ulw_wnd_proc(
                         hub().treat_pointer_captured.store(true, Ordering::Release);
                         let _ = SetCapture(hwnd);
                         emit_win7_treat_pointer(hwnd, "down", lparam);
+                        return 0;
+                    }
+                    Win7LButtonAction::Overlay => {
+                        hub().overlay_pointer_captured.store(true, Ordering::Release);
+                        let _ = SetCapture(hwnd);
+                        emit_win7_overlay_pointer(hwnd, "down", lparam, true);
                         return 0;
                     }
                     Win7LButtonAction::WindowDrag => {}
@@ -837,6 +898,19 @@ unsafe extern "system" fn ulw_wnd_proc(
                 } else {
                     emit_win7_treat_pointer(hwnd, "move", lparam);
                 }
+            } else if hub().overlay_pointer_captured.load(Ordering::Acquire) {
+                if !is_overlay_capture_active_now() || crate::is_win_native_drag_active() {
+                    if hub().overlay_pointer_captured.swap(false, Ordering::AcqRel) {
+                        let _ = ReleaseCapture();
+                    }
+                } else {
+                    emit_win7_overlay_pointer(hwnd, "move", lparam, true);
+                }
+            } else if is_overlay_capture_active_now()
+                && !crate::is_win_native_drag_active()
+                && !hub().dragging.load(Ordering::Relaxed)
+            {
+                emit_win7_overlay_pointer(hwnd, "move", lparam, false);
             }
             0
         }
@@ -851,6 +925,11 @@ unsafe extern "system" fn ulw_wnd_proc(
                 emit_win7_treat_pointer(hwnd, "up", lparam);
                 return 0;
             }
+            if hub().overlay_pointer_captured.swap(false, Ordering::AcqRel) {
+                let _ = ReleaseCapture();
+                emit_win7_overlay_pointer(hwnd, "up", lparam, false);
+                return 0;
+            }
             0
         }
         WM_CAPTURECHANGED => {
@@ -859,6 +938,9 @@ unsafe extern "system" fn ulw_wnd_proc(
             }
             if hub().treat_pointer_captured.swap(false, Ordering::AcqRel) {
                 emit_win7_treat_pointer(hwnd, "cancel", 0);
+            }
+            if hub().overlay_pointer_captured.swap(false, Ordering::AcqRel) {
+                emit_win7_overlay_pointer(hwnd, "cancel", 0, false);
             }
             0
         }
@@ -913,6 +995,7 @@ unsafe extern "system" fn ulw_wnd_proc(
             PRESENTER.with(|cell| cell.borrow_mut().release());
             hub().fishing_pointer_captured.store(false, Ordering::Release);
             hub().treat_pointer_captured.store(false, Ordering::Release);
+            hub().overlay_pointer_captured.store(false, Ordering::Release);
             hub().hwnd.store(0, Ordering::Release);
             PostQuitMessage(0);
             0
@@ -1160,6 +1243,18 @@ pub fn release_treat_capture() {
     }
 }
 
+pub fn release_overlay_capture() {
+    if hub().overlay_pointer_captured.load(Ordering::Acquire) {
+        if let Some(h) = hwnd() {
+            unsafe {
+                let _ = PostMessageW(h, WM_APP_RELEASE_CAPTURE, 0, 0);
+            }
+        } else {
+            hub().overlay_pointer_captured.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub fn shutdown() {
     if let Some(h) = hwnd() {
         unsafe {
@@ -1298,18 +1393,22 @@ mod tests {
 
     #[test]
     fn win7_interactive_guard_prioritizes_fishing_treat_and_hover_fade() {
-        // Signature: (fishing_active, treat_active, locked, alt_pressed, hover_fade)
+        // Signature: (fishing_active, treat_active, overlay_capture, overlay_passthrough, locked, alt_pressed, hover_fade)
         // Normal unlocked state -> interactive
-        assert!(resolve_win7_interactive(false, false, false, false, false));
+        assert!(resolve_win7_interactive(false, false, false, false, false, false, false));
         // Locked without Alt -> blocked; holding Alt -> interactive
-        assert!(!resolve_win7_interactive(false, false, true, false, false));
-        assert!(resolve_win7_interactive(false, false, true, true, false));
+        assert!(!resolve_win7_interactive(false, false, false, false, true, false, false));
+        assert!(resolve_win7_interactive(false, false, false, false, true, true, false));
+        // Companion overlay passthrough blocks clicks even when unlocked, unless Alt overrides
+        assert!(!resolve_win7_interactive(false, false, false, true, false, false, false));
+        assert!(resolve_win7_interactive(false, false, false, true, false, true, false));
         // Hover-fade active blocks clicks even when not locked (Ctrl hover-fade), unless Alt overrides
-        assert!(!resolve_win7_interactive(false, false, false, false, true));
-        assert!(resolve_win7_interactive(false, false, false, true, true));
-        // Active Fishing or Treat always remains interactive even if locked or stale hover_fade
-        assert!(resolve_win7_interactive(true, false, true, false, true));
-        assert!(resolve_win7_interactive(false, true, true, false, true));
+        assert!(!resolve_win7_interactive(false, false, false, false, false, false, true));
+        assert!(resolve_win7_interactive(false, false, false, false, false, true, true));
+        // Active Fishing, Treat, or Overlay capture always remains interactive even if locked, passthrough, or stale hover_fade
+        assert!(resolve_win7_interactive(true, false, false, true, true, false, true));
+        assert!(resolve_win7_interactive(false, true, false, true, true, false, true));
+        assert!(resolve_win7_interactive(false, false, true, true, true, false, true));
     }
 
     #[test]
@@ -1322,26 +1421,35 @@ mod tests {
     fn win7_lbutton_action_routes_treat_fishing_and_alt_drag() {
         // Normal mode -> drag window
         assert_eq!(
-            resolve_win7_lbutton_action(false, false, false),
+            resolve_win7_lbutton_action(false, false, false, false),
             Win7LButtonAction::WindowDrag
         );
         // Treat mode without Alt -> squeeze treat (must not drag pet window)
         assert_eq!(
-            resolve_win7_lbutton_action(false, true, false),
+            resolve_win7_lbutton_action(false, true, false, false),
             Win7LButtonAction::Treat
         );
         // Treat mode with Alt held -> allow repositioning pet window
         assert_eq!(
-            resolve_win7_lbutton_action(false, true, true),
+            resolve_win7_lbutton_action(false, true, false, true),
             Win7LButtonAction::WindowDrag
         );
         // Fishing mode without Alt -> cast/reel; with Alt -> drag window
         assert_eq!(
-            resolve_win7_lbutton_action(true, false, false),
+            resolve_win7_lbutton_action(true, false, false, false),
             Win7LButtonAction::Fishing
         );
         assert_eq!(
-            resolve_win7_lbutton_action(true, false, true),
+            resolve_win7_lbutton_action(true, false, false, true),
+            Win7LButtonAction::WindowDrag
+        );
+        // Pachinko/overlay capture without Alt -> forward pointer to overlay; with Alt -> drag window
+        assert_eq!(
+            resolve_win7_lbutton_action(false, false, true, false),
+            Win7LButtonAction::Overlay
+        );
+        assert_eq!(
+            resolve_win7_lbutton_action(false, false, true, true),
             Win7LButtonAction::WindowDrag
         );
     }
