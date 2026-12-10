@@ -2,8 +2,8 @@
   <img src="docs/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
   <h1>KuroCat — 多角色扩展衍生版</h1>
   <p>
-    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.2.2</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
-    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 奶蛙 3D + 13 款高清 Q 版大头带尾巴角色（全员适配帆船钓鱼与皮肤广场）· Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
+    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.2.3</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
+    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 奶蛙 3D + 13 款高清 Q 版大头带尾巴角色 + 开源技能广场 &amp; 星轨弹珠工坊 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
   </p>
 
   <p>
@@ -18,13 +18,15 @@
     <a href="https://github.com/nix18/KuroCat/releases/latest"><img src="https://img.shields.io/github/v/release/nix18/KuroCat?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
     <a href="https://github.com/nix18/KuroCat/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/nix18/KuroCat/release.yml?style=flat-square&label=Cross-Platform%20CI" alt="CI Status" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/nix18/KuroCat?style=flat-square&color=22c55e" alt="MIT License" /></a>
+    <a href="https://kurocat.org/skills/"><img src="https://img.shields.io/badge/%E6%8A%80%E8%83%BD%E5%B9%BF%E5%9C%BA-kurocat.org%2Fskills-d4f044?style=flat-square&labelColor=18181b" alt="KuroCat 技能广场" /></a>
+    <a href="https://kurocat.org/skins/"><img src="https://img.shields.io/badge/%E7%9A%AE%E8%82%A4%E5%B9%BF%E5%9C%BA-kurocat.org%2Fskins-d4f044?style=flat-square&labelColor=18181b" alt="KuroCat 皮肤广场" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Kylin%20V10-818cf8?style=flat-square" alt="Cross Platform" />
   </p>
 </div>
 
 ## 🎬 实机演示
 
-完整保留上游 **6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，内置 **13 款统一高清 Q 版大头 + Live2D 视线追踪 + 专属尾巴「第三只手」拍键**角色（`896×1112` RGBA 高清精灵）：除 **4× AI 超分大肥鱼、铃兰·时光花园（蓝金蕾丝蝴蝶结长飘带尾）、奶龙·疯帽子、奶龙·经典原版**外，新增 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 9 款 AI 拟人角色！
+完整保留上游 `v5.2.3` **开源技能广场（猫猫咖啡厅 3D / 今日打字战绩）+ 6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，内置 **13 款统一高清 Q 版大头 + Live2D 视线追踪 + 专属尾巴「第三只手」拍键**角色（`896×1112` RGBA 高清精灵）：除 **4× AI 超分大肥鱼、铃兰·时光花园（蓝金蕾丝蝴蝶结长飘带尾）、奶龙·疯帽子、奶龙·经典原版**外，新增 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 9 款 AI 拟人角色！
 
 <table>
   <tr>
@@ -75,6 +77,16 @@
 <br />
 
 <div align="center">
+  <a href="https://kurocat.org/skills/" target="_blank" rel="noopener">
+    <img src="docs/skills-demo.webp" alt="同步上游 v5.2.3 开源技能生态：猫猫咖啡厅 3D 吧台拉花与今日打字战绩" width="660" />
+  </a>
+  <br />
+  <strong>🧩 同步上游 v5.2.3 开源技能广场：一键技能码安装 ☕ 猫猫咖啡厅（<code>KCS-CAT-CAFE</code>）与 📊 今日打字战绩（<code>KCS-DAILY-STATS</code>），零外网沙箱运行</strong>
+</div>
+
+<br />
+
+<div align="center">
   <img src="docs/ai-chibis-demo.webp" alt="9 款全新 AI 拟人高清 Q 版角色实机动态演示（豆包 / GPT / Gemini / 咕咕嘎嘎 / Grok / Qwen / Kimi / GLM / MiniMax）" width="760" />
   <br />
   <strong>✨ 9 款全新 AI 拟人高清 Q 版伴侣：豆包 · GPT 白龙娘 · Gemini 星光异瞳 · 咕咕嘎嘎 · Grok 哥特 · Qwen 青紫华裳 · Kimi 月相 · GLM 狐娘 · MiniMax 海螺娘（各带专属尾巴第三只手）</strong>
@@ -104,7 +116,7 @@
 
 ## ✨ 衍生版优化与核心特性
 
-在完整继承上游 KuroCat `v5.2.2`（帆船钓鱼与 1% 黄金皇冠、皮肤与饰品广场开放角色原生渲染、3D 奶蛙、圣诞织帽、AI 思考姿态与 Token/费用气泡、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、Debian 10 / UOS 20 / 银河麒麟 V10 / LoongArch64 原生包）的基础上，本衍生版重点增强：
+在完整继承上游 KuroCat `v5.2.3`（开源技能广场与猫猫咖啡厅 3D / 今日打字战绩、2D/3D/GLB 皮肤广场零断手骨骼修复、Xbox/大肥鱼手柄增强、Wayland 全局输入授权与 MCP 9 语种气泡、帆船钓鱼与 1% 黄金皇冠、3D 奶蛙、圣诞织帽、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、Debian 10 / UOS 20 / 银河麒麟 V10 / LoongArch64 原生包）的基础上，本衍生版重点增强：
 
 - **🔮 星轨帕青哥 · 桌宠弹珠工坊（全皮肤广场兼容彩蛋玩法）**：从右键菜单「互动 → 星轨弹珠工坊」一键开启，专为 `420×440` 透明桌宠打造：倒 U 形侧翼星钉完全避让角色脸部与键鼠，头顶悬浮星冠光环支持**头槌暴击 + 角色开心互动**（自动兼容 2D/3D/高帽/皮肤广场全部开放角色与饰品让位）；内置 **1 跳反射瞄准预判线**、**清空 6 颗金星极光清台大爆发**、**4 款差异化机制盘面**（星穹拱门 / 双子星轨连爆 / 瀑布波动金钉 / 黄金穹顶 `×2` 充能门）、**8 枚肉鸽护符 3 选 1 构筑**（闪电链/头槌分身/点金手/星轨磁吸/超弹力场/连击狂潮/黑洞回环/棱镜余震）、**6 套可解锁星珠主题**（默认「角色同色」自动提取当前皮肤广场配色并做 HSL 亮色护眼增强）、五声音阶 Web Audio 合成音效、敲键静默充能金珠；零外部资源、运行满帧 60 FPS、关闭瞬间释放画布达真 **0-FPS**。
 - **⛵ 全员适配上游帆船钓鱼 & 皮肤衣橱**：全部 13 款高清 Q 版大头角色（大肥鱼、铃兰·时光花园、疯帽子/经典奶龙及 9 款 AI 拟人角色）均原生接入 `v5.2.2` 帆船钓鱼场景（逐角色校准草帽与 1% 黄金皇冠锚点、Live2D 盯浮漂、自定义袖口/软爪握竿摇轮、专属尾巴船侧摆动）与皮肤衣橱高清缩略图预览。

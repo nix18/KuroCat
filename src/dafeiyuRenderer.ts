@@ -34,6 +34,15 @@ export interface DaFeiYuLayout {
   peekAmount?: number;
   thinkingAmt?: number;
   thinkingPhase?: number;
+  gamepadActive?: boolean;
+  gamepadLeftHand?: { x: number; y: number } | null;
+  gamepadRightHand?: { x: number; y: number } | null;
+  gamepadTailTarget?: { x: number; y: number } | null;
+  gamepadTailKey?: string;
+  gamepadStickX?: number;
+  gamepadStickY?: number;
+  gamepadInputLive?: boolean;
+  gamepadLastInputAt?: number;
 }
 
 export interface DaFeiYuFishingPose {
@@ -200,6 +209,8 @@ export class DaFeiYuRenderer {
   private lastIsPeeking = false;
   private lastPrivacyMode = false;
   private lastThinkAmt = 0;
+  private gpTailWasActive = false;
+  private gpTailLastKey = '';
 
   private leftHand: HandState = {
     x: 155,
@@ -454,12 +465,14 @@ export class DaFeiYuRenderer {
     const isHappy = !layout.privacyMode && (layout.petEnergy > 0.25 || now < this.celebrateUntil);
     const isTyping =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       (now - this.lastKeyAt < 550 ||
         this.tail.heldVks.size > 0 ||
         this.leftHand.heldVks.size > 0 ||
         this.rightHand.heldVks.size > 0);
     const mouseMode =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       !isHappy &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
 
@@ -522,10 +535,11 @@ export class DaFeiYuRenderer {
 
     const peekAmt = Math.max(0, Math.min(1, layout.peekAmount ?? 0));
     const isPeeking = peekAmt > 0.08;
+    const gamepadMode = Boolean(layout.gamepadActive) && !layout.privacyMode && !isHappy && !isPeeking;
     this.lastIsPeeking = isPeeking;
     this.lastPrivacyMode = layout.privacyMode;
     const thinkAmt =
-      !layout.privacyMode && !isHappy && !isPeeking && !mouseMode && !isTyping
+      !layout.privacyMode && !isHappy && !isPeeking && !mouseMode && !isTyping && !gamepadMode
         ? Math.max(0, Math.min(1, layout.thinkingAmt ?? 0))
         : 0;
     const thinkPhase = layout.thinkingPhase ?? 0;
@@ -546,6 +560,12 @@ export class DaFeiYuRenderer {
       this.bodyTiltTarget = shySway;
       this.bodyDiveTarget = 0;
       this.bodyDiveY *= Math.exp(-9 * dt);
+    } else if (gamepadMode) {
+      const gx = Math.max(-1, Math.min(1, layout.gamepadStickX ?? 0));
+      this.bodyShiftTarget = gx * 10;
+      this.bodyTiltTarget = gx * 0.075;
+      this.bodyDiveTarget = 10;
+      this.bodyDiveY += (10 - this.bodyDiveY) * (1 - Math.exp(-10 * dt));
     } else if (mouseMode) {
       const baseShift = metrics.mouseShiftIdle;
       this.bodyShiftTarget = baseShift + (layout.mouseNX - 0.5) * 12;
@@ -598,7 +618,19 @@ export class DaFeiYuRenderer {
         this.tail.heldVks.size > 0);
 
     let gazeTarget = !layout.privacyMode && !isHappy ? layout.cursor : null;
-    if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
+    if (
+      gamepadMode &&
+      layout.gamepadLeftHand &&
+      layout.gamepadRightHand &&
+      (layout.gamepadInputLive || now - (layout.gamepadLastInputAt ?? -10000) < 2500)
+    ) {
+      const gx = Math.max(-1, Math.min(1, layout.gamepadStickX ?? 0));
+      const gy = Math.max(-1, Math.min(1, layout.gamepadStickY ?? 0));
+      gazeTarget = {
+        x: (layout.gamepadLeftHand.x + layout.gamepadRightHand.x) * 0.5 + gx * 26,
+        y: (layout.gamepadLeftHand.y + layout.gamepadRightHand.y) * 0.5 - gy * 14,
+      };
+    } else if (activeKeyGaze && (!activeMouseClick || this.lastKeyGazeAt > lastClickTs)) {
       gazeTarget = { x: this.lastKeyPtX, y: this.lastKeyPtY };
     } else if (!gazeTarget && !isPeeking && (activeMouseClick || mouseMode)) {
       gazeTarget = { x: layout.mouseBtnX, y: layout.mouseBtnY };
@@ -649,10 +681,39 @@ export class DaFeiYuRenderer {
     const idleOffX = maxIdleOffX + Math.sin(this.tail.wagPhaseX) * 9;
     const idleOffY = -36 + Math.cos(this.tail.wagPhaseY) * 7;
 
+    if (gamepadMode && layout.gamepadTailTarget) {
+      const tailKey = layout.gamepadTailKey ?? '';
+      const switched = !this.gpTailWasActive || tailKey !== this.gpTailLastKey;
+      this.tail.slapTargetX = layout.gamepadTailTarget.x;
+      this.tail.slapTargetY = layout.gamepadTailTarget.y;
+      if (switched) {
+        this.tail.slapAt = now;
+        this.tail.squash = 0.85;
+        this.ripples.push({
+          x: layout.gamepadTailTarget.x,
+          y: layout.gamepadTailTarget.y + 2,
+          r: 4,
+          life: 0.72,
+        });
+        if (this.ripples.length > 8) this.ripples.shift();
+      }
+      this.tail.releaseAt = now + 80;
+      this.gpTailWasActive = true;
+      this.gpTailLastKey = tailKey;
+    } else if (this.gpTailWasActive) {
+      this.gpTailWasActive = false;
+      this.gpTailLastKey = '';
+      if (this.tail.heldVks.size === 0) {
+        this.tail.releaseAt = now;
+      }
+    }
+
     const tailAge = Math.max(0, now - this.tail.slapAt);
     const holdingSlap =
       !layout.privacyMode &&
-      (this.tail.heldVks.size > 0 || (this.tail.slapAt > 0 && tailAge < 260));
+      (this.gpTailWasActive ||
+        this.tail.heldVks.size > 0 ||
+        (this.tail.slapAt > 0 && tailAge < 260));
     let targetPhase = 0;
     if (holdingSlap) {
       targetPhase = Math.min(1, tailAge / 65);
@@ -801,6 +862,11 @@ export class DaFeiYuRenderer {
       lTargetY = shL.y + 4 + cheer;
       rTargetX = shR.x + 14;
       rTargetY = shR.y + 4 - cheer;
+    } else if (layout.gamepadActive && layout.gamepadLeftHand && layout.gamepadRightHand) {
+      lTargetX = layout.gamepadLeftHand.x;
+      lTargetY = layout.gamepadLeftHand.y;
+      rTargetX = layout.gamepadRightHand.x;
+      rTargetY = layout.gamepadRightHand.y;
     } else {
       if (mouseMode) {
         const pressOff = layout.mouseLeft || layout.mouseRight ? 2.5 : 0;
@@ -1171,8 +1237,10 @@ export class DaFeiYuRenderer {
     const tailRoot = g.spritePointToWorld(skin.anchors.tailRoot[0], skin.anchors.tailRoot[1]);
 
     const isHappy = !layout.privacyMode && (layout.petEnergy > 0.25 || now < this.celebrateUntil);
+    const gamepadMode = Boolean(layout.gamepadActive) && !layout.privacyMode && !isHappy;
     const mouseMode =
       !layout.privacyMode &&
+      !layout.gamepadActive &&
       !isHappy &&
       (layout.mouseLeft || layout.mouseRight || now - layout.mouseActiveAt < 900);
 
@@ -1240,7 +1308,7 @@ export class DaFeiYuRenderer {
       this.leftHand.y,
       'left',
       this.leftHand.squash,
-      mouseMode ? maxMouseReach : 72,
+      gamepadMode ? 118 : mouseMode ? maxMouseReach : 72,
     );
     this.drawChubbyArm(
       ctx,
@@ -1250,7 +1318,7 @@ export class DaFeiYuRenderer {
       this.rightHand.y,
       'right',
       this.rightHand.squash,
-      mouseMode ? 86 : 72,
+      gamepadMode ? 118 : mouseMode ? 86 : 72,
     );
 
     // 4) Themed floating particles
