@@ -43,6 +43,13 @@ export interface InlineSkillsHost {
   getCafeTodayCups?: () => number;
   onToggleCafeDesktop?: () => void;
   onStopCafeDesktop?: () => void;
+  isPachinkoActive?: () => boolean;
+  getPachinkoTileSub?: () => string;
+  getPachinkoActiveTitle?: () => string;
+  onTogglePachinkoDesktop?: () => void;
+  onStopPachinkoDesktop?: () => void;
+  mountPachinkoControls?: (container: HTMLElement) => void;
+  unmountPachinkoControls?: () => void;
   onDrawerOpened?: () => void;
 }
 
@@ -55,8 +62,31 @@ let pendingDeleteSkillId: string | null = null;
 let pendingDeleteTimer: number | null = null;
 let lastSkillWorkflowAt = loadSkillWorkflowAt();
 
+let pachinkoTileRefs: {
+  skill: InstalledSkillMeta;
+  tile: HTMLDivElement;
+  mainBtn: HTMLButtonElement;
+  titleEl: HTMLSpanElement;
+  subEl: HTMLSpanElement;
+} | null = null;
+
 export function notifyInlineSkillsCafeState(): void {
   renderSkillsList();
+}
+
+export function notifyInlineSkillsPachinkoState(): void {
+  if (!pachinkoTileRefs) return;
+  const { skill, tile, mainBtn, titleEl, subEl } = pachinkoTileRefs;
+  const active = Boolean(host?.isPachinkoActive?.());
+  tile.classList.toggle('is-active', active && skill.enabled);
+  mainBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  titleEl.textContent =
+    active && skill.enabled
+      ? host?.getPachinkoActiveTitle?.() || t('menu.tile_pachinko_active')
+      : pickLocalizedText(skill.name, skill.code);
+  subEl.textContent = !skill.enabled
+    ? t('menu.skill_sub_paused')
+    : host?.getPachinkoTileSub?.() || t('menu.skill_sub_active');
 }
 
 const SKILL_WORKFLOW_STORAGE_KEY = 'kurocat_skill_workflow_at';
@@ -130,6 +160,9 @@ function setStatus(msg: string, kind: 'info' | 'ok' | 'err' = 'info'): void {
 
 function renderSkillsList(): void {
   if (!sectionEl || !listEl || !countEl) return;
+  // Park mounted Starlight Pinball controls before wiping the DOM so listeners & refs stay intact!
+  host?.unmountPachinkoControls?.();
+  pachinkoTileRefs = null;
   countEl.textContent = String(installedSkills.length);
 
   if (installedSkills.length === 0) {
@@ -184,6 +217,9 @@ function renderSkillsList(): void {
           installedSkills = Array.isArray(nextList) ? nextList : [];
           if (skill.id === 'cat-cafe' && !nextEnabled) {
             host?.onStopCafeDesktop?.();
+          }
+          if (skill.id === 'starlight-pinball' && !nextEnabled) {
+            host?.onStopPachinkoDesktop?.();
           }
           renderSkillsList();
         })
@@ -245,6 +281,9 @@ function renderSkillsList(): void {
           if (skill.id === 'cat-cafe') {
             host?.onStopCafeDesktop?.();
           }
+          if (skill.id === 'starlight-pinball') {
+            host?.onStopPachinkoDesktop?.();
+          }
           renderSkillsList();
         })
         .catch((err) => {
@@ -253,7 +292,14 @@ function renderSkillsList(): void {
     });
 
     actionRow.append(openBtn, delBtn);
-    drawer.append(switchRow, actionRow);
+    if (skill.id === 'starlight-pinball' && host?.mountPachinkoControls) {
+      const controlsSlot = document.createElement('div');
+      controlsSlot.className = 'inline-skill-pachinko-slot';
+      host.mountPachinkoControls(controlsSlot);
+      drawer.append(switchRow, controlsSlot, actionRow);
+    } else {
+      drawer.append(switchRow, actionRow);
+    }
     return drawer;
   };
 
@@ -265,7 +311,9 @@ function renderSkillsList(): void {
     for (const skill of rowPair) {
       const isDrawerOpen = openDrawerSkillId === skill.id;
       const isCatCafe = skill.id === 'cat-cafe';
+      const isStarlightPinball = skill.id === 'starlight-pinball';
       const cafeActiveNow = isCatCafe && Boolean(host?.isCafeActive?.());
+      const pachinkoActiveNow = isStarlightPinball && Boolean(host?.isPachinkoActive?.());
       const nonCatBlocked = isCatCafe && Boolean(host?.isNonCatBreed?.());
 
       const tile = document.createElement('div');
@@ -273,7 +321,7 @@ function renderSkillsList(): void {
         'interact-mode-tile inline-skill-tile' +
         (isSingleRow ? ' interact-mode-tile-wide' : '') +
         (skill.enabled ? '' : ' is-paused') +
-        (cafeActiveNow && !nonCatBlocked ? ' is-active' : '') +
+        (((cafeActiveNow && !nonCatBlocked) || (pachinkoActiveNow && skill.enabled)) ? ' is-active' : '') +
         (nonCatBlocked ? ' is-disabled' : '') +
         (isDrawerOpen ? ' is-drawer-open' : '');
 
@@ -291,6 +339,11 @@ function renderSkillsList(): void {
           host.onToggleCafeDesktop?.();
           return;
         }
+        if (isStarlightPinball) {
+          if (!skill.enabled) return;
+          host.onTogglePachinkoDesktop?.();
+          return;
+        }
         openSkillWindow();
       };
 
@@ -298,11 +351,16 @@ function renderSkillsList(): void {
       mainBtn.type = 'button';
       mainBtn.className = 'interact-tile-main';
       mainBtn.disabled = nonCatBlocked;
+      if (isStarlightPinball) {
+        mainBtn.setAttribute('aria-pressed', pachinkoActiveNow ? 'true' : 'false');
+      }
       mainBtn.title = isCatCafe
         ? cafeActiveNow
           ? '退出 3D 猫猫咖啡厅'
           : '进入 3D 猫猫咖啡厅'
-        : t('menu.skill_open_title');
+        : isStarlightPinball
+          ? pickLocalizedText(skill.tagline, t('menu.tile_pachinko_title'))
+          : t('menu.skill_open_title');
       mainBtn.addEventListener('click', onTileMainClick);
 
       const iconWrap = document.createElement('span');
@@ -323,7 +381,9 @@ function renderSkillsList(): void {
           ? getActiveLocale().toLowerCase().startsWith('zh')
             ? '退出咖啡厅'
             : 'Exit Café'
-          : pickLocalizedText(skill.name, skill.code);
+          : isStarlightPinball && pachinkoActiveNow && skill.enabled
+            ? host?.getPachinkoActiveTitle?.() || t('menu.tile_pachinko_active')
+            : pickLocalizedText(skill.name, skill.code);
 
       const subEl = document.createElement('span');
       subEl.className = 'interact-tile-sub';
@@ -342,6 +402,12 @@ function renderSkillsList(): void {
         } else {
           subEl.textContent = isZh ? '3D 手冲拉花吧台' : '3D Barista Counter';
         }
+      } else if (isStarlightPinball) {
+        if (!skill.enabled) {
+          subEl.textContent = t('menu.skill_sub_paused');
+        } else {
+          subEl.textContent = host?.getPachinkoTileSub?.() || t('menu.skill_sub_active');
+        }
       } else if (hasActivityPerm && skill.enabled && todayActivity) {
         const kStr = todayActivity.totalKeys.toLocaleString();
         subEl.textContent = todayActivity.clockOutAt
@@ -351,6 +417,10 @@ function renderSkillsList(): void {
         subEl.textContent = t('menu.skill_sub_active');
       } else {
         subEl.textContent = t('menu.skill_sub_paused');
+      }
+
+      if (isStarlightPinball) {
+        pachinkoTileRefs = { skill, tile, mainBtn, titleEl, subEl };
       }
 
       textWrap.append(titleEl, subEl);

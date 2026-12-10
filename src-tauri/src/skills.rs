@@ -34,6 +34,15 @@ const ALLOWED_PERMISSIONS: &[&str] = &[
     "pet.reminder",
 ];
 
+const BUNDLED_STARLIGHT_PINBALL_PACK: &str =
+    include_str!("../bundled_skills/starlight-pinball.kcskill.json");
+
+const BUNDLED_SKILL_PACKS: &[(&str, &str, &str)] = &[(
+    "starlight-pinball",
+    "KCS-STARLIGHT-PINBALL",
+    BUNDLED_STARLIGHT_PINBALL_PACK,
+)];
+
 static SKILLS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn skills_lock() -> &'static Mutex<()> {
@@ -262,6 +271,8 @@ struct InstalledIndex {
     schema_version: u32,
     #[serde(default)]
     skills: Vec<InstalledSkillMeta>,
+    #[serde(default)]
+    dismissed_bundled_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -308,10 +319,178 @@ fn has_enabled_activity_skill(idx: &InstalledIndex) -> bool {
     })
 }
 
+fn is_bundled_skill_id(clean_id: &str) -> bool {
+    BUNDLED_SKILL_PACKS.iter().any(|(id, _, _)| *id == clean_id)
+}
+
+fn parse_bundled_registry_entry(raw_pack: &str) -> Result<SkillRegistryEntry, String> {
+    let pkg: SkillPackage =
+        serde_json::from_str(raw_pack).map_err(|e| format!("内置技能包 JSON 解析失败: {e}"))?;
+    let manifest = &pkg.manifest;
+    let str_field = |k: &str| -> String {
+        manifest
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let bool_field = |k: &str, default_val: bool| -> bool {
+        manifest
+            .get(k)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default_val)
+    };
+    let vec_str_field = |k: &str| -> Vec<String> {
+        manifest
+            .get(k)
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .unwrap_or_default()
+    };
+    let map_str_field = |k: &str| -> BTreeMap<String, String> {
+        manifest
+            .get(k)
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+            .unwrap_or_default()
+    };
+    let window = manifest
+        .get("window")
+        .and_then(|v| serde_json::from_value::<SkillWindowSpec>(v.clone()).ok())
+        .unwrap_or_default();
+
+    Ok(SkillRegistryEntry {
+        id: pkg.id.clone(),
+        code: pkg.code.to_ascii_uppercase(),
+        version: pkg.version.clone(),
+        api_version: pkg.api_version,
+        min_client_version: pkg.min_client_version.clone(),
+        author: str_field("author"),
+        license: str_field("license"),
+        official: bool_field("official", false),
+        platforms: vec_str_field("platforms"),
+        permissions: vec_str_field("permissions"),
+        offline_only: bool_field("offlineOnly", true),
+        name: map_str_field("name"),
+        tagline: map_str_field("tagline"),
+        privacy_note: map_str_field("privacyNote"),
+        source_url: str_field("sourceUrl"),
+        pack_file: format!("packs/{}@{}.kcskill.json", pkg.id, pkg.version),
+        pack_sha256: crate::updater::sha256_hex(raw_pack.as_bytes()),
+        pack_bytes: raw_pack.len(),
+        icon_svg: str_field("iconSvg"),
+        window,
+    })
+}
+
+fn find_bundled_pack_by_code(code: &str) -> Option<(SkillRegistryEntry, &'static str)> {
+    let (_, _, raw_pack) = BUNDLED_SKILL_PACKS
+        .iter()
+        .find(|(_, bundled_code, _)| bundled_code.eq_ignore_ascii_case(code))?;
+    let entry = parse_bundled_registry_entry(raw_pack).ok()?;
+    Some((entry, *raw_pack))
+}
+
+fn build_installed_meta(
+    entry: &SkillRegistryEntry,
+    clean_id: String,
+    enabled: bool,
+    installed_source: String,
+    installed_at: u64,
+) -> InstalledSkillMeta {
+    InstalledSkillMeta {
+        id: clean_id,
+        code: entry.code.to_ascii_uppercase(),
+        version: entry.version.clone(),
+        api_version: entry.api_version,
+        min_client_version: entry.min_client_version.clone(),
+        author: entry.author.clone(),
+        official: entry.official,
+        enabled,
+        permissions: entry.permissions.clone(),
+        name: entry.name.clone(),
+        tagline: entry.tagline.clone(),
+        source_url: entry.source_url.clone(),
+        icon_svg: entry.icon_svg.clone(),
+        pack_sha256: entry.pack_sha256.to_ascii_lowercase(),
+        installed_source,
+        installed_at,
+        window: entry.window.clone(),
+    }
+}
+
+fn apply_bundled_seed_to_index<E, W>(
+    idx: &mut InstalledIndex,
+    pack_exists: E,
+    mut write_pack: W,
+) -> bool
+where
+    E: Fn(&str) -> bool,
+    W: FnMut(&str, &[u8]) -> Result<(), String>,
+{
+    let mut changed = false;
+    for (bundled_id, _, raw_pack) in BUNDLED_SKILL_PACKS {
+        if idx
+            .dismissed_bundled_skills
+            .iter()
+            .any(|d| d == bundled_id)
+        {
+            continue;
+        }
+        let Ok(entry) = parse_bundled_registry_entry(raw_pack) else {
+            continue;
+        };
+        if validate_entry_compatibility(&entry, crate::updater::CURRENT_VERSION).is_err() {
+            continue;
+        }
+        let clean_id = sanitize_skill_id(&entry.id);
+        if clean_id.is_empty() {
+            continue;
+        }
+        if let Some(pos) = idx.skills.iter().position(|s| s.id == clean_id) {
+            let needs_refresh = idx.skills[pos].installed_source == "bundled"
+                && (idx.skills[pos].pack_sha256 != entry.pack_sha256 || !pack_exists(&clean_id));
+            if needs_refresh && write_pack(&clean_id, raw_pack.as_bytes()).is_ok() {
+                let prev_enabled = idx.skills[pos].enabled;
+                let prev_installed_at = idx.skills[pos].installed_at;
+                idx.skills[pos] = build_installed_meta(
+                    &entry,
+                    clean_id,
+                    prev_enabled,
+                    "bundled".to_string(),
+                    prev_installed_at,
+                );
+                changed = true;
+            }
+        } else if write_pack(&clean_id, raw_pack.as_bytes()).is_ok() {
+            idx.skills.push(build_installed_meta(
+                &entry,
+                clean_id,
+                true,
+                "bundled".to_string(),
+                now_unix_secs(),
+            ));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn load_and_seed_installed_index_unlocked() -> InstalledIndex {
+    let mut idx = load_installed_index_unlocked();
+    let changed = apply_bundled_seed_to_index(
+        &mut idx,
+        |id| pack_file_path(id).exists(),
+        |id, bytes| write_file_atomic(&pack_file_path(id), bytes),
+    );
+    if changed {
+        let _ = save_installed_index_unlocked(&idx);
+    }
+    idx
+}
+
 pub fn sync_activity_tracking_flag() {
     let enabled = {
         let _guard = skills_lock().lock();
-        let idx = load_installed_index_unlocked();
+        let idx = load_and_seed_installed_index_unlocked();
         has_enabled_activity_skill(&idx)
     };
     crate::activity_stats::set_tracking_enabled(enabled);
@@ -319,7 +498,7 @@ pub fn sync_activity_tracking_flag() {
 
 pub fn list_installed_skills() -> Vec<InstalledSkillMeta> {
     let _guard = skills_lock().lock();
-    load_installed_index_unlocked().skills
+    load_and_seed_installed_index_unlocked().skills
 }
 
 pub fn get_installed_skill(skill_id: &str) -> Option<InstalledSkillMeta> {
@@ -471,15 +650,38 @@ fn fetch_pack_with_fallback(
 
 pub fn install_skill_by_code(raw_code: &str) -> Result<SkillInstallResult, String> {
     let code = normalize_skill_code(raw_code)?;
-    let (registry, winner_idx, _reg_mirror) = fetch_registry_with_fallback()?;
-    let entry = registry
-        .skills
-        .iter()
-        .find(|s| s.code.eq_ignore_ascii_case(&code))
-        .ok_or_else(|| format!("未找到技能码 {}，请确认已复制完整官方技能码", code))?;
-
-    validate_entry_compatibility(entry, crate::updater::CURRENT_VERSION)?;
-    let (raw_pack, mirror_used) = fetch_pack_with_fallback(winner_idx, entry)?;
+    let (entry, raw_pack, mirror_used) = match fetch_registry_with_fallback() {
+        Ok((registry, winner_idx, _reg_mirror)) => {
+            if let Some(remote_entry) = registry
+                .skills
+                .iter()
+                .find(|s| s.code.eq_ignore_ascii_case(&code))
+                .cloned()
+            {
+                validate_entry_compatibility(&remote_entry, crate::updater::CURRENT_VERSION)?;
+                let (pack, mirror) = fetch_pack_with_fallback(winner_idx, &remote_entry)?;
+                (remote_entry, pack, mirror)
+            } else if let Some((bundled_entry, bundled_raw)) = find_bundled_pack_by_code(&code) {
+                validate_entry_compatibility(&bundled_entry, crate::updater::CURRENT_VERSION)?;
+                let _ = verify_and_parse_pack(bundled_raw, &bundled_entry)?;
+                (bundled_entry, bundled_raw.to_string(), "bundled".to_string())
+            } else {
+                return Err(format!(
+                    "未找到技能码 {}，请确认已复制完整官方技能码",
+                    code
+                ));
+            }
+        }
+        Err(net_err) => {
+            if let Some((bundled_entry, bundled_raw)) = find_bundled_pack_by_code(&code) {
+                validate_entry_compatibility(&bundled_entry, crate::updater::CURRENT_VERSION)?;
+                let _ = verify_and_parse_pack(bundled_raw, &bundled_entry)?;
+                (bundled_entry, bundled_raw.to_string(), "bundled".to_string())
+            } else {
+                return Err(net_err);
+            }
+        }
+    };
 
     let clean_id = sanitize_skill_id(&entry.id);
     if clean_id.is_empty() {
@@ -493,29 +695,18 @@ pub fn install_skill_by_code(raw_code: &str) -> Result<SkillInstallResult, Strin
         write_file_atomic(&pack_file_path(&clean_id), raw_pack.as_bytes())?;
 
         let mut idx = load_installed_index_unlocked();
+        idx.dismissed_bundled_skills.retain(|d| d != &clean_id);
         let existing_pos = idx.skills.iter().position(|s| s.id == clean_id);
         let prev_enabled = existing_pos.map(|p| idx.skills[p].enabled).unwrap_or(true);
         let updated = existing_pos.is_some();
 
-        let meta = InstalledSkillMeta {
-            id: clean_id.clone(),
-            code: entry.code.to_ascii_uppercase(),
-            version: entry.version.clone(),
-            api_version: entry.api_version,
-            min_client_version: entry.min_client_version.clone(),
-            author: entry.author.clone(),
-            official: entry.official,
-            enabled: prev_enabled,
-            permissions: entry.permissions.clone(),
-            name: entry.name.clone(),
-            tagline: entry.tagline.clone(),
-            source_url: entry.source_url.clone(),
-            icon_svg: entry.icon_svg.clone(),
-            pack_sha256: entry.pack_sha256.to_ascii_lowercase(),
-            installed_source: mirror_used.clone(),
-            installed_at: now_unix_secs(),
-            window: entry.window.clone(),
-        };
+        let meta = build_installed_meta(
+            &entry,
+            clean_id.clone(),
+            prev_enabled,
+            mirror_used.clone(),
+            now_unix_secs(),
+        );
 
         if let Some(pos) = existing_pos {
             idx.skills[pos] = meta.clone();
@@ -529,7 +720,7 @@ pub fn install_skill_by_code(raw_code: &str) -> Result<SkillInstallResult, Strin
     };
 
     #[cfg(not(test))]
-    {
+    if mirror_used != "bundled" {
         let ping_id = meta.id.clone();
         let ping_code = meta.code.clone();
         let _ = std::thread::Builder::new()
@@ -578,6 +769,9 @@ pub fn uninstall_skill(skill_id: &str) -> Result<Vec<InstalledSkillMeta>, String
         .map_err(|_| "Skills lock poisoned".to_string())?;
     let mut idx = load_installed_index_unlocked();
     idx.skills.retain(|s| s.id != clean);
+    if is_bundled_skill_id(&clean) && !idx.dismissed_bundled_skills.iter().any(|d| d == &clean) {
+        idx.dismissed_bundled_skills.push(clean.clone());
+    }
     save_installed_index_unlocked(&idx)?;
     let _ = fs::remove_file(pack_file_path(&clean));
     let _ = fs::remove_file(storage_file_path(&clean));
@@ -737,6 +931,71 @@ mod tests {
         assert!(verify_and_parse_pack(pack_json, &entry).is_ok());
         entry.pack_sha256 = "0".repeat(64);
         assert!(verify_and_parse_pack(pack_json, &entry).is_err());
+    }
+
+    #[test]
+    fn bundled_starlight_pinball_pack_validates_and_seeds_idempotently() {
+        let (entry, raw_pack) =
+            find_bundled_pack_by_code("KCS-STARLIGHT-PINBALL").expect("bundled pack present");
+        assert_eq!(entry.id, "starlight-pinball");
+        assert_eq!(entry.code, "KCS-STARLIGHT-PINBALL");
+        assert!(entry.icon_svg.trim().starts_with("<svg"));
+        assert!(validate_entry_compatibility(&entry, crate::updater::CURRENT_VERSION).is_ok());
+        let pkg = verify_and_parse_pack(raw_pack, &entry).expect("bundled pack SHA & schema valid");
+        assert_eq!(pkg.id, "starlight-pinball");
+
+        // First seed installs cleanly
+        let mut idx = InstalledIndex::default();
+        let mut written: Vec<String> = Vec::new();
+        assert!(apply_bundled_seed_to_index(
+            &mut idx,
+            |_| false,
+            |id, _| {
+                written.push(id.to_string());
+                Ok(())
+            },
+        ));
+        assert_eq!(idx.skills.len(), 1);
+        assert_eq!(idx.skills[0].id, "starlight-pinball");
+        assert_eq!(idx.skills[0].installed_source, "bundled");
+        assert!(idx.skills[0].enabled);
+        assert_eq!(written.len(), 1);
+
+        // Second seed when pack exists and SHA matches is a no-op
+        assert!(!apply_bundled_seed_to_index(
+            &mut idx,
+            |_| true,
+            |id, _| {
+                written.push(id.to_string());
+                Ok(())
+            },
+        ));
+        assert_eq!(written.len(), 1);
+
+        // User pauses then pack hash upgrades -> refreshes while keeping enabled=false
+        idx.skills[0].enabled = false;
+        idx.skills[0].pack_sha256 = "0".repeat(64);
+        assert!(apply_bundled_seed_to_index(
+            &mut idx,
+            |_| true,
+            |id, _| {
+                written.push(id.to_string());
+                Ok(())
+            },
+        ));
+        assert!(!idx.skills[0].enabled);
+        assert_eq!(idx.skills[0].pack_sha256, entry.pack_sha256);
+
+        // Explicit uninstall dismissal prevents re-seeding on next launch
+        idx.skills.clear();
+        idx.dismissed_bundled_skills
+            .push("starlight-pinball".to_string());
+        assert!(!apply_bundled_seed_to_index(
+            &mut idx,
+            |_| false,
+            |_, _| Ok(()),
+        ));
+        assert!(idx.skills.is_empty());
     }
 
     #[test]

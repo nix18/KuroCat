@@ -3887,6 +3887,18 @@ html.win7-ulw-mode .interact-mode-tile {
   gap: 6px;
 }
 
+.inline-skill-pachinko-slot {
+  padding: 6px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.inline-skill-pachinko-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .inline-skill-drawer-open-btn,
 .inline-skill-drawer-del-btn {
   height: 27px;

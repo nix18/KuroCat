@@ -19,6 +19,7 @@ import {
   initInlineSkills,
   isSkillTextInputFocused,
   notifyInlineSkillsCafeState,
+  notifyInlineSkillsPachinkoState,
   refreshInlineSkills,
   shouldStayOnInteractTab,
 } from './menuInlineSkills';
@@ -187,7 +188,6 @@ type InteractSectionId =
   | 'style'
   | 'fishing'
   | 'treat'
-  | 'pachinko'
   | 'keyboard'
   | 'peripherals'
   | 'emotions'
@@ -203,7 +203,6 @@ const DEFAULT_INTERACT_COLLAPSED: Record<InteractSectionId, boolean> = {
   style: false,
   fishing: true,
   treat: true,
-  pachinko: true,
   keyboard: true,
   peripherals: true,
   emotions: true,
@@ -568,11 +567,8 @@ const tileFishingSubEl = document.getElementById('tile-fishing-sub') as HTMLSpan
 const tileModeTreatEl = document.getElementById('tile-mode-treat') as HTMLDivElement | null;
 const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonElement | null;
 const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
-const tileModePachinkoEl = document.getElementById('tile-mode-pachinko') as HTMLDivElement | null;
-const btnTilePachinkoEl = document.getElementById('btn-tile-pachinko') as HTMLButtonElement | null;
-const tilePachinkoTitleEl = document.getElementById('tile-pachinko-title') as HTMLSpanElement | null;
-const tilePachinkoSubEl = document.getElementById('tile-pachinko-sub') as HTMLSpanElement | null;
-const pachinkoStatsBadgeEl = document.getElementById('pachinko-stats-badge') as HTMLSpanElement | null;
+const pachinkoControlsParkingEl = document.getElementById('pachinko-controls-parking') as HTMLDivElement | null;
+const pachinkoDrawerControlsEl = document.getElementById('pachinko-drawer-controls') as HTMLDivElement | null;
 const pachinkoCardMetaEl = document.getElementById('pachinko-card-meta') as HTMLDivElement | null;
 const starOrbitRowEl = document.getElementById('star-orbit-row') as HTMLDivElement | null;
 const starOrbitTierBadgeEl = document.getElementById('star-orbit-tier-badge') as HTMLSpanElement | null;
@@ -635,38 +631,21 @@ function sendPachinkoCommand(cmd: PachinkoMenuCommand): void {
   }
 }
 
-function syncPachinkoUI(): void {
-  if (tileModePachinkoEl) {
-    tileModePachinkoEl.classList.toggle('is-active', pachinkoState.active);
-  }
-  if (btnTilePachinkoEl) {
-    btnTilePachinkoEl.setAttribute('aria-pressed', pachinkoState.active ? 'true' : 'false');
-  }
-  if (tilePachinkoTitleEl) {
-    tilePachinkoTitleEl.textContent = pachinkoState.active
-      ? t('menu.tile_pachinko_active')
-      : t('menu.tile_pachinko_title');
-  }
+function formatPachinkoTileSub(): string {
   const loc = getActiveLocale();
   const formattedCurrent = formatPachinkoScore(pachinkoState.currentScore, loc);
   const formattedHigh = formatPachinkoScore(pachinkoState.highScore, loc);
-  if (tilePachinkoSubEl) {
-    const modeShort =
-      pachinkoState.playMode === 'companion' ? t('pachinko.play_companion') : t('pachinko.play_manual');
-    tilePachinkoSubEl.textContent = pachinkoState.active
-      ? `${modeShort} · ${t('pachinko.tile_sub_active', { score: formattedCurrent })}`
-      : t('pachinko.tile_sub_idle', {
-          best: formattedHigh,
-          gold: String(pachinkoState.chargedGoldMarbles),
-        });
-  }
-  if (pachinkoStatsBadgeEl) {
-    pachinkoStatsBadgeEl.textContent =
-      pachinkoState.starOrbitTier > 0
-        ? `★ ${formattedHigh} · 🪐${pachinkoState.starOrbitTier}`
-        : `★ ${formattedHigh}`;
-    pachinkoStatsBadgeEl.title = `${pachinkoState.highScore.toLocaleString()} / ${pachinkoState.totalScore.toLocaleString()}`;
-  }
+  const modeShort =
+    pachinkoState.playMode === 'companion' ? t('pachinko.play_companion') : t('pachinko.play_manual');
+  return pachinkoState.active
+    ? `${modeShort} · ${t('pachinko.tile_sub_active', { score: formattedCurrent })}`
+    : t('pachinko.tile_sub_idle', {
+        best: formattedHigh,
+        gold: String(pachinkoState.chargedGoldMarbles),
+      });
+}
+
+function syncPachinkoUI(): void {
   if (tabFishingLiveDotEl) {
     tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive && !pachinkoState.active);
   }
@@ -737,6 +716,7 @@ function syncPachinkoUI(): void {
         : '';
     pachinkoCardMetaEl.textContent = `${baseMeta}${orbitGoal}`;
   }
+  notifyInlineSkillsPachinkoState();
 }
 
 if (pachinkoChannel) {
@@ -1616,9 +1596,6 @@ function syncInteractCollapseUI(): void {
       !isNonCatBreedId(settings.catBreed) && !interactCollapsed.treat,
     );
   }
-  if (tileModePachinkoEl) {
-    tileModePachinkoEl.classList.toggle('is-drawer-open', !interactCollapsed.pachinko);
-  }
 }
 
 function normalizeTreatFlavor(raw: string | undefined): FishingTreatFlavor {
@@ -2267,11 +2244,10 @@ async function bootstrap(): Promise<void> {
         }
         const nextCollapsed = !interactCollapsed[section];
         interactCollapsed[section] = nextCollapsed;
-        // Keep Fishing / Treat / Pachinko & Skills inline drawers mutually exclusive so Interact tab stays compact
-        if (!nextCollapsed && (section === 'fishing' || section === 'treat' || section === 'pachinko')) {
+        // Keep Fishing / Treat & Skills inline drawers mutually exclusive so Interact tab stays compact
+        if (!nextCollapsed && (section === 'fishing' || section === 'treat')) {
           if (section !== 'fishing') interactCollapsed.fishing = true;
           if (section !== 'treat') interactCollapsed.treat = true;
-          if (section !== 'pachinko') interactCollapsed.pachinko = true;
           closeInlineSkillDrawer();
         }
         saveInteractCollapsed(interactCollapsed);
@@ -3254,11 +3230,36 @@ async function bootstrap(): Promise<void> {
         void sendFishingCommand({ action: 'cafe-stop' });
       }
     },
+    isPachinkoActive: () => pachinkoState.active,
+    getPachinkoTileSub: () => formatPachinkoTileSub(),
+    getPachinkoActiveTitle: () => t('menu.tile_pachinko_active'),
+    onTogglePachinkoDesktop: () => {
+      sendPachinkoCommand({ action: pachinkoState.active ? 'stop' : 'start' });
+    },
+    onStopPachinkoDesktop: () => {
+      if (pachinkoState.active) {
+        sendPachinkoCommand({ action: 'stop' });
+      }
+    },
+    mountPachinkoControls: (container) => {
+      if (pachinkoDrawerControlsEl) {
+        container.appendChild(pachinkoDrawerControlsEl);
+        syncPachinkoUI();
+      }
+    },
+    unmountPachinkoControls: () => {
+      if (
+        pachinkoDrawerControlsEl &&
+        pachinkoControlsParkingEl &&
+        pachinkoDrawerControlsEl.parentElement !== pachinkoControlsParkingEl
+      ) {
+        pachinkoControlsParkingEl.appendChild(pachinkoDrawerControlsEl);
+      }
+    },
     onDrawerOpened: () => {
-      if (!interactCollapsed.fishing || !interactCollapsed.treat || !interactCollapsed.pachinko) {
+      if (!interactCollapsed.fishing || !interactCollapsed.treat) {
         interactCollapsed.fishing = true;
         interactCollapsed.treat = true;
-        interactCollapsed.pachinko = true;
         saveInteractCollapsed(interactCollapsed);
         syncInteractCollapseUI();
       }
