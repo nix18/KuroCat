@@ -1524,10 +1524,20 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
           {
             onSnapshotChange(nextSnap) {
               const prevPlayMode = pachinkoPersisted.playMode;
+              const prevOrbitTier = pachinkoPersisted.starOrbitTier;
+              const prevWearOrbit = pachinkoPersisted.wearStarOrbit;
+              const prevThemeId = pachinkoPersisted.themeId;
               pachinkoPersisted = normalizePachinkoPersisted(nextSnap);
               pachinkoSnapshot = nextSnap;
-              if (prevPlayMode !== pachinkoPersisted.playMode) {
+              if (
+                prevPlayMode !== pachinkoPersisted.playMode ||
+                prevOrbitTier !== pachinkoPersisted.starOrbitTier ||
+                prevWearOrbit !== pachinkoPersisted.wearStarOrbit ||
+                prevThemeId !== pachinkoPersisted.themeId
+              ) {
                 syncStarOrbitToEngines();
+              }
+              if (prevPlayMode !== pachinkoPersisted.playMode) {
                 syncPachinkoOverlayCapture();
               }
               broadcastPachinkoSnapshot(true);
@@ -1578,12 +1588,27 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
               pachinkoCompanionUiHovered = false;
               syncStarOrbitToEngines();
               syncPachinkoOverlayCapture(true);
+              requestAnimationFrame(() => syncWin7OverlayFn?.(false));
             },
             onModalStateChange() {
               syncPachinkoOverlayCapture();
+              requestAnimationFrame(() => syncWin7OverlayFn?.(false));
             },
-            onWearStarOrbitChange(wear) {
-              pachinkoPersisted = { ...pachinkoPersisted, wearStarOrbit: wear };
+            onWearStarOrbitChange(wear, tier) {
+              const nextTier =
+                typeof tier === 'number' && Number.isFinite(tier)
+                  ? (Math.max(pachinkoPersisted.starOrbitTier, Math.min(4, Math.floor(tier))) as 0 | 1 | 2 | 3 | 4)
+                  : pachinkoPersisted.starOrbitTier;
+              pachinkoPersisted = {
+                ...pachinkoPersisted,
+                wearStarOrbit: Boolean(wear),
+                starOrbitTier: nextTier,
+              };
+              pachinkoSnapshot = {
+                ...pachinkoSnapshot,
+                wearStarOrbit: pachinkoPersisted.wearStarOrbit,
+                starOrbitTier: pachinkoPersisted.starOrbitTier,
+              };
               syncStarOrbitToEngines();
             },
             onGrantTreatReward(flavor: PachinkoTreatFlavor, luckyCasts: number) {
@@ -1758,8 +1783,11 @@ function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
 }
 
 function recordPachinkoTypingCharge(count = 1): void {
+  const base = pachinkoController
+    ? normalizePachinkoPersisted(pachinkoController.getSnapshot())
+    : pachinkoPersisted;
   const { next, gainedFocusMarbles, gainedGoldMarbles } = applySilentTypingCharge(
-    pachinkoPersisted,
+    base,
     count,
   );
   pachinkoPersisted = next;
@@ -7562,6 +7590,43 @@ async function bootstrap(): Promise<void> {
         } else {
           window.dispatchEvent(ptrEv);
         }
+      });
+      await listen<{
+        kind: 'down' | 'move' | 'up' | 'cancel';
+        x: number;
+        y: number;
+        pressed?: boolean;
+        altKey?: boolean;
+      }>('kuro-win7-overlay-pointer', (ev) => {
+        if (
+          !pachinkoSnapshot.active ||
+          pachinkoPersisted.playMode !== 'manual' ||
+          pachinkoController?.isModalOpen() ||
+          !pachinkoHudCanvasEl ||
+          pachinkoHudCanvasEl.classList.contains('hidden')
+        ) {
+          return;
+        }
+        const { kind, x, y, pressed, altKey } = ev.payload;
+        const typeMap = {
+          down: 'pointerdown',
+          move: 'pointermove',
+          up: 'pointerup',
+          cancel: 'pointercancel',
+        } as const;
+        const ptrEv = new PointerEvent(typeMap[kind], {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: pressed ? 1 : 0,
+          clientX: x,
+          clientY: y,
+          altKey: Boolean(altKey),
+        });
+        pachinkoHudCanvasEl.dispatchEvent(ptrEv);
       });
       await listen<{
         kind: 'down' | 'move' | 'up' | 'cancel';

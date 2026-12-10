@@ -3971,6 +3971,11 @@ fn set_overlay_capture(app: AppHandle, state: State<'_, AppState>, active: bool)
     state.overlay_capture.store(active, Ordering::Release);
     if active {
         handover_stage::cancel(&app);
+    } else {
+        #[cfg(windows)]
+        if win_needs_win7_ulw() {
+            win7_layered::release_overlay_capture();
+        }
     }
 }
 

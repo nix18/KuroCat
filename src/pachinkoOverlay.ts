@@ -272,6 +272,10 @@ export class PachinkoOverlayController {
   onDisplaySleep(sleeping: boolean): void {
     this.sleeping = sleeping;
     if (sleeping) {
+      if (this.active && this.persisted.playMode === 'companion' && this.flushCompanionProgress()) {
+        this.renderToolbar();
+        this.emitSnapshot();
+      }
       this.stopLoop();
       this.audio.dispose();
     } else if (this.active) {
@@ -290,6 +294,7 @@ export class PachinkoOverlayController {
     else if (cmd.action === 'set-board') this.setBoard(cmd.boardId);
     else if (cmd.action === 'set-theme') this.setTheme(cmd.themeId);
     else if (cmd.action === 'set-wear-star-orbit') this.setWearStarOrbit(cmd.wear);
+    else if (cmd.action === 'set-mcp-trigger') this.setMcpTrigger(cmd.enabled);
   }
 
   setRuleMode(mode: PachinkoRuleMode): void {
@@ -590,11 +595,11 @@ export class PachinkoOverlayController {
     }
   }
 
-  private flushCompanionProgress(): void {
+  private flushCompanionProgress(): boolean {
     const deltaScore = Math.max(0, this.sim.score - this.committedCompanionScore);
     const deltaPegs = Math.max(0, this.sim.pegsHitInRun - this.committedCompanionPegs);
     const deltaClears = Math.max(0, this.sim.boardsClearedInRun - this.committedCompanionClears);
-    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0) return;
+    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0) return false;
 
     this.committedCompanionScore = this.sim.score;
     this.committedCompanionPegs = this.sim.pegsHitInRun;
@@ -619,6 +624,7 @@ export class PachinkoOverlayController {
       this.persisted.unlockedThemes,
     );
     this.checkOrbitProgression();
+    return true;
   }
 
   private handleEvents(events: PachinkoSimEvent[]): void {
@@ -796,7 +802,15 @@ export class PachinkoOverlayController {
       if (this.persisted.playMode === 'companion' && this.sim.isVisuallyIdle()) {
         this.idleQuietSec += dt;
         if (this.idleQuietSec >= 1.5) {
-          this.flushCompanionProgress();
+          if (this.flushCompanionProgress()) {
+            this.renderToolbar();
+            this.emitSnapshot();
+          }
+          if (!this.sim.isVisuallyIdle()) {
+            this.idleQuietSec = 0;
+            this.rafId = requestAnimationFrame(tick);
+            return;
+          }
           this.rafId = null;
           return;
         }
@@ -1584,6 +1598,8 @@ export class PachinkoOverlayController {
 
       const grid = document.createElement('div');
       grid.className = 'pachinko-relic-grid';
+      const cardCount = Math.max(1, Math.min(3, this.sim.draftOptions.length));
+      grid.style.gridTemplateColumns = `repeat(${cardCount}, minmax(0, 1fr))`;
       for (let i = 0; i < this.sim.draftOptions.length; i++) {
         const opt = this.sim.draftOptions[i];
         const card = document.createElement('button');
@@ -1784,6 +1800,10 @@ export class PachinkoOverlayController {
     }
   };
 
+  private readonly onPointerCancel = (): void => {
+    this.pointerDownPos = null;
+  };
+
   private readonly onContextMenu = (e: MouseEvent): void => {
     if (!this.active) return;
     this.pointerDownPos = null;
@@ -1840,6 +1860,7 @@ export class PachinkoOverlayController {
     this.canvas.addEventListener('pointermove', this.onPointerMove);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('keydown', this.onKeyDown);
   }
@@ -1851,6 +1872,7 @@ export class PachinkoOverlayController {
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('keydown', this.onKeyDown);
   }

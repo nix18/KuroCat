@@ -223,3 +223,201 @@ test('V3 typing-linked pinball: keycap launch, paw flippers, tail whip, crystal 
   assert.equal(types.normalizePachinkoPersisted({}).mcpTrigger, true);
   assert.equal(types.normalizePachinkoPersisted({ mcpTrigger: false }).mcpTrigger, false);
 });
+
+test('Regression guards: eligible-only relic drafts, companion idle-sleep snapshot flush & Starlight Orbit unlock sync', async () => {
+  const phys = await loadTsModule('src/pachinkoPhysics.ts');
+  const types = await loadTsModule('src/pachinkoTypes.ts');
+
+  // 1. Relic draft must NEVER exceed MAX_ACTIVE_RELICS (3) or offer Lv.3 maxed relics
+  const sim = new phys.PachinkoSimulation(() => 0.37);
+  sim.startNewRun('archway', 5, false);
+  sim.activeRelics.set('chain_bolt', 3); // already maxed
+  sim.activeRelics.set('head_split', 1); // eligible
+  sim.activeRelics.set('midas_touch', 2); // eligible
+
+  assert.equal(sim.openDraft(), true, 'Expected draft with 2 eligible upgrades to open');
+  assert.equal(sim.phase, 'draft');
+  assert.equal(sim.draftOptions.length, 2, 'Draft must offer only the 2 eligible relics instead of overflowing');
+  const ids2 = sim.draftOptions.map((o) => o.spec.id).sort();
+  assert.deepEqual(ids2, ['head_split', 'midas_touch']);
+  assert.equal(sim.chooseDraftRelic('midas_touch'), true);
+  assert.equal(sim.activeRelics.size, 3);
+  assert.equal(sim.getRelicLevel('midas_touch'), 3);
+
+  // Only 1 eligible upgrade left (head_split Lv.1 -> Lv.2)
+  assert.equal(sim.openDraft(), true);
+  assert.equal(sim.draftOptions.length, 1);
+  assert.equal(sim.draftOptions[0].spec.id, 'head_split');
+  assert.equal(sim.draftOptions[0].nextLevel, 2);
+
+  // Max all 3 active relics -> exhausted upgrade pool must skip draft cleanly & keep aiming/rebuilding board
+  sim.activeRelics.set('head_split', 3);
+  sim.phase = 'aiming';
+  assert.equal(sim.openDraft(), false, 'Exhausted relic pool must not open an empty/invalid draft');
+  assert.equal(sim.draftOptions.length, 0);
+  assert.equal(sim.phase, 'aiming');
+
+  // Step through a ball drain on a board-clear with exhausted relics -> rebuilds board without entering draft
+  sim.pendingBoardClear = true;
+  sim.ballsFiredInRun = 1;
+  sim.marblesLeft = 2;
+  sim.marbles = [{
+    id: 99, x: 100, y: sim.height + 30, vx: 0, vy: 200, r: 8,
+    isGold: false, gateBoosted: false, tailCrit: false, fromTyping: false,
+    isSplit: false, portalUsed: true, hitCount: 2, stallTime: 0, trail: [],
+  }];
+  const drainEvs = sim.step(1 / 60);
+  assert.equal(drainEvs.some((e) => e.type === 'draft_ready'), false);
+  assert.equal(sim.phase, 'aiming');
+  assert.equal(sim.activeRelics.size, 3);
+
+  // 2. Companion idle-sleep must publish flushed progress before pausing rAF so later typing charges never wipe score,
+  //    and crossing an orbit milestone must forward the upgraded tier to onWearStarOrbitChange + snapshot.
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  const prevPerf = globalThis.performance;
+
+  let fakeNow = 1000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (...c) => c.forEach((x) => set.add(x)),
+      remove: (...c) => c.forEach((x) => set.delete(x)),
+      toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : (force ? set.add(c) : set.delete(c))),
+      contains: (c) => set.has(c),
+    };
+  };
+  const makeEl = () => ({
+    classList: makeClassList(),
+    style: {},
+    dataset: {},
+    textContent: '',
+    title: '',
+    disabled: false,
+    width: 420,
+    height: 440,
+    parentElement: { getBoundingClientRect: () => ({ width: 420, height: 440, left: 0, top: 0 }), appendChild: () => {} },
+    getBoundingClientRect: () => ({ width: 420, height: 440, left: 0, top: 0 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    appendChild: () => {},
+    remove: () => {},
+    getContext: () =>
+      new Proxy(
+        {
+          createLinearGradient: () => ({ addColorStop: () => {} }),
+          createRadialGradient: () => ({ addColorStop: () => {} }),
+          measureText: (s) => ({ width: String(s).length * 7 }),
+        },
+        {
+          get(target, prop) {
+            if (prop in target) return target[prop];
+            return () => {};
+          },
+        },
+      ),
+  });
+
+  try {
+    globalThis.performance = { now: () => fakeNow };
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      rafQueue.delete(id);
+    };
+    globalThis.document = { createElement: () => makeEl() };
+    globalThis.window = {
+      innerWidth: 420,
+      innerHeight: 440,
+      devicePixelRatio: 1,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    };
+
+    const overlayMod = await loadTsModule('src/pachinkoOverlay.ts');
+    const canvas = makeEl();
+    const barEl = makeEl();
+    const modalEl = makeEl();
+
+    let hostPersisted = types.normalizePachinkoPersisted({ playMode: 'companion', totalScore: 760, bestCombo: 2 });
+    const orbitSyncCalls = [];
+    const snapshots = [];
+
+    const ctrl = new overlayMod.PachinkoOverlayController(canvas, barEl, modalEl, hostPersisted, {
+      onSnapshotChange(snap) {
+        hostPersisted = types.normalizePachinkoPersisted(snap);
+        snapshots.push(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      onWearStarOrbitChange(wear, tier) {
+        orbitSyncCalls.push({ wear, tier });
+      },
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+
+    ctrl.start();
+    // Press 12 keys to launch a companion starball
+    for (let i = 0; i < types.KEYS_PER_COMPANION_LAUNCH; i++) {
+      ctrl.onGlobalKeyDown({ vk: 65 + i, keyNormX: 0.3, isLeftHalf: true, isTailKey: false, isEnterOrSpace: false });
+    }
+    // Step simulation frames until ball scores and board returns to idle, then sleep (1.5s)
+    // Guarantee non-zero companion score crossing the 800-point Lv.1 Starlight Orbit threshold
+    ctrl.sim.score += 60;
+    ctrl.sim.pegsHitInRun += 2;
+    ctrl.sim.marbles = [];
+    ctrl.sim.particles = [];
+    ctrl.sim.floatingTexts = [];
+    ctrl.sim.lightningArcs = [];
+    ctrl.sim.shockwaves = [];
+    ctrl.sim.keyRipples = [];
+    ctrl.sim.headBumperBounce = 0;
+    ctrl.sim.leftFlipperSwing = 0;
+    ctrl.sim.rightFlipperSwing = 0;
+    ctrl.sim.tailWhipArcLife = 0;
+    ctrl.sim.shakeTimer = 0;
+    ctrl.sim.catcherFlash = 0;
+    ctrl.sim.gateFlash = 0;
+    ctrl.sim.chest.flash = 0;
+    ctrl.sim.feverTimer = 0;
+
+    let steps = 0;
+    while (rafQueue.size > 0 && steps < 400) {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      fakeNow += 40;
+      for (const [, cb] of entries) cb(fakeNow);
+      steps++;
+    }
+
+    assert.ok(hostPersisted.totalScore >= 820, `Idle sleep must publish flushed score to host, got ${hostPersisted.totalScore}`);
+    assert.equal(hostPersisted.starOrbitTier, 1, 'Crossing 800 totalScore must persist Starlight Orbit Lv.1');
+    assert.ok(orbitSyncCalls.some((c) => c.wear === true && c.tier === 1), 'onWearStarOrbitChange must receive upgraded tier=1');
+
+    // Simulate next real key after idle sleep calling recordPachinkoTypingCharge() -> applyPersistedState()
+    const charged = types.applySilentTypingCharge(hostPersisted, 1).next;
+    ctrl.applyPersistedState(charged);
+    assert.ok(ctrl.getSnapshot().totalScore >= 820, 'Post-idle key must NOT wipe flushed companion score');
+    ctrl.dispose();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+    globalThis.performance = prevPerf;
+  }
+});

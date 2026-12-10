@@ -937,17 +937,23 @@ export class PachinkoSimulation {
     return { id: spec.id, level: nextLv };
   }
 
-  openDraft(): void {
-    const pool = PACHINKO_RELICS.slice();
+  getEligibleDraftRelics(): PachinkoRelicSpec[] {
     const canAddNew = this.activeRelics.size < MAX_ACTIVE_RELICS;
-    const eligible = pool.filter((r) => {
+    return PACHINKO_RELICS.filter((r) => {
       const lv = this.getRelicLevel(r.id);
       if (lv >= 3) return false;
       return lv > 0 || canAddNew;
     });
-    const source = eligible.length >= 3 ? eligible : pool;
+  }
+
+  openDraft(): boolean {
+    const eligible = this.getEligibleDraftRelics();
+    if (eligible.length === 0) {
+      this.draftOptions = [];
+      return false;
+    }
     const picks: PachinkoDraftOption[] = [];
-    const bag = source.slice();
+    const bag = eligible.slice();
     while (picks.length < 3 && bag.length > 0) {
       const idx = Math.floor(this.rng() * bag.length);
       const spec = bag.splice(idx, 1)[0];
@@ -955,13 +961,19 @@ export class PachinkoSimulation {
     }
     this.draftOptions = picks;
     this.phase = 'draft';
+    return true;
   }
 
   chooseDraftRelic(relicId: PachinkoRelicId): boolean {
     if (this.phase !== 'draft') return false;
     const chosen = this.draftOptions.find((o) => o.spec.id === relicId);
     if (!chosen) return false;
-    this.activeRelics.set(relicId, chosen.nextLevel);
+    const currentLv = this.getRelicLevel(relicId);
+    if (currentLv >= 3 || (currentLv === 0 && this.activeRelics.size >= MAX_ACTIVE_RELICS)) {
+      return false;
+    }
+    const nextLv = Math.min(3, currentLv + 1);
+    this.activeRelics.set(relicId, nextLv);
     this.draftOptions = [];
     const hyperLv = this.getRelicLevel('hyper_bumper');
     this.headBumperR = Math.round(Math.min(this.width, this.height) * (hyperLv > 0 ? 0.125 + hyperLv * 0.01 : 0.11));
@@ -1672,8 +1684,7 @@ export class PachinkoSimulation {
       const shouldDraft =
         this.marblesLeft > 0 &&
         (this.pendingBoardClear || this.ballsFiredInRun === 1 || this.ballsFiredInRun === 3);
-      if (shouldDraft) {
-        this.openDraft();
+      if (shouldDraft && this.openDraft()) {
         events.push({ type: 'draft_ready' });
       } else if (this.marblesLeft > 0) {
         if (this.pendingBoardId) {
@@ -1681,7 +1692,7 @@ export class PachinkoSimulation {
           this.pendingBoardId = null;
           this.pendingBoardClear = false;
           this.rebuildBoard(nextB);
-        } else if (this.pendingBoardClear) {
+        } else if (this.pendingBoardClear || this.countRemainingGoldPegs() === 0) {
           this.pendingBoardClear = false;
           this.rebuildBoard(this.boardId);
         }
