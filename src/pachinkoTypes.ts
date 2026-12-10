@@ -183,6 +183,8 @@ export interface PachinkoPersistedState {
   mcpTrigger: boolean;
   discoveredRelics: PachinkoRelicId[];
   unlockedThemes: PachinkoThemeId[];
+  /** Monotonic save revision so older WebView profiles cannot overwrite newer balances/preferences. */
+  stateRevision: number;
 }
 
 export interface PachinkoSnapshot extends PachinkoPersistedState {
@@ -254,6 +256,7 @@ export const DEFAULT_PACHINKO_PERSISTED: PachinkoPersistedState = {
   mcpTrigger: true,
   discoveredRelics: [],
   unlockedThemes: ['skin_sync', 'starlight'],
+  stateRevision: 0,
 };
 
 const VALID_BOARDS: readonly PachinkoBoardId[] = ['archway', 'constellation', 'cascade', 'crown_vault'];
@@ -528,6 +531,7 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
     mcpTrigger: typeof obj.mcpTrigger === 'boolean' ? obj.mcpTrigger : true,
     discoveredRelics,
     unlockedThemes,
+    stateRevision: clampPachinkoScore(obj.stateRevision),
   };
 }
 
@@ -568,9 +572,39 @@ function isUnhydratedDefaultPachinko(state: PachinkoPersistedState): boolean {
   );
 }
 
+function isStrictlyAheadPachinko(
+  a: PachinkoPersistedState,
+  b: PachinkoPersistedState,
+): boolean {
+  const pairs: Array<[number, number]> = [
+    [a.totalScore, b.totalScore],
+    [a.highScore, b.highScore],
+    [a.bestCombo, b.bestCombo],
+    [a.bestSingleBall, b.bestSingleBall],
+    [a.totalPegsHit, b.totalPegsHit],
+    [a.runsPlayed, b.runsPlayed],
+    [a.boardsCleared, b.boardsCleared],
+    [a.chestsCracked, b.chestsCracked],
+    [a.treatsEarned, b.treatsEarned],
+    [a.typingLaunches, b.typingLaunches],
+    [a.typingTotalKeys, b.typingTotalKeys],
+    [a.starOrbitTier, b.starOrbitTier],
+    [a.discoveredRelics.length, b.discoveredRelics.length],
+    [a.unlockedThemes.length, b.unlockedThemes.length],
+  ];
+  let aAhead = false;
+  let bAhead = false;
+  for (let i = 0; i < pairs.length; i++) {
+    const [av, bv] = pairs[i];
+    if (av > bv) aAhead = true;
+    else if (bv > av) bAhead = true;
+  }
+  return aAhead && !bAhead;
+}
+
 /**
  * Monotonically merges an incoming Starlight Pachinko state over an existing canonical state.
- * Mirrors `merge_pachinko_json` in Rust so unlocks/scores never regress across WebView profiles.
+ * Mirrors `merge_pachinko_json` in Rust so unlocks/scores/balances never regress across WebView profiles.
  */
 export function mergePachinkoPersisted(
   existing: PachinkoPersistedState,
@@ -578,8 +612,14 @@ export function mergePachinkoPersisted(
 ): PachinkoPersistedState {
   const oldClean = normalizePachinkoPersisted(existing);
   const newClean = normalizePachinkoPersisted(incoming);
+  const oldRev = oldClean.stateRevision;
+  const newRev = newClean.stateRevision;
   const preferExistingMutable =
-    hasPachinkoProgress(oldClean) && isUnhydratedDefaultPachinko(newClean);
+    newRev < oldRev ||
+    (newRev === oldRev &&
+      ((hasPachinkoProgress(oldClean) && isUnhydratedDefaultPachinko(newClean)) ||
+        isStrictlyAheadPachinko(oldClean, newClean)));
+  const stateRevision = Math.max(oldRev, newRev);
 
   const highScore = Math.max(oldClean.highScore, newClean.highScore);
   const bestCombo = Math.max(oldClean.bestCombo, newClean.bestCombo);
@@ -650,6 +690,7 @@ export function mergePachinkoPersisted(
     mcpTrigger: auth.mcpTrigger,
     discoveredRelics,
     unlockedThemes,
+    stateRevision,
   };
 }
 

@@ -729,6 +729,99 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     assert.ok(stopSnap.totalScore >= 25, `stop() must settle pending Prism Echo before flushing, got ${stopSnap.totalScore}`);
     stopCtrl.dispose();
 
+    // Regression: returning to a previously used older WebView profile preserves newer canonical balances.
+    const profileAStale = types.normalizePachinkoPersisted({
+      ruleMode: 'casual',
+      playMode: 'companion',
+      typingTotalKeys: 150,
+      focusMarbles: 6,
+      chargedGoldMarbles: 2,
+      stateRevision: 2,
+    });
+    const canonicalProfileB = types.normalizePachinkoPersisted({
+      ruleMode: 'focus',
+      playMode: 'manual',
+      typingTotalKeys: 300,
+      focusMarbles: 7,
+      chargedGoldMarbles: 3,
+      stateRevision: 4,
+    });
+    const hydratedBackToA = types.mergePachinkoPersisted(profileAStale, canonicalProfileB);
+    assert.equal(hydratedBackToA.typingTotalKeys, 300);
+    assert.equal(hydratedBackToA.focusMarbles, 7);
+    assert.equal(hydratedBackToA.chargedGoldMarbles, 3);
+    assert.equal(hydratedBackToA.ruleMode, 'focus');
+    assert.equal(hydratedBackToA.stateRevision, 4);
+    const reverseBlocked = types.mergePachinkoPersisted(canonicalProfileB, profileAStale);
+    assert.equal(reverseBlocked.focusMarbles, 7, 'older revision must not overwrite newer balances');
+    assert.equal(reverseBlocked.chargedGoldMarbles, 3);
+    // Also verify unversioned strictly-ahead protection (stateRevision = 0 on both).
+    const unversionedMerged = types.mergePachinkoPersisted(
+      types.normalizePachinkoPersisted({ typingTotalKeys: 300, focusMarbles: 7, chargedGoldMarbles: 3 }),
+      types.normalizePachinkoPersisted({ typingTotalKeys: 150, focusMarbles: 6, chargedGoldMarbles: 2 }),
+    );
+    assert.equal(unversionedMerged.focusMarbles, 7);
+    assert.equal(unversionedMerged.chargedGoldMarbles, 3);
+
+    // Regression: mid-flight resize rescales all pegs (including gold targets) inside the new walls.
+    const resizeSim = new phys.PachinkoSimulation(() => 0.42);
+    resizeSim.setPlayMode('manual');
+    resizeSim.resize(420, 440, 'none', false);
+    resizeSim.startNewRun('archway', 5, false);
+    assert.equal(resizeSim.launchMarble(false), true);
+    const hitPegBefore = resizeSim.pegs.find((p) => p.kind === 'normal');
+    hitPegBefore.hit = true;
+    resizeSim.resize(260, 280, 'none', false);
+    assert.equal(hitPegBefore.hit, true, 'mid-flight resize must preserve hit state');
+    for (const peg of resizeSim.pegs) {
+      assert.ok(
+        peg.x - peg.r >= 10 && peg.x + peg.r <= 250,
+        `peg (${peg.kind}) x=${peg.x} r=${peg.r} must stay inside shrunk 260px walls`,
+      );
+      assert.ok(
+        peg.y - peg.r >= 24 && peg.y <= 280 - 46,
+        `peg (${peg.kind}) y=${peg.y} r=${peg.r} must stay inside shrunk 280px height`,
+      );
+    }
+
+    // Regression: Companion mode Prism Echo retains originating marble flightScore after marble drains.
+    let compEchoSnap = types.normalizePachinkoPersisted({ playMode: 'companion', ruleMode: 'casual' });
+    const compEchoCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), compEchoSnap, {
+      onSnapshotChange(snap) {
+        compEchoSnap = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    compEchoCtrl.start();
+    compEchoCtrl.sim.activeRelics.set('prism_echo', 1);
+    assert.equal(compEchoCtrl.sim.launchFromKeycap(0.5, false, false), true);
+    const flightMarble = compEchoCtrl.sim.marbles[0];
+    // Simulate marble scoring 140 pts and arming a 25-pt Prism Echo right before draining.
+    compEchoCtrl.sim.addRunScore(140, flightMarble);
+    const compEchoPeg = compEchoCtrl.sim.pegs.find((p) => p.kind === 'normal');
+    compEchoPeg.hit = true;
+    compEchoPeg.echoTimer = 0.2;
+    compEchoPeg.echoOwnerId = flightMarble.id;
+    flightMarble.y = compEchoCtrl.sim.height + 50;
+    compEchoCtrl.sim.step(0.05);
+    assert.equal(compEchoCtrl.sim.marbles.length, 0);
+    for (let i = 0; i < 6 && compEchoCtrl.sim.hasPendingPrismEcho(); i++) {
+      compEchoCtrl.sim.step(0.05);
+    }
+    compEchoCtrl.sim.step(0.05);
+    assert.equal(compEchoCtrl.sim.score, 165, 'Companion Prism Echo must award 25 pts to run score');
+    assert.equal(compEchoCtrl.sim.bestRunBallScore, 165, 'Companion Prism Echo must credit drained marble bestRunBallScore');
+    compEchoCtrl.stop();
+    assert.equal(compEchoSnap.bestSingleBall, 165, 'persisted bestSingleBall must include post-drain Prism Echo');
+    compEchoCtrl.dispose();
+
     ctrl.dispose();
   } finally {
     globalThis.window = prevWindow;

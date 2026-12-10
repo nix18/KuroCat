@@ -1396,6 +1396,8 @@ let pachinkoController: PachinkoOverlayController | null = null;
 let pachinkoLoadingPromise: Promise<PachinkoOverlayController | null> | null = null;
 let pachinkoStartSeq = 0;
 let pachinkoStartPending = false;
+let pachinkoLastSavedRev = pachinkoPersisted.stateRevision;
+let pachinkoLastSavedContentKey = '';
 let pachinkoIdleDisposeTimer: number | null = null;
 let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
@@ -1514,13 +1516,24 @@ function syncPachinkoOverlayCapture(force = false): void {
   }
 }
 
+function pachinkoPersistedContentKey(state: PachinkoPersistedState): string {
+  return JSON.stringify({ ...state, stateRevision: 0 });
+}
+
 function broadcastPachinkoSnapshot(saveDisk = true): void {
-  if (saveDisk) {
-    if (!isTauriRuntime || progressHydrated) {
+  if (saveDisk && (!isTauriRuntime || progressHydrated)) {
+    const contentKey = pachinkoPersistedContentKey(pachinkoPersisted);
+    if (contentKey !== pachinkoLastSavedContentKey) {
+      const nextRev = Math.max(pachinkoPersisted.stateRevision, pachinkoLastSavedRev) + 1;
+      pachinkoPersisted = { ...pachinkoPersisted, stateRevision: nextRev };
+      pachinkoSnapshot = { ...pachinkoSnapshot, stateRevision: nextRev };
+      pachinkoLastSavedRev = nextRev;
+      pachinkoLastSavedContentKey = contentKey;
+      pachinkoController?.syncStateRevision(nextRev);
       savePachinkoPersisted(pachinkoPersisted);
-    }
-    if (isTauriRuntime && progressHydrated) {
-      void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
+      if (isTauriRuntime) {
+        void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
+      }
     }
   }
   try {
@@ -1580,8 +1593,13 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
               const prevOrbitTier = pachinkoPersisted.starOrbitTier;
               const prevWearOrbit = pachinkoPersisted.wearStarOrbit;
               const prevThemeId = pachinkoPersisted.themeId;
-              pachinkoPersisted = normalizePachinkoPersisted(nextSnap);
-              pachinkoSnapshot = nextSnap;
+              const prevRev = pachinkoPersisted.stateRevision;
+              const normalized = normalizePachinkoPersisted(nextSnap);
+              pachinkoPersisted = {
+                ...normalized,
+                stateRevision: Math.max(prevRev, normalized.stateRevision),
+              };
+              pachinkoSnapshot = { ...nextSnap, stateRevision: pachinkoPersisted.stateRevision };
               if (
                 prevPlayMode !== pachinkoPersisted.playMode ||
                 prevOrbitTier !== pachinkoPersisted.starOrbitTier ||
@@ -1908,8 +1926,10 @@ if (typeof window !== 'undefined') {
     if (ev.key === PACHINKO_STORAGE_KEY && ev.newValue) {
       try {
         const parsed = normalizePachinkoPersisted(JSON.parse(ev.newValue));
-        pachinkoPersisted = parsed;
-        pachinkoController?.applyPersistedState(parsed);
+        pachinkoPersisted = mergePachinkoPersisted(pachinkoPersisted, parsed);
+        pachinkoLastSavedRev = Math.max(pachinkoLastSavedRev, pachinkoPersisted.stateRevision);
+        pachinkoLastSavedContentKey = pachinkoPersistedContentKey(pachinkoPersisted);
+        pachinkoController?.applyPersistedState(pachinkoPersisted);
       } catch {
         // ignore malformed storage
       }
@@ -5196,9 +5216,10 @@ async function bootstrap(): Promise<void> {
       } catch {
         hasLocalPachinko = false;
       }
+      const remotePachinko = normalizePachinkoPersisted(loadedPachinko);
       pachinkoPersisted = hasLocalPachinko
-        ? mergePachinkoPersisted(normalizePachinkoPersisted(loadedPachinko), pachinkoPersisted)
-        : normalizePachinkoPersisted(loadedPachinko);
+        ? mergePachinkoPersisted(pachinkoPersisted, remotePachinko)
+        : remotePachinko;
       if (pachinkoController) {
         pachinkoController.applyPersistedState(pachinkoPersisted);
         pachinkoSnapshot = pachinkoController.getSnapshot();
@@ -5209,6 +5230,8 @@ async function bootstrap(): Promise<void> {
       }
     }
     progressHydrated = true;
+    pachinkoLastSavedRev = pachinkoPersisted.stateRevision;
+    pachinkoLastSavedContentKey = pachinkoPersistedContentKey(pachinkoPersisted);
     saveFishingSnapshot(fishingSnapshot);
     saveKnittingPersisted(knittingPersisted);
     savePachinkoPersisted(pachinkoPersisted);

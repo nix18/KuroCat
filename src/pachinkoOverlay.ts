@@ -160,6 +160,12 @@ export class PachinkoOverlayController {
     });
   }
 
+  syncStateRevision(rev: number): void {
+    if (rev > this.persisted.stateRevision) {
+      this.persisted.stateRevision = rev;
+    }
+  }
+
   applyPersistedState(next: PachinkoPersistedState): void {
     const prevPlayMode = this.persisted.playMode;
     const prevFocusMarbles = this.persisted.focusMarbles;
@@ -231,6 +237,9 @@ export class PachinkoOverlayController {
     }
     const ch = this.callbacks.getCharacterTheme();
     this.sim.resize(w, h, ch.headwearTier, ch.is3d);
+    if (this.rafId === null) {
+      this.draw();
+    }
   }
 
   private syncCanvasInteractionMode(): void {

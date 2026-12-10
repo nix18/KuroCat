@@ -601,7 +601,7 @@ function applyHydratedPachinkoPersisted(remote: unknown): void {
   const persisted =
     remote && typeof remote === 'object'
       ? hasLocal
-        ? mergePachinkoPersisted(normalizePachinkoPersisted(remote), local)
+        ? mergePachinkoPersisted(local, normalizePachinkoPersisted(remote))
         : normalizePachinkoPersisted(remote)
       : local;
   pachinkoState = buildPachinkoSnapshot(persisted, {

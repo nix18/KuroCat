@@ -659,6 +659,57 @@ fn pachinko_opt_u64(obj: Option<&Map<String, Value>>, key: &str, max: u64) -> Op
     Some(value_to_u64(val).min(max))
 }
 
+fn is_strictly_ahead_pachinko(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let score_keys = ["totalScore", "highScore", "bestSingleBall"];
+    let counter_keys = [
+        ("bestCombo", 9999),
+        ("totalPegsHit", PACHINKO_MAX_COUNTER),
+        ("runsPlayed", PACHINKO_MAX_COUNTER),
+        ("boardsCleared", PACHINKO_MAX_COUNTER),
+        ("chestsCracked", PACHINKO_MAX_COUNTER),
+        ("treatsEarned", PACHINKO_MAX_COUNTER),
+        ("typingLaunches", PACHINKO_MAX_COUNTER),
+        ("typingTotalKeys", PACHINKO_MAX_COUNTER),
+        ("starOrbitTier", 4),
+    ];
+
+    let mut a_ahead = false;
+    let mut b_ahead = false;
+    for key in score_keys {
+        let av = json_u64(a, key).min(MAX_PACHINKO_SCORE);
+        let bv = json_u64(b, key).min(MAX_PACHINKO_SCORE);
+        if av > bv {
+            a_ahead = true;
+        } else if bv > av {
+            b_ahead = true;
+        }
+    }
+    for (key, cap) in counter_keys {
+        let av = json_u64(a, key).min(cap);
+        let bv = json_u64(b, key).min(cap);
+        if av > bv {
+            a_ahead = true;
+        } else if bv > av {
+            b_ahead = true;
+        }
+    }
+    let a_relics = collect_valid_pachinko_strings(Some(a), "discoveredRelics", PACHINKO_VALID_RELICS).len();
+    let b_relics = collect_valid_pachinko_strings(Some(b), "discoveredRelics", PACHINKO_VALID_RELICS).len();
+    if a_relics > b_relics {
+        a_ahead = true;
+    } else if b_relics > a_relics {
+        b_ahead = true;
+    }
+    let a_themes = collect_valid_pachinko_strings(Some(a), "unlockedThemes", PACHINKO_VALID_THEMES).len();
+    let b_themes = collect_valid_pachinko_strings(Some(b), "unlockedThemes", PACHINKO_VALID_THEMES).len();
+    if a_themes > b_themes {
+        a_ahead = true;
+    } else if b_themes > a_themes {
+        b_ahead = true;
+    }
+    a_ahead && !b_ahead
+}
+
 /// Monotonically merges an incoming Starlight Pachinko persisted state against any existing
 /// on-disk state so progress, unlocks, and preferences survive WebView profile switches
 /// (such as Windows Administrator elevation into `EBWebView-Admin`).
@@ -703,7 +754,22 @@ pub fn merge_pachinko_json(existing: Option<&Value>, incoming: &Value) -> Value 
                 && json_bool(inc, "mcpTrigger") != Some(false)
         }
     };
-    let prefer_existing_mutable = existing_has_progress && incoming_is_unhydrated_default;
+    let old_rev = old_obj
+        .map(|o| json_u64(o, "stateRevision").min(MAX_PACHINKO_SCORE))
+        .unwrap_or(0);
+    let new_rev = new_obj
+        .map(|o| json_u64(o, "stateRevision").min(MAX_PACHINKO_SCORE))
+        .unwrap_or(0);
+    let state_revision = old_rev.max(new_rev);
+
+    let existing_strictly_ahead = match (old_obj, new_obj) {
+        (Some(old), Some(inc)) => is_strictly_ahead_pachinko(old, inc),
+        _ => false,
+    };
+    let prefer_existing_mutable = new_rev < old_rev
+        || (new_rev == old_rev
+            && ((existing_has_progress && incoming_is_unhydrated_default)
+                || existing_strictly_ahead));
 
     let max_score = |key: &str| -> u64 {
         let a = old_obj
@@ -944,6 +1010,10 @@ pub fn merge_pachinko_json(existing: Option<&Value>, incoming: &Value) -> Value 
     out.insert(
         "unlockedThemes".to_string(),
         Value::Array(unlocked_themes.into_iter().map(Value::String).collect()),
+    );
+    out.insert(
+        "stateRevision".to_string(),
+        Value::Number(Number::from(state_revision)),
     );
 
     Value::Object(out)
@@ -2425,6 +2495,55 @@ mod tests {
         let themes = updated["unlockedThemes"].as_array().unwrap();
         assert!(themes.iter().any(|v| v.as_str() == Some("prism")));
         assert!(themes.iter().any(|v| v.as_str() == Some("cyber")));
+
+        // 3. Returning to a previously used older WebView profile must preserve newer
+        //    canonical balances both via stateRevision and via strictly-ahead progress.
+        let canonical_300 = json!({
+            "ruleMode": "focus",
+            "playMode": "manual",
+            "boardId": "crown_vault",
+            "themeId": "sakura",
+            "typingTotalKeys": 300,
+            "typingProgress": 0,
+            "goldChargeProgress": 60,
+            "focusMarbles": 7,
+            "chargedGoldMarbles": 3,
+            "stateRevision": 4
+        });
+        let stale_150 = json!({
+            "ruleMode": "casual",
+            "playMode": "companion",
+            "boardId": "archway",
+            "themeId": "skin_sync",
+            "typingTotalKeys": 150,
+            "typingProgress": 0,
+            "goldChargeProgress": 30,
+            "focusMarbles": 6,
+            "chargedGoldMarbles": 2,
+            "stateRevision": 2
+        });
+        let roundtrip = merge_pachinko_json(Some(&canonical_300), &stale_150);
+        assert_eq!(roundtrip["typingTotalKeys"].as_u64(), Some(300));
+        assert_eq!(roundtrip["focusMarbles"].as_u64(), Some(7));
+        assert_eq!(roundtrip["chargedGoldMarbles"].as_u64(), Some(3));
+        assert_eq!(roundtrip["goldChargeProgress"].as_u64(), Some(60));
+        assert_eq!(roundtrip["ruleMode"].as_str(), Some("focus"));
+        assert_eq!(roundtrip["stateRevision"].as_u64(), Some(4));
+
+        // Even with unversioned snapshots (stateRevision = 0), strictly-ahead canonical wins.
+        let unversioned_canonical = json!({
+            "typingTotalKeys": 300,
+            "focusMarbles": 7,
+            "chargedGoldMarbles": 3
+        });
+        let unversioned_stale = json!({
+            "typingTotalKeys": 150,
+            "focusMarbles": 6,
+            "chargedGoldMarbles": 2
+        });
+        let unversioned_merged = merge_pachinko_json(Some(&unversioned_canonical), &unversioned_stale);
+        assert_eq!(unversioned_merged["focusMarbles"].as_u64(), Some(7));
+        assert_eq!(unversioned_merged["chargedGoldMarbles"].as_u64(), Some(3));
     }
 
     #[test]
