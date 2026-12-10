@@ -140,6 +140,7 @@ interface UpdateInfo {
   changelogUrl?: string;
   assetName: string | null;
   downloadUrl: string | null;
+  downloadUrls?: string[];
   assetSha256: string | null;
   assetSize: number | null;
   installKind: string;
@@ -2156,7 +2157,7 @@ async function triggerManualUpdateCheck(): Promise<void> {
       renderFooterUpdateState(t('menu.checking_short'), true);
       closeMenu();
       try {
-        await invoke('install_update');
+        await invoke('install_update', { info: cachedUpdateInfo });
       } catch {
         updateBusy = false;
         renderFooterUpdateState();

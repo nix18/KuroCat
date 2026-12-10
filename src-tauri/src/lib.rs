@@ -5773,7 +5773,7 @@ async fn check_for_update() -> Result<updater::UpdateInfo, String> {
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(), String> {
+async fn install_update(app: AppHandle, info: Option<updater::UpdateInfo>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app, info))
         .await
         .map_err(|e| format!("安装更新任务异常: {}", e))?
@@ -13545,13 +13545,13 @@ mod release_url_tests {
     fn fork_repo_release_urls_are_allowed_and_version_matches_release_tag() {
         assert!(is_allowed_release_url(updater::REPO_RELEASES_PAGE));
         assert!(is_allowed_release_url(
-            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.2"
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.3"
         ));
         assert!(is_allowed_release_url(
             "https://github.com/qianyiai/KuroCat/releases/latest"
         ));
         assert!(!is_allowed_release_url("https://github.com/evil/KuroCat/releases"));
         assert!(!is_allowed_release_url("https://github.com/nix18/KuroCat/\nfoo"));
-        assert_eq!(updater::CURRENT_VERSION, "5.2.3.2");
+        assert_eq!(updater::CURRENT_VERSION, "5.2.3.3");
     }
 }

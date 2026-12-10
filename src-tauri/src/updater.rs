@@ -22,7 +22,7 @@ const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
 /// Derivative SemVer (`5.2.3`) + fork revision suffix (`.1`, `.2`, ...).
-pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".2");
+pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".3");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 static PENDING_FIRST_RUN: AtomicBool = AtomicBool::new(false);
@@ -1995,7 +1995,7 @@ fn download_with_mirrors_windows(
         }
     }
     Err(format!(
-        "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往官网/夸克网盘手动下载",
+        "所有更新镜像均下载失败（最后错误：{}），请检查网络或前往 GitHub Releases 页面手动下载",
         last_err
     ))
 }
@@ -2348,7 +2348,7 @@ fn install_macos_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String
     Ok(())
 }
 
-pub fn perform_update_install(app: &AppHandle, _info: UpdateInfo) -> Result<(), String> {
+pub fn perform_update_install(app: &AppHandle, _info: Option<UpdateInfo>) -> Result<(), String> {
     let info = check_latest_update()?;
     if !info.has_update {
         emit_progress(
@@ -2979,6 +2979,36 @@ mod tests {
         );
         assert_eq!(describe_mirror_label(&urls[0]), "备用加速镜像");
         assert_eq!(describe_mirror_label(&urls[1]), "GitHub 备用源");
+    }
+
+    #[test]
+    fn install_update_optional_info_deserializes_for_both_missing_and_full_payload() {
+        #[derive(Deserialize)]
+        struct InstallUpdateArgs {
+            #[serde(default)]
+            info: Option<UpdateInfo>,
+        }
+        let omitted: InstallUpdateArgs = serde_json::from_str("{}").expect("omitted info");
+        assert!(omitted.info.is_none());
+        let null_info: InstallUpdateArgs =
+            serde_json::from_str(r#"{"info": null}"#).expect("null info");
+        assert!(null_info.info.is_none());
+        let full: InstallUpdateArgs = serde_json::from_str(
+            r#"{"info":{
+                "currentVersion":"5.2.3.2",
+                "latestVersion":"5.2.3.3",
+                "hasUpdate":true,
+                "releaseUrl":"https://github.com/nix18/KuroCat/releases/tag/v5.2.3.3",
+                "assetName":"KuroCat-5.2.3.3-x64-setup.exe",
+                "downloadUrl":"https://github.com/nix18/KuroCat/releases/download/v5.2.3.3/KuroCat-5.2.3.3-x64-setup.exe",
+                "assetSha256":null,
+                "assetSize":null,
+                "installKind":"windows-nsis",
+                "notesSummary":""
+            }}"#,
+        )
+        .expect("full info");
+        assert_eq!(full.info.as_ref().map(|i| i.latest_version.as_str()), Some("5.2.3.3"));
     }
 
     #[test]

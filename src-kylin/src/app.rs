@@ -3965,13 +3965,13 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             Err(e) => IpcReply::Error(e),
         },
         "install_update" => {
-            let raw = args.get("info").cloned().unwrap_or(Value::Null);
-            match serde_json::from_value::<updater::UpdateInfo>(raw) {
-                Ok(info) => match updater::perform_update_install(app, info) {
-                    Ok(()) => json_ok(Value::Null),
-                    Err(e) => IpcReply::Error(e),
-                },
-                Err(e) => IpcReply::Error(format!("Invalid UpdateInfo: {}", e)),
+            let info = args
+                .get("info")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value::<updater::UpdateInfo>(v.clone()).ok());
+            match updater::perform_update_install(app, info) {
+                Ok(()) => json_ok(Value::Null),
+                Err(e) => IpcReply::Error(e),
             }
         }
         "open_release_page" => {

@@ -232,6 +232,7 @@ interface UpdateInfo {
   changelogUrl?: string;
   assetName: string | null;
   downloadUrl: string | null;
+  downloadUrls?: string[];
   assetSha256: string | null;
   assetSize: number | null;
   installKind: string;
@@ -4892,7 +4893,7 @@ async function triggerInstallUpdate(): Promise<void> {
   showUpdateToast(`⏳ 正在下载 v${latestUpdateInfo.latestVersion}...`, { busy: true });
   setUpdateHint('下载中...', 'ready');
   try {
-    await invoke('install_update');
+    await invoke('install_update', { info: latestUpdateInfo });
   } catch (err) {
     updateBusy = false;
     const msg = typeof err === 'string' ? err : String(err);
