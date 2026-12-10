@@ -5429,7 +5429,8 @@ fn is_allowed_release_url(url: &str) -> bool {
     if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    u.starts_with("https://github.com/qianyiai/KuroCat/")
+    u.starts_with("https://github.com/nix18/KuroCat/")
+        || u.starts_with("https://github.com/qianyiai/KuroCat/")
         || u.starts_with("https://kurocat.org/")
         || u.starts_with("https://qianyi.one/kurocat/")
 }
@@ -5440,7 +5441,7 @@ fn open_release_page(url: Option<String>) {
     let safe = if is_allowed_release_url(candidate) {
         candidate.trim()
     } else {
-        "https://github.com/qianyiai/KuroCat/releases/latest"
+        updater::REPO_RELEASES_PAGE
     };
     updater::open_url_in_browser(safe);
 }
@@ -13126,5 +13127,24 @@ mod side_menu_layout_tests {
         // Compile-time guarantee that `tauri::WebviewWindow` can live in a `static OnceLock` on macOS (#161).
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<tauri::WebviewWindow>();
+    }
+}
+
+#[cfg(test)]
+mod release_url_tests {
+    use super::{is_allowed_release_url, updater};
+
+    #[test]
+    fn fork_repo_release_urls_are_allowed_and_version_matches_release_tag() {
+        assert!(is_allowed_release_url(updater::REPO_RELEASES_PAGE));
+        assert!(is_allowed_release_url(
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.1"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/qianyiai/KuroCat/releases/latest"
+        ));
+        assert!(!is_allowed_release_url("https://github.com/evil/KuroCat/releases"));
+        assert!(!is_allowed_release_url("https://github.com/nix18/KuroCat/\nfoo"));
+        assert_eq!(updater::CURRENT_VERSION, "5.2.3.1");
     }
 }

@@ -16,7 +16,7 @@ const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
 const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
-/// Upstream SemVer (`5.2.2`) + fork revision suffix (`.1`, `.2`, ...).
+/// Derivative SemVer (`5.2.3`) + fork revision suffix (`.1`, `.2`, ...).
 pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".1");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
@@ -690,7 +690,7 @@ fn resolve_changelog_url(rel: &GhRelease, latest_clean: &str) -> String {
     if clean.is_empty() {
         REPO_RELEASES_PAGE.to_string()
     } else {
-        format!("https://github.com/qianyiai/KuroCat/releases/tag/v{}", clean)
+        format!("{}/tag/v{}", REPO_RELEASES, clean)
     }
 }
 
@@ -2188,7 +2188,7 @@ mod tests {
         assert_eq!(info.release_url, "https://kurocat.org/");
         assert_eq!(
             info.changelog_url,
-            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.1"
         );
         assert_eq!(
             info.release_notes,
@@ -2203,7 +2203,7 @@ mod tests {
         let serialized = serde_json::to_value(&info).expect("serialize UpdateInfo");
         assert_eq!(
             serialized["changelogUrl"],
-            "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.1"
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.1"
         );
         assert_eq!(serialized["releaseNotes"].as_array().map(|a| a.len()), Some(4));
     }

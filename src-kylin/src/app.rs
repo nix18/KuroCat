@@ -77,7 +77,7 @@ fn is_allowed_release_url(url: &str) -> bool {
 fn resolve_safe_release_url(url: Option<&str>) -> &str {
     match url.map(str::trim) {
         Some(u) if is_allowed_release_url(u) => u,
-        _ => "https://github.com/qianyiai/KuroCat/releases/latest",
+        _ => crate::updater::REPO_RELEASES_PAGE,
     }
 }
 
@@ -4183,6 +4183,10 @@ mod tests {
             "https://kurocat.org/zh/changelog"
         );
         assert_eq!(
+            resolve_safe_release_url(Some("https://github.com/nix18/KuroCat/releases/tag/v5.2.3.1")),
+            "https://github.com/nix18/KuroCat/releases/tag/v5.2.3.1"
+        );
+        assert_eq!(
             resolve_safe_release_url(Some("https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2")),
             "https://github.com/qianyiai/KuroCat/releases/tag/v5.2.2"
         );
@@ -4192,15 +4196,15 @@ mod tests {
         );
         assert_eq!(
             resolve_safe_release_url(Some("https://kurocat.net/evil")),
-            "https://github.com/qianyiai/KuroCat/releases/latest"
+            "https://github.com/nix18/KuroCat/releases/latest"
         );
         assert_eq!(
             resolve_safe_release_url(None),
-            "https://github.com/qianyiai/KuroCat/releases/latest"
+            "https://github.com/nix18/KuroCat/releases/latest"
         );
         assert_eq!(
             resolve_safe_release_url(Some("")),
-            "https://github.com/qianyiai/KuroCat/releases/latest"
+            "https://github.com/nix18/KuroCat/releases/latest"
         );
     }
 }

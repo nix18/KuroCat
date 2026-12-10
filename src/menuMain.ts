@@ -2515,7 +2515,7 @@ async function bootstrap(): Promise<void> {
           const url =
             cachedUpdateInfo?.changelogUrl ||
             cachedUpdateInfo?.releaseUrl ||
-            'https://github.com/qianyiai/KuroCat/releases/latest';
+            'https://github.com/nix18/KuroCat/releases/latest';
           void invoke('open_release_page', { url });
           closeMenu();
           break;
