@@ -2,20 +2,26 @@ import { t } from './i18n';
 import { PachinkoAudio } from './pachinkoAudio';
 import { PachinkoSimulation, type PachinkoSimEvent } from './pachinkoPhysics';
 import {
+  KEYS_PER_COMPANION_LAUNCH,
   MARBLES_PER_RUN,
+  MAX_CHARGED_GOLD_MARBLES,
   PACHINKO_BOARDS,
   PACHINKO_RELICS,
   PACHINKO_THEMES,
   buildPachinkoSnapshot,
+  computeStarOrbitTier,
   computeUnlockedThemes,
   resolvePaletteForTheme,
   type PachinkoBoardId,
   type PachinkoCallbacks,
+  type PachinkoGlobalKeyInput,
   type PachinkoMenuCommand,
   type PachinkoPersistedState,
+  type PachinkoPlayMode,
   type PachinkoRuleMode,
   type PachinkoSnapshot,
   type PachinkoThemeId,
+  type PachinkoTreatFlavor,
 } from './pachinkoTypes';
 
 function drawRoundRect(
@@ -58,18 +64,28 @@ export class PachinkoOverlayController {
   private readonly sim = new PachinkoSimulation();
   private readonly audio: PachinkoAudio;
   private readonly ctx: CanvasRenderingContext2D | null;
+  private lootPillEl: HTMLDivElement | null = null;
+  private lootPillTimer: number | null = null;
   private persisted: PachinkoPersistedState;
   private active = false;
   private sleeping = false;
   private rafId: number | null = null;
   private lastFrameMs = 0;
+  private lastDrawMs = 0;
+  private idleQuietSec = 0;
   private width = 420;
   private height = 440;
   private dpr = 1;
   private pointerDownPos: { x: number; y: number } | null = null;
   private lastModalKey = '';
+  private lastModalOpen = false;
   private lastRunWasNewRecord = false;
   private lastRunNewlyUnlockedThemes: PachinkoThemeId[] = [];
+  private companionKeyCounter = 0;
+  private committedCompanionScore = 0;
+  private committedCompanionPegs = 0;
+  private committedCompanionClears = 0;
+  private lastGazeCleared = true;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -88,6 +104,7 @@ export class PachinkoOverlayController {
       () => this.callbacks.isSoundMuted(),
       () => this.callbacks.getSoundVolume(),
     );
+    this.sim.setPlayMode(this.persisted.playMode);
     this.syncSimLabels();
     this.bindEvents();
   }
@@ -95,6 +112,7 @@ export class PachinkoOverlayController {
   private syncSimLabels(): void {
     this.sim.setLabels({
       fever: t('pachinko.fx_fever'),
+      typingFever: t('pachinko.fx_typing_fever'),
       headBonk: t('pachinko.fx_head_bonk'),
       split: t('pachinko.fx_split'),
       freeBall: t('pachinko.fx_free_ball'),
@@ -104,11 +122,27 @@ export class PachinkoOverlayController {
       twinLink: t('pachinko.fx_twin_link'),
       gateBoost: t('pachinko.fx_gate_boost'),
       midasBurst: t('pachinko.fx_midas_burst'),
+      tailWhip: t('pachinko.fx_tail_whip'),
+      flipperSave: t('pachinko.fx_flipper_save'),
+      chestCrack: t('pachinko.fx_chest_crack'),
+      orbitLevelUp: t('pachinko.fx_orbit_unlock'),
     });
   }
 
   isActive(): boolean {
     return this.active;
+  }
+
+  isModalOpen(): boolean {
+    return this.active && this.lastModalOpen;
+  }
+
+  getPlayMode(): PachinkoPlayMode {
+    return this.persisted.playMode;
+  }
+
+  getLootPillElement(): HTMLDivElement | null {
+    return this.lootPillEl && !this.lootPillEl.classList.contains('hidden') ? this.lootPillEl : null;
   }
 
   getSnapshot(): PachinkoSnapshot {
@@ -118,20 +152,28 @@ export class PachinkoOverlayController {
       currentCombo: this.sim.combo,
       marblesLeft: this.sim.marblesLeft,
       feverActive: this.sim.feverTimer > 0,
+      typingCps: this.sim.typingCps,
     });
   }
 
   applyPersistedState(next: PachinkoPersistedState): void {
+    const prevPlayMode = this.persisted.playMode;
     this.persisted = {
       ...next,
       discoveredRelics: next.discoveredRelics.slice(),
       unlockedThemes: next.unlockedThemes.slice(),
     };
+    this.sim.setPlayMode(this.persisted.playMode);
     if (this.active) {
       if (this.sim.boardId !== this.persisted.boardId) {
         this.sim.setBoard(this.persisted.boardId);
       }
+      if (prevPlayMode !== this.persisted.playMode) {
+        this.syncCanvasInteractionMode();
+        this.syncModalUI();
+      }
       this.renderToolbar();
+      this.wakeLoop();
     }
   }
 
@@ -140,6 +182,7 @@ export class PachinkoOverlayController {
     const ch = this.callbacks.getCharacterTheme();
     this.sim.resize(this.width, this.height, ch.headwearTier, ch.is3d);
     this.renderToolbar();
+    this.draw();
   }
 
   refreshLocale(): void {
@@ -148,6 +191,7 @@ export class PachinkoOverlayController {
     this.lastModalKey = '';
     this.renderToolbar();
     this.syncModalUI();
+    this.draw();
   }
 
   resize(): void {
@@ -175,30 +219,50 @@ export class PachinkoOverlayController {
     this.sim.resize(w, h, ch.headwearTier, ch.is3d);
   }
 
+  private syncCanvasInteractionMode(): void {
+    const isCompanion = this.persisted.playMode === 'companion';
+    this.canvas.classList.toggle('companion-passthrough', isCompanion);
+    this.callbacks.onPlayModeChange?.(this.persisted.playMode);
+  }
+
   start(): void {
     if (this.active) return;
     this.active = true;
+    this.idleQuietSec = 0;
     this.syncSimLabels();
+    this.sim.setPlayMode(this.persisted.playMode);
     this.canvas.classList.remove('hidden');
     this.barEl.classList.remove('hidden');
+    this.syncCanvasInteractionMode();
     this.resize();
     this.beginFreshRun();
     this.renderToolbar();
     this.syncModalUI();
     this.emitSnapshot();
-    this.startLoop();
+    this.wakeLoop();
   }
 
   stop(): void {
     if (!this.active) return;
+    if (this.persisted.playMode === 'companion') {
+      this.flushCompanionProgress();
+    }
     this.active = false;
     this.stopLoop();
+    this.hideLootPill();
     this.audio.dispose();
+    this.callbacks.onGazeTarget?.(null);
+    this.lastGazeCleared = true;
     this.canvas.classList.add('hidden');
+    this.canvas.classList.remove('companion-passthrough');
     this.barEl.classList.add('hidden');
     this.modalEl.classList.add('hidden');
     this.modalEl.textContent = '';
     this.lastModalKey = '';
+    if (this.lastModalOpen) {
+      this.lastModalOpen = false;
+      this.callbacks.onModalStateChange?.(false);
+    }
     this.canvas.width = 1;
     this.canvas.height = 1;
     this.emitSnapshot();
@@ -210,7 +274,7 @@ export class PachinkoOverlayController {
       this.stopLoop();
       this.audio.dispose();
     } else if (this.active) {
-      this.startLoop();
+      this.wakeLoop();
     }
   }
 
@@ -221,8 +285,10 @@ export class PachinkoOverlayController {
       if (this.active) this.stop();
       else this.start();
     } else if (cmd.action === 'set-rule-mode') this.setRuleMode(cmd.mode);
+    else if (cmd.action === 'set-play-mode') this.setPlayMode(cmd.mode);
     else if (cmd.action === 'set-board') this.setBoard(cmd.boardId);
     else if (cmd.action === 'set-theme') this.setTheme(cmd.themeId);
+    else if (cmd.action === 'set-wear-star-orbit') this.setWearStarOrbit(cmd.wear);
   }
 
   setRuleMode(mode: PachinkoRuleMode): void {
@@ -232,6 +298,38 @@ export class PachinkoOverlayController {
     }
     this.renderToolbar();
     this.emitSnapshot();
+    this.wakeLoop();
+  }
+
+  setPlayMode(mode: PachinkoPlayMode): void {
+    if (this.persisted.playMode === mode) return;
+    if (this.persisted.playMode === 'companion') {
+      this.flushCompanionProgress();
+    }
+    this.persisted.playMode = mode;
+    this.sim.setPlayMode(mode);
+    // Emit snapshot before syncing capture so main.ts always sees the new playMode immediately!
+    this.emitSnapshot();
+    if (this.active) {
+      this.syncCanvasInteractionMode();
+      if (mode === 'manual' && this.sim.marbles.length === 0) {
+        this.beginFreshRun();
+      } else {
+        this.syncModalUI();
+      }
+      this.renderToolbar();
+      this.wakeLoop();
+      this.emitSnapshot();
+    }
+  }
+
+  setWearStarOrbit(wear: boolean): void {
+    if (this.persisted.starOrbitTier <= 0) return;
+    const next = Boolean(wear);
+    this.persisted.wearStarOrbit = next;
+    this.callbacks.onWearStarOrbitChange?.(next, this.persisted.starOrbitTier);
+    if (this.active) this.renderToolbar();
+    this.emitSnapshot();
   }
 
   setBoard(boardId: PachinkoBoardId): void {
@@ -239,32 +337,97 @@ export class PachinkoOverlayController {
     this.sim.setBoard(boardId);
     this.renderToolbar();
     this.emitSnapshot();
+    this.wakeLoop();
   }
 
   setTheme(themeId: PachinkoThemeId): void {
     if (this.persisted.unlockedThemes.indexOf(themeId) < 0) return;
     this.persisted.themeId = themeId;
+    if (this.persisted.wearStarOrbit && this.persisted.starOrbitTier > 0) {
+      this.callbacks.onWearStarOrbitChange?.(true, this.persisted.starOrbitTier);
+    }
     this.renderToolbar();
     this.emitSnapshot();
+    this.wakeLoop();
+  }
+
+  /**
+   * Real-time OS global keyboard handler (called by main.ts handleKuroInput even while focus:false!).
+   * Drives keycap ripples, Left/Right Paw Star-Flippers, Companion auto-launch, and Third-Hand Tail Whip!
+   */
+  onGlobalKeyDown(input: PachinkoGlobalKeyInput): void {
+    if (!this.active || this.sleeping) return;
+    const nowSec = performance.now() / 1000;
+    const ch = this.callbacks.getCharacterTheme();
+    const pal = resolvePaletteForTheme(this.persisted.themeId, ch);
+
+    this.idleQuietSec = 0;
+    this.wakeLoop();
+
+    const impulseEvents = this.sim.applyTypingImpulse(
+      nowSec,
+      input.keyNormX,
+      input.isLeftHalf,
+      pal.primary,
+    );
+    if (impulseEvents.length > 0) {
+      this.handleEvents(impulseEvents);
+    }
+
+    // Enter / Space / Tail-Key -> Signature Third-Hand Tail-Whip Super-Shot!
+    if (input.isTailKey || input.isEnterOrSpace) {
+      const tailEvents = this.sim.triggerTailWhip(input.keyNormX);
+      if (tailEvents.length > 0) {
+        this.handleEvents(tailEvents);
+      }
+    }
+
+    // Companion Mode: every KEYS_PER_COMPANION_LAUNCH keystrokes pops a Starball right off that keycap!
+    if (this.persisted.playMode === 'companion') {
+      this.companionKeyCounter += 1;
+      if (this.companionKeyCounter >= KEYS_PER_COMPANION_LAUNCH) {
+        this.companionKeyCounter = 0;
+        const useGold = this.persisted.chargedGoldMarbles > 0;
+        if (this.sim.launchFromKeycap(input.keyNormX, useGold, false)) {
+          if (useGold) {
+            this.persisted.chargedGoldMarbles = Math.max(0, this.persisted.chargedGoldMarbles - 1);
+          }
+          this.persisted.typingLaunches += 1;
+          this.audio.playLaunch();
+          this.callbacks.onPetAction?.('charge', {
+            side: input.isLeftHalf ? -1 : 1,
+            intensity: 0.72,
+            durationMs: 420,
+          });
+          this.flushCompanionProgress();
+          this.emitSnapshot();
+        }
+      }
+    }
   }
 
   private beginFreshRun(): void {
     this.lastRunWasNewRecord = false;
     this.lastRunNewlyUnlockedThemes = [];
+    this.committedCompanionScore = 0;
+    this.committedCompanionPegs = 0;
+    this.committedCompanionClears = 0;
     const ch = this.callbacks.getCharacterTheme();
     this.sim.resize(this.width, this.height, ch.headwearTier, ch.is3d);
     const hasGold = this.persisted.chargedGoldMarbles > 0;
     const marbles =
-      this.persisted.ruleMode === 'focus'
-        ? Math.min(MARBLES_PER_RUN, this.persisted.focusMarbles)
-        : MARBLES_PER_RUN;
+      this.persisted.playMode === 'companion'
+        ? MARBLES_PER_RUN
+        : this.persisted.ruleMode === 'focus'
+          ? Math.min(MARBLES_PER_RUN, this.persisted.focusMarbles)
+          : MARBLES_PER_RUN;
     this.sim.startNewRun(this.persisted.boardId, marbles, hasGold);
     this.lastModalKey = '';
     this.syncModalUI();
   }
 
   private tryLaunch(): void {
-    if (!this.active || this.sim.phase !== 'aiming') return;
+    if (!this.active || this.persisted.playMode !== 'manual' || this.sim.phase !== 'aiming') return;
     if (this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles <= 0) {
       this.sim.marblesLeft = 0;
       this.sim.phase = 'round_over';
@@ -281,33 +444,219 @@ export class PachinkoOverlayController {
     if (this.persisted.ruleMode === 'focus') {
       this.persisted.focusMarbles = Math.max(0, this.persisted.focusMarbles - 1);
     }
+    this.idleQuietSec = 0;
     this.audio.playLaunch();
+    this.callbacks.onPetAction?.('charge', {
+      side: Math.cos(this.sim.aimAngle) < 0 ? -1 : 1,
+      intensity: 0.75,
+      durationMs: 420,
+    });
     this.renderToolbar();
     this.emitSnapshot();
+    this.wakeLoop();
+  }
+
+  private rollTreatFlavor(source: 'chest' | 'clear'): PachinkoTreatFlavor {
+    const r = Math.random();
+    if (source === 'clear') {
+      return r < 0.35 ? 'lobster' : r < 0.8 ? 'salmon' : 'chicken';
+    }
+    return r < 0.18 ? 'lobster' : r < 0.62 ? 'salmon' : 'chicken';
+  }
+
+  private showLootPill(flavor: PachinkoTreatFlavor, source: 'chest' | 'clear'): void {
+    const host = this.canvas.parentElement;
+    if (!host) return;
+    if (!this.lootPillEl) {
+      const el = document.createElement('div');
+      el.id = 'pachinko-loot-pill';
+      el.className = 'pachinko-loot-pill hidden';
+      el.setAttribute('role', 'status');
+      host.appendChild(el);
+      this.lootPillEl = el;
+    }
+    const el = this.lootPillEl;
+    el.textContent = '';
+
+    const canFeed = Boolean(this.callbacks.canFeedCatTreat?.());
+    const icon = canFeed
+      ? flavor === 'lobster'
+        ? '🦞'
+        : flavor === 'salmon'
+          ? '🍣'
+          : '🍗'
+      : '🍬';
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'pachinko-loot-text';
+    labelSpan.textContent = canFeed
+      ? t('pachinko.loot_treat_earned', {
+          icon,
+          flavor: t(`menu.treat_flavor_${flavor}`),
+        })
+      : t(source === 'clear' ? 'pachinko.loot_candy_clear' : 'pachinko.loot_candy_chest', { icon });
+    el.appendChild(labelSpan);
+
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'pachinko-loot-btn';
+    actionBtn.textContent = canFeed ? t('pachinko.loot_feed_now') : t('pachinko.loot_celebrate_now');
+    actionBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      actionBtn.blur();
+      this.hideLootPill();
+      if (canFeed) {
+        this.callbacks.onQuickFeedTreat?.(flavor);
+      } else {
+        this.audio.playCelebration();
+        this.callbacks.onPetAction?.('combo_happy', { intensity: 1.4, durationMs: 2400 });
+      }
+    });
+    el.appendChild(actionBtn);
+
+    el.classList.remove('hidden');
+    if (this.lootPillTimer !== null) window.clearTimeout(this.lootPillTimer);
+    this.lootPillTimer = window.setTimeout(() => {
+      this.hideLootPill();
+    }, 6800);
+  }
+
+  private hideLootPill(): void {
+    if (this.lootPillTimer !== null) {
+      window.clearTimeout(this.lootPillTimer);
+      this.lootPillTimer = null;
+    }
+    if (this.lootPillEl) {
+      this.lootPillEl.classList.add('hidden');
+    }
+  }
+
+  private checkOrbitProgression(): void {
+    const prevTier = this.persisted.starOrbitTier;
+    const nextTier = computeStarOrbitTier(
+      this.persisted.totalScore,
+      this.persisted.boardsCleared,
+      this.persisted.bestCombo,
+      this.persisted.discoveredRelics.length,
+      prevTier,
+    );
+    if (nextTier > prevTier) {
+      this.persisted.starOrbitTier = nextTier;
+      this.persisted.wearStarOrbit = true;
+      this.callbacks.onWearStarOrbitChange?.(true, nextTier);
+      this.audio.playCelebration();
+      this.callbacks.onPetAction?.('combo_happy', { intensity: 1.35, durationMs: 2200 });
+      this.sim.pushFloatingText(
+        this.width * 0.5,
+        Math.max(54, this.sim.headHaloTopY - 12),
+        t('pachinko.fx_orbit_unlock', { tier: String(nextTier) }),
+        '#fde047',
+        1.16,
+        1.5,
+      );
+    }
+  }
+
+  private flushCompanionProgress(): void {
+    const deltaScore = Math.max(0, this.sim.score - this.committedCompanionScore);
+    const deltaPegs = Math.max(0, this.sim.pegsHitInRun - this.committedCompanionPegs);
+    const deltaClears = Math.max(0, this.sim.boardsClearedInRun - this.committedCompanionClears);
+    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0) return;
+
+    this.committedCompanionScore = this.sim.score;
+    this.committedCompanionPegs = this.sim.pegsHitInRun;
+    this.committedCompanionClears = this.sim.boardsClearedInRun;
+
+    this.persisted.totalScore += deltaScore;
+    this.persisted.totalPegsHit += deltaPegs;
+    this.persisted.boardsCleared += deltaClears;
+    if (this.sim.score > this.persisted.highScore) this.persisted.highScore = this.sim.score;
+    if (this.sim.bestRunCombo > this.persisted.bestCombo) this.persisted.bestCombo = this.sim.bestRunCombo;
+    if (this.sim.bestRunBallScore > this.persisted.bestSingleBall) {
+      this.persisted.bestSingleBall = this.sim.bestRunBallScore;
+    }
+    this.sim.activeRelics.forEach((_lv, relicId) => {
+      if (this.persisted.discoveredRelics.indexOf(relicId) < 0) {
+        this.persisted.discoveredRelics.push(relicId);
+      }
+    });
+    this.persisted.unlockedThemes = computeUnlockedThemes(
+      this.persisted.totalScore,
+      this.persisted.bestCombo,
+      this.persisted.unlockedThemes,
+    );
+    this.checkOrbitProgression();
   }
 
   private handleEvents(events: PachinkoSimEvent[]): void {
     let dirty = false;
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      if (ev.type === 'peg_hit' || ev.type === 'bumper_hit') {
-        this.audio.playPegHit(ev.combo ?? 0, false);
+      if (ev.type === 'peg_hit' || ev.type === 'bumper_hit' || ev.type === 'chest_hit') {
+        this.audio.playPegHit(ev.combo ?? 0, ev.type === 'chest_hit');
       } else if (ev.type === 'gold_hit' || ev.type === 'gate_boost' || ev.type === 'midas_burst') {
         this.audio.playPegHit(ev.combo ?? 2, true);
+      } else if (ev.type === 'head_approach') {
+        this.callbacks.onTriggerPetReaction('curious', 0.72);
       } else if (ev.type === 'head_bonk') {
         this.audio.playHeadBonk();
         this.callbacks.onTriggerPetReaction('boop', 1);
-      } else if (ev.type === 'fever_start' || ev.type === 'board_clear') {
+      } else if (ev.type === 'flipper_save') {
+        this.audio.playPegHit((ev.combo ?? 1) + 2, false);
+        this.callbacks.onPetAction?.('charge', { side: ev.side ?? 1, intensity: 0.65, durationMs: 360 });
+      } else if (ev.type === 'tail_whip') {
+        this.audio.playFreeBall();
+        this.callbacks.onPetAction?.('bat', { side: ev.side ?? 1, intensity: 1.25, durationMs: 520 });
+      } else if (ev.type === 'fever_start' || ev.type === 'typing_fever') {
         this.audio.playCelebration();
-        this.callbacks.onTriggerPetReaction('happy', 1);
+        this.callbacks.onPetAction?.('fever_dance', { intensity: 1.2, durationMs: 3200 });
+        dirty = true;
+      } else if (ev.type === 'chest_cracked') {
+        this.audio.playCelebration();
+        this.persisted.chestsCracked += 1;
+        this.persisted.treatsEarned += 1;
+        this.persisted.chargedGoldMarbles = Math.min(
+          MAX_CHARGED_GOLD_MARBLES,
+          this.persisted.chargedGoldMarbles + 1,
+        );
+        const flavor = this.rollTreatFlavor('chest');
+        this.callbacks.onGrantTreatReward?.(flavor, 0, 'chest');
+        this.callbacks.onPetAction?.('combo_happy', { intensity: 1.25, durationMs: 2100 });
+        this.showLootPill(flavor, 'chest');
+        if (this.persisted.playMode === 'companion') this.flushCompanionProgress();
+        dirty = true;
+      } else if (ev.type === 'board_clear') {
+        this.audio.playCelebration();
+        this.persisted.treatsEarned += 1;
+        const flavor = this.rollTreatFlavor('clear');
+        this.callbacks.onGrantTreatReward?.(flavor, 1, 'clear');
+        this.callbacks.onPetAction?.('combo_happy', { intensity: 1.35, durationMs: 2400 });
+        this.showLootPill(flavor, 'clear');
+        if (this.persisted.playMode === 'companion') this.flushCompanionProgress();
         dirty = true;
       } else if (ev.type === 'free_ball') {
         this.audio.playFreeBall();
         if (this.persisted.ruleMode === 'focus') {
           this.persisted.focusMarbles = Math.min(999, this.persisted.focusMarbles + 1);
         }
-        this.callbacks.onTriggerPetReaction('happy', 0.8);
+        this.callbacks.onPetAction?.('combo_happy', { intensity: 0.85, durationMs: 1200 });
         dirty = true;
+      } else if (ev.type === 'auto_relic' && ev.relicId) {
+        const spec = PACHINKO_RELICS.find((r) => r.id === ev.relicId);
+        if (spec) {
+          this.audio.playPegHit(4, true);
+          this.sim.pushFloatingText(
+            this.width * 0.5,
+            Math.max(56, this.sim.headHaloTopY - 6),
+            `${spec.icon} ${t(spec.nameKey)} Lv.${ev.relicLevel ?? 1}`,
+            spec.color,
+            1.04,
+            1.35,
+          );
+        }
+        if (this.persisted.playMode === 'companion') this.flushCompanionProgress();
+        dirty = true;
+      } else if (ev.type === 'gutter_miss') {
+        this.callbacks.onPetAction?.('miss_pout', { side: (ev.x ?? this.width * 0.5) < this.width * 0.5 ? -1 : 1 });
       } else if (ev.type === 'draft_ready') {
         this.syncModalUI();
         dirty = true;
@@ -328,10 +677,17 @@ export class PachinkoOverlayController {
     const prevHigh = this.persisted.highScore;
     const prevUnlocked = new Set(this.persisted.unlockedThemes);
 
+    const deltaScore = Math.max(0, this.sim.score - this.committedCompanionScore);
+    const deltaPegs = Math.max(0, this.sim.pegsHitInRun - this.committedCompanionPegs);
+    const deltaClears = Math.max(0, this.sim.boardsClearedInRun - this.committedCompanionClears);
+    this.committedCompanionScore = this.sim.score;
+    this.committedCompanionPegs = this.sim.pegsHitInRun;
+    this.committedCompanionClears = this.sim.boardsClearedInRun;
+
     this.persisted.runsPlayed += 1;
-    this.persisted.totalScore += this.sim.score;
-    this.persisted.totalPegsHit += this.sim.pegsHitInRun;
-    this.persisted.boardsCleared += this.sim.boardsClearedInRun;
+    this.persisted.totalScore += deltaScore;
+    this.persisted.totalPegsHit += deltaPegs;
+    this.persisted.boardsCleared += deltaClears;
     this.lastRunWasNewRecord = this.sim.score > 0 && this.sim.score > prevHigh;
     if (this.sim.score > this.persisted.highScore) this.persisted.highScore = this.sim.score;
     if (this.sim.bestRunCombo > this.persisted.bestCombo) this.persisted.bestCombo = this.sim.bestRunCombo;
@@ -350,25 +706,70 @@ export class PachinkoOverlayController {
     );
     this.lastRunNewlyUnlockedThemes = nextUnlocked.filter((id) => !prevUnlocked.has(id));
     this.persisted.unlockedThemes = nextUnlocked;
+    this.checkOrbitProgression();
   }
 
   private emitSnapshot(): void {
     this.callbacks.onSnapshotChange(this.getSnapshot());
   }
 
+  private wakeLoop(): void {
+    this.idleQuietSec = 0;
+    if (!this.active || this.sleeping) return;
+    if (this.rafId === null) {
+      this.startLoop();
+    }
+  }
+
   private startLoop(): void {
     if (this.rafId !== null || !this.active || this.sleeping) return;
     this.lastFrameMs = performance.now();
+    this.lastDrawMs = 0;
     const tick = (now: number) => {
       if (!this.active || this.sleeping) {
         this.rafId = null;
         return;
       }
+      const eco = Boolean(this.callbacks.isGpuEco?.());
+      const rawCap = this.callbacks.getFpsCap?.() ?? 60;
+      const targetFps = eco ? 30 : Math.max(24, Math.min(60, rawCap || 60));
+      const minIntervalMs = 1000 / targetFps;
+      if (this.lastDrawMs > 0 && now - this.lastDrawMs < minIntervalMs * 0.92) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+
       const dt = Math.min(0.05, Math.max(0.004, (now - this.lastFrameMs) / 1000));
       this.lastFrameMs = now;
+      this.lastDrawMs = now;
+
       const events = this.sim.step(dt);
       if (events.length > 0) this.handleEvents(events);
+
+      // Drive live pet gaze toward the highest-priority airborne marble!
+      const focus = this.sim.getFocusMarbleNormalized();
+      if (focus) {
+        this.callbacks.onGazeTarget?.(focus.nx, focus.ny);
+        this.lastGazeCleared = false;
+      } else if (!this.lastGazeCleared) {
+        this.callbacks.onGazeTarget?.(null);
+        this.lastGazeCleared = true;
+      }
+
       this.draw();
+
+      // True 0-FPS Companion Idle Sleep: pause rAF after 1.5s of stillness!
+      if (this.persisted.playMode === 'companion' && this.sim.isVisuallyIdle()) {
+        this.idleQuietSec += dt;
+        if (this.idleQuietSec >= 1.5) {
+          this.flushCompanionProgress();
+          this.rafId = null;
+          return;
+        }
+      } else {
+        this.idleQuietSec = 0;
+      }
+
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
@@ -393,14 +794,12 @@ export class PachinkoOverlayController {
     flash: number,
   ): void {
     ctx.save();
-    // Outer soft glow circle (replaces expensive Gaussian shadowBlur!)
     ctx.globalAlpha = 0.22 + flash * 0.35;
     ctx.fillStyle = glow;
     ctx.beginPath();
     ctx.arc(x, y, r * (1.72 + flash * 0.45), 0, Math.PI * 2);
     ctx.fill();
 
-    // Jewel body
     ctx.globalAlpha = 1;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
@@ -410,7 +809,6 @@ export class PachinkoOverlayController {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
     ctx.stroke();
 
-    // Gold peg inner 4-point star emblem; normal peg glass specular highlight
     if (isGold) {
       drawFourPointStar(ctx, x, y, r * 0.54, this.sim.animPhase * 0.45);
       ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
@@ -424,6 +822,92 @@ export class PachinkoOverlayController {
     ctx.restore();
   }
 
+  private drawFlipper(
+    ctx: CanvasRenderingContext2D,
+    baseX: number,
+    y: number,
+    dir: -1 | 1,
+    len: number,
+    swing: number,
+    color: string,
+  ): void {
+    const restAngle = dir > 0 ? 0.34 : Math.PI - 0.34;
+    const activeAngle = dir > 0 ? -0.52 : Math.PI + 0.52;
+    const ang = restAngle + (activeAngle - restAngle) * swing;
+    const tipX = baseX + Math.cos(ang) * len;
+    const tipY = y + Math.sin(ang) * len;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.22 + swing * 0.4;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 9 + swing * 4;
+    ctx.beginPath();
+    ctx.moveTo(baseX, y);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    ctx.globalAlpha = 0.72 + swing * 0.28;
+    ctx.strokeStyle = swing > 0.35 ? '#ffffff' : color;
+    ctx.lineWidth = 3.6 + swing * 1.4;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(baseX, y, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawCrystalChest(ctx: CanvasRenderingContext2D, glow: string): void {
+    const ch = this.sim.chest;
+    if (ch.cracked) return;
+    const pulse = 1 + Math.sin(this.sim.animPhase * 1.6) * 0.06 + ch.flash * 0.26;
+    const r = ch.r * pulse;
+
+    ctx.save();
+    ctx.translate(ch.x, ch.y);
+    // Outer soft aura
+    ctx.globalAlpha = 0.24 + ch.flash * 0.38;
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.78, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Faceted crystal diamond/chest body
+    ctx.globalAlpha = 0.96;
+    ctx.beginPath();
+    ctx.moveTo(0, -r);
+    ctx.lineTo(r * 0.92, -r * 0.28);
+    ctx.lineTo(r * 0.72, r * 0.85);
+    ctx.lineTo(-r * 0.72, r * 0.85);
+    ctx.lineTo(-r * 0.92, -r * 0.28);
+    ctx.closePath();
+    ctx.fillStyle = ch.flash > 0.35 ? '#ffffff' : ch.hp === 1 ? '#fb923c' : '#f59e0b';
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = '#fef08a';
+    ctx.stroke();
+
+    // Ribbon clasp highlight
+    ctx.strokeStyle = '#fffbeb';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.8, 0);
+    ctx.lineTo(r * 0.8, 0);
+    ctx.stroke();
+
+    // 3-pip shield indicator cleanly above chest
+    for (let i = 0; i < ch.maxHp; i++) {
+      const px = (i - (ch.maxHp - 1) * 0.5) * 6.5;
+      ctx.beginPath();
+      ctx.arc(px, -r - 4.5, 2.1, 0, Math.PI * 2);
+      ctx.fillStyle = i < ch.hp ? '#fde047' : 'rgba(148, 163, 184, 0.35)';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   private draw(): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -431,6 +915,7 @@ export class PachinkoOverlayController {
     const h = this.height;
     const ch = this.callbacks.getCharacterTheme();
     const pal = resolvePaletteForTheme(this.persisted.themeId, ch);
+    const isCompanion = this.persisted.playMode === 'companion';
 
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -444,12 +929,17 @@ export class PachinkoOverlayController {
       );
     }
 
-    // 1. Sleek Left/Right Starlight Energy Rails (no full-box border cutting across HUD or bottom bar!)
+    // 1. Sleek Left/Right Starlight Energy Rails + Typing Heat Shimmer
     const isFever = this.sim.feverTimer > 0;
     ctx.save();
-    const railColor = isFever ? 'rgba(251, 146, 60, 0.72)' : 'rgba(255, 255, 255, 0.16)';
+    const railColor = isFever
+      ? 'rgba(251, 146, 60, 0.78)'
+      : this.sim.typingHeat > 0.25
+        ? pal.primary
+        : 'rgba(255, 255, 255, 0.16)';
+    ctx.globalAlpha = isFever ? 0.92 : 0.35 + this.sim.typingHeat * 0.45;
     ctx.strokeStyle = railColor;
-    ctx.lineWidth = isFever ? 2.4 : 1.3;
+    ctx.lineWidth = isFever ? 2.5 : 1.3 + this.sim.typingHeat * 1.1;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(8, 38);
@@ -498,25 +988,78 @@ export class PachinkoOverlayController {
       ctx.restore();
     }
 
-    // 3. Corner Bonus Wells (cleanly tucked beside bottom toolbar)
+    // 3. Corner Bonus Wells (high-contrast dark glass for both light & dark wallpapers) + Left/Right Paw Star-Flippers
     const cornerY = h - 18;
     ctx.save();
-    ctx.font = '600 9px system-ui, -apple-system, sans-serif';
+    ctx.font = '700 9px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillStyle = 'rgba(192, 132, 252, 0.24)';
+    ctx.fillStyle = 'rgba(15, 19, 28, 0.78)';
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.72)';
+    ctx.lineWidth = 1.1;
     drawRoundRect(ctx, 10, cornerY - 10, 44, 15, 7.5);
     ctx.fill();
+    ctx.stroke();
     drawRoundRect(ctx, w - 54, cornerY - 10, 44, 15, 7.5);
     ctx.fill();
-    ctx.fillStyle = 'rgba(243, 232, 255, 0.88)';
+    ctx.stroke();
+    ctx.fillStyle = '#f3e8ff';
     ctx.fillText('+25%', 32, cornerY + 0.5);
     ctx.fillText('+25%', w - 32, cornerY + 0.5);
     ctx.restore();
 
-    // 4. Moving Free-Ball Catcher (+1 ★ slim luminous cradle below keyboard edge)
+    this.drawFlipper(
+      ctx,
+      this.sim.leftFlipperX,
+      this.sim.flipperY,
+      1,
+      this.sim.flipperLen,
+      this.sim.leftFlipperSwing,
+      pal.primary,
+    );
+    this.drawFlipper(
+      ctx,
+      this.sim.rightFlipperX,
+      this.sim.flipperY,
+      -1,
+      this.sim.flipperLen,
+      this.sim.rightFlipperSwing,
+      pal.secondary,
+    );
+
+    // 4. Keycap Star-Ripples & Signature Tail-Whip Luminous Slash Arc
+    for (let i = 0; i < this.sim.keyRipples.length; i++) {
+      const kr = this.sim.keyRipples[i];
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, kr.life / kr.maxLife) * 0.72;
+      ctx.strokeStyle = kr.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.ellipse(kr.x, kr.y, kr.r, kr.r * 0.42, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (this.sim.tailWhipArcLife > 0) {
+      const tFrac = this.sim.tailWhipArcLife / this.sim.tailWhipArcMaxLife;
+      ctx.save();
+      ctx.globalAlpha = tFrac * 0.9;
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 3.5 + tFrac * 3.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      const arcY = h * 0.68;
+      if (this.sim.tailWhipSide > 0) {
+        ctx.arc(w * 0.64, arcY + 34, 86, Math.PI * 1.12, Math.PI * 1.78, false);
+      } else {
+        ctx.arc(w * 0.36, arcY + 34, 86, Math.PI * 1.22, Math.PI * 1.88, false);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 5. Moving Free-Ball Catcher (+1 ★ slim luminous cradle below keyboard edge)
     const cx = this.sim.catcherX;
     const cy = this.sim.catcherY;
-    const cw = this.sim.catcherW;
+    const cw = isFever ? Math.round(this.sim.catcherW * 1.25) : this.sim.catcherW;
     ctx.save();
     const catchGrad = ctx.createLinearGradient(cx - cw * 0.5, cy, cx + cw * 0.5, cy);
     catchGrad.addColorStop(0, 'rgba(52, 211, 153, 0.35)');
@@ -534,7 +1077,7 @@ export class PachinkoOverlayController {
     ctx.fillText('+1 ★', cx, cy + 3.5);
     ctx.restore();
 
-    // 5. Pet Head-Bonk Starlight Halo Crown (delicate luminous arc floating ABOVE head/ears/hat!)
+    // 6. Pet Head-Bonk Starlight Halo Crown + Starlight Crystal Chest
     const bx = this.sim.headBumperX;
     const by = this.sim.headBumperY + this.sim.headBumperBounce * 4;
     const br = this.sim.headBumperR * (1 + this.sim.headBumperBounce * 0.08);
@@ -542,7 +1085,6 @@ export class PachinkoOverlayController {
     const haloEnd = Math.PI * 1.72;
     const haloActive = this.sim.headBumperBounce > 0;
     ctx.save();
-    // Soft outer halo band
     ctx.beginPath();
     ctx.arc(bx, by, br, haloStart, haloEnd, false);
     ctx.strokeStyle = haloActive ? 'rgba(253, 224, 71, 0.55)' : pal.glow;
@@ -550,19 +1092,19 @@ export class PachinkoOverlayController {
     ctx.lineWidth = 7 + this.sim.headBumperBounce * 4;
     ctx.lineCap = 'round';
     ctx.stroke();
-    // Crisp luminous core filament
     ctx.globalAlpha = haloActive ? 0.98 : 0.62;
     ctx.strokeStyle = haloActive ? '#fef08a' : pal.primary;
     ctx.lineWidth = 2.4 + this.sim.headBumperBounce * 1.6;
     ctx.stroke();
-    // Delicate 4-point crown star sparkle right at the top crest
     ctx.globalAlpha = haloActive ? 1 : 0.78;
     ctx.fillStyle = haloActive ? '#ffffff' : '#fef08a';
     drawFourPointStar(ctx, bx, by - br, haloActive ? 6.5 : 4.2, this.sim.animPhase * 0.6);
     ctx.fill();
     ctx.restore();
 
-    // 6. Pegs (flank archway strictly clear of cannon, pet face & keyboard!)
+    this.drawCrystalChest(ctx, '#fde047');
+
+    // 7. Pegs (flank archway strictly clear of cannon, pet face & keyboard!)
     for (let i = 0; i < this.sim.pegs.length; i++) {
       const peg = this.sim.pegs[i];
       if (peg.hit && peg.hitAge > 0.25) continue;
@@ -583,7 +1125,7 @@ export class PachinkoOverlayController {
       ctx.restore();
     }
 
-    // 7. Shockwaves & Lightning Arcs
+    // 8. Shockwaves & Lightning Arcs
     for (let i = 0; i < this.sim.shockwaves.length; i++) {
       const sw = this.sim.shockwaves[i];
       ctx.save();
@@ -611,76 +1153,99 @@ export class PachinkoOverlayController {
       ctx.restore();
     }
 
-    // 8. Crystal Launcher (nested neatly between Left/Right HUD pills) + 1-Bounce Trajectory Preview
-    const lx = this.sim.launchOriginX;
-    const ly = this.sim.launchOriginY;
-    if (this.sim.phase === 'aiming' && this.sim.marblesLeft > 0) {
-      const traj = this.sim.computeAimTrajectory(28);
-      ctx.save();
-      for (let i = 0; i < traj.points.length; i++) {
-        const a = (1 - i / Math.max(1, traj.points.length)) * 0.82;
-        ctx.fillStyle = this.sim.nextBallIsGold
-          ? `rgba(253, 224, 71, ${a.toFixed(2)})`
-          : `rgba(224, 242, 254, ${a.toFixed(2)})`;
-        ctx.beginPath();
-        ctx.arc(traj.points[i].x, traj.points[i].y, Math.max(1.8, 3.3 - i * 0.1), 0, Math.PI * 2);
-        ctx.fill();
-      }
-      if (traj.hitPoint) {
-        ctx.beginPath();
-        ctx.arc(traj.hitPoint.x, traj.hitPoint.y, 5.5, 0, Math.PI * 2);
-        ctx.strokeStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        for (let i = 0; i < traj.bouncePoints.length; i++) {
-          ctx.fillStyle = `rgba(253, 224, 71, ${(0.72 - i * 0.14).toFixed(2)})`;
+    // 9. Manual Crystal Launcher & 1-Bounce Preview (ONLY drawn in Manual mode — Companion stays clean!)
+    if (!isCompanion) {
+      const lx = this.sim.launchOriginX;
+      const ly = this.sim.launchOriginY;
+      if (this.sim.phase === 'aiming' && this.sim.marblesLeft > 0) {
+        const traj = this.sim.computeAimTrajectory(28);
+        ctx.save();
+        for (let i = 0; i < traj.points.length; i++) {
+          const a = (1 - i / Math.max(1, traj.points.length)) * 0.9;
+          const r = Math.max(2.0, 3.4 - i * 0.09);
           ctx.beginPath();
-          ctx.arc(traj.bouncePoints[i].x, traj.bouncePoints[i].y, 2.2, 0, Math.PI * 2);
+          ctx.arc(traj.points[i].x, traj.points[i].y, r, 0, Math.PI * 2);
+          ctx.fillStyle = this.sim.nextBallIsGold
+            ? `rgba(253, 224, 71, ${a.toFixed(2)})`
+            : `rgba(224, 242, 254, ${a.toFixed(2)})`;
           ctx.fill();
+          ctx.strokeStyle = `rgba(15, 23, 42, ${(a * 0.78).toFixed(2)})`;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
         }
+        if (traj.hitPoint) {
+          ctx.beginPath();
+          ctx.arc(traj.hitPoint.x, traj.hitPoint.y, 6.2, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+          ctx.lineWidth = 3.2;
+          ctx.stroke();
+          ctx.strokeStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          for (let i = 0; i < traj.bouncePoints.length; i++) {
+            const ba = Math.max(0.28, 0.82 - i * 0.14);
+            ctx.beginPath();
+            ctx.arc(traj.bouncePoints[i].x, traj.bouncePoints[i].y, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(253, 224, 71, ${ba.toFixed(2)})`;
+            ctx.fill();
+            ctx.strokeStyle = `rgba(15, 23, 42, ${(ba * 0.76).toFixed(2)})`;
+            ctx.lineWidth = 1.15;
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
       }
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(this.sim.aimAngle - Math.PI * 0.5);
+      drawRoundRect(ctx, -5.5, 0, 11, 15, 5);
+      ctx.fillStyle = 'rgba(20, 26, 38, 0.88)';
+      ctx.fill();
+      ctx.strokeStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
       ctx.restore();
+      this.drawLuminousOrb(
+        ctx,
+        lx,
+        ly,
+        9.2,
+        this.sim.nextBallIsGold ? '#fbbf24' : pal.primary,
+        this.sim.nextBallIsGold ? '#fde047' : pal.glow,
+        this.sim.nextBallIsGold,
+        0.1,
+      );
     }
-    ctx.save();
-    ctx.translate(lx, ly);
-    ctx.rotate(this.sim.aimAngle - Math.PI * 0.5);
-    drawRoundRect(ctx, -5.5, 0, 11, 15, 5);
-    ctx.fillStyle = 'rgba(20, 26, 38, 0.88)';
-    ctx.fill();
-    ctx.strokeStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.restore();
-    this.drawLuminousOrb(
-      ctx,
-      lx,
-      ly,
-      9.2,
-      this.sim.nextBallIsGold ? '#fbbf24' : pal.primary,
-      this.sim.nextBallIsGold ? '#fde047' : pal.glow,
-      this.sim.nextBallIsGold,
-      0.1,
-    );
 
-    // 9. Active Marbles & Trails
+    // 10. Active Marbles & Trails
     for (let i = 0; i < this.sim.marbles.length; i++) {
       const m = this.sim.marbles[i];
-      const baseColor = m.isGold || m.gateBoosted ? '#fde047' : isFever ? '#fb923c' : pal.primary;
+      const baseColor =
+        m.isGold || m.gateBoosted || m.tailCrit ? '#fde047' : isFever ? '#fb923c' : pal.primary;
       for (let tIdx = 0; tIdx < m.trail.length; tIdx++) {
         const pt = m.trail[tIdx];
         const frac = (tIdx + 1) / (m.trail.length + 1);
         ctx.save();
-        ctx.globalAlpha = frac * 0.42;
+        ctx.globalAlpha = frac * 0.44;
         ctx.fillStyle = baseColor;
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, m.r * frac * 0.82, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, m.r * frac * 0.85, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       }
-      this.drawLuminousOrb(ctx, m.x, m.y, m.r, baseColor, baseColor, m.isGold || m.gateBoosted, 0.15);
+      this.drawLuminousOrb(
+        ctx,
+        m.x,
+        m.y,
+        m.r,
+        baseColor,
+        baseColor,
+        m.isGold || m.gateBoosted || m.tailCrit,
+        m.tailCrit ? 0.25 : 0.15,
+      );
     }
 
-    // 10. Particles & Anti-Overlap Floating Score Popups
+    // 11. Particles & Anti-Overlap Floating Score Popups
     for (let i = 0; i < this.sim.particles.length; i++) {
       const p = this.sim.particles[i];
       ctx.save();
@@ -705,8 +1270,8 @@ export class PachinkoOverlayController {
       ctx.restore();
     }
 
-    // 11. Compact Top HUD Pills (left/right clear of central launcher turret!)
-    this.drawTopHud(ctx, w, h, pal, ch);
+    // 12. Compact Top HUD Pills
+    this.drawTopHud(ctx, w, h, pal, ch, isCompanion);
 
     ctx.restore();
   }
@@ -717,9 +1282,10 @@ export class PachinkoOverlayController {
     h: number,
     pal: { primary: string; secondary: string; glow: string },
     ch: { name: string; isPlaza: boolean },
+    isCompanion: boolean,
   ): void {
     ctx.save();
-    const pillW = Math.min(144, Math.floor((w - 76) * 0.5));
+    const pillW = Math.min(146, Math.floor((w - 76) * 0.5));
     // Left Score + Gold Peg Objective Pill
     drawRoundRect(ctx, 10, 6, pillW, 24, 12);
     ctx.fillStyle = 'rgba(15, 19, 28, 0.82)';
@@ -744,53 +1310,72 @@ export class PachinkoOverlayController {
       ctx.fillText(`⭐ ${this.sim.goldTotalInBoard - remGold}/${this.sim.goldTotalInBoard}`, 10 + pillW - 10, 21.5);
     }
 
-    // Right Marbles & Active Relics Pill
+    // Right Pill: Companion Typing Progress & Tail-Ready OR Manual Marbles & Relics
     const rx = w - 10 - pillW;
     drawRoundRect(ctx, rx, 6, pillW, 24, 12);
     ctx.fillStyle = 'rgba(15, 19, 28, 0.82)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.strokeStyle =
+      isCompanion && this.sim.tailWhipCooldown <= 0
+        ? 'rgba(253, 224, 71, 0.45)'
+        : 'rgba(255, 255, 255, 0.18)';
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    ctx.beginPath();
-    ctx.arc(rx + 12, 18, 4.4, 0, Math.PI * 2);
-    ctx.fillStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
-    ctx.fill();
-
-    ctx.font = '700 11px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f8fafc';
-    const ballLabel =
-      this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles > this.sim.marblesLeft
-        ? `×${this.sim.marblesLeft} (${this.persisted.focusMarbles})`
-        : `×${this.sim.marblesLeft}`;
-    ctx.fillText(ballLabel, rx + 21, 22);
-
-    const relicIcons: string[] = [];
-    this.sim.activeRelics.forEach((_lv, id) => {
-      const spec = PACHINKO_RELICS.find((r) => r.id === id);
-      if (spec) relicIcons.push(spec.icon);
-    });
-    ctx.textAlign = 'right';
-    if (relicIcons.length > 0) {
-      ctx.font = '11.5px system-ui, -apple-system, sans-serif';
-      ctx.fillText(relicIcons.join(''), rx + pillW - 9, 22);
-    } else if (this.persisted.chargedGoldMarbles > 0) {
-      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
-      ctx.fillStyle = '#fde047';
-      ctx.fillText(`✨×${this.persisted.chargedGoldMarbles}`, rx + pillW - 9, 21.5);
-    } else if (ch.isPlaza) {
-      ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
+    if (isCompanion) {
+      ctx.font = '700 10.5px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
       ctx.fillStyle = pal.primary;
-      ctx.fillText(ch.name.slice(0, 6), rx + pillW - 9, 21.5);
+      ctx.fillText(`⌨️ ${this.companionKeyCounter}/${KEYS_PER_COMPANION_LAUNCH}`, rx + 10, 21.5);
+
+      ctx.textAlign = 'right';
+      const tailReady = this.sim.tailWhipCooldown <= 0;
+      ctx.fillStyle = tailReady ? '#fde047' : 'rgba(203, 213, 225, 0.84)';
+      ctx.fillText(tailReady ? '⚡✨' : `⚡ ${this.sim.tailWhipCooldown.toFixed(1)}s`, rx + pillW - 10, 21.5);
+    } else {
+      ctx.beginPath();
+      ctx.arc(rx + 12, 18, 4.4, 0, Math.PI * 2);
+      ctx.fillStyle = this.sim.nextBallIsGold ? '#fde047' : pal.primary;
+      ctx.fill();
+
+      ctx.font = '700 11px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#f8fafc';
+      const ballLabel =
+        this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles > this.sim.marblesLeft
+          ? `×${this.sim.marblesLeft} (${this.persisted.focusMarbles})`
+          : `×${this.sim.marblesLeft}`;
+      ctx.fillText(ballLabel, rx + 21, 22);
+
+      const relicIcons: string[] = [];
+      this.sim.activeRelics.forEach((_lv, id) => {
+        const spec = PACHINKO_RELICS.find((r) => r.id === id);
+        if (spec) relicIcons.push(spec.icon);
+      });
+      ctx.textAlign = 'right';
+      if (relicIcons.length > 0) {
+        ctx.font = '11.5px system-ui, -apple-system, sans-serif';
+        ctx.fillText(relicIcons.join(''), rx + pillW - 9, 22);
+      } else if (this.persisted.chargedGoldMarbles > 0) {
+        ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = '#fde047';
+        ctx.fillText(`✨×${this.persisted.chargedGoldMarbles}`, rx + pillW - 9, 21.5);
+      } else if (ch.isPlaza) {
+        ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = pal.primary;
+        ctx.fillText(ch.name.slice(0, 6), rx + pillW - 9, 21.5);
+      }
     }
 
-    // First-shot hint tucked cleanly at bottom-center above catcher (NEVER blocks pegs or pet head!)
-    if (this.sim.phase === 'aiming' && this.sim.ballsFiredInRun === 0 && this.sim.marblesLeft > 0) {
-      const hint = t('pachinko.aim_hint');
+    // Hint pill tucked cleanly above catcher when idle at start
+    if (
+      this.sim.marbles.length === 0 &&
+      ((isCompanion && this.sim.score === 0) ||
+        (!isCompanion && this.sim.phase === 'aiming' && this.sim.ballsFiredInRun === 0 && this.sim.marblesLeft > 0))
+    ) {
+      const hint = isCompanion ? t('pachinko.companion_hint') : t('pachinko.aim_hint');
       ctx.font = '600 10px system-ui, -apple-system, sans-serif';
-      const tw = Math.min(w - 48, ctx.measureText(hint).width + 20);
+      const tw = Math.min(w - 44, ctx.measureText(hint).width + 20);
       const hy = h - 68;
       drawRoundRect(ctx, (w - tw) * 0.5, hy, tw, 20, 10);
       ctx.fillStyle = 'rgba(12, 16, 26, 0.8)';
@@ -821,14 +1406,32 @@ export class PachinkoOverlayController {
     });
     this.barEl.appendChild(dragBtn);
 
+    // Companion vs Manual instant toggle pill (mirrors Fishing companion/manual UX!)
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className =
+      this.persisted.playMode === 'companion'
+        ? 'pachinko-bar-btn pachinko-play-pill is-companion'
+        : 'pachinko-bar-btn pachinko-play-pill';
+    playBtn.textContent =
+      this.persisted.playMode === 'companion' ? t('pachinko.play_companion') : t('pachinko.play_manual');
+    playBtn.title = t('pachinko.play_mode_switch_tip');
+    playBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      playBtn.blur();
+      this.setPlayMode(this.persisted.playMode === 'companion' ? 'manual' : 'companion');
+    });
+    this.barEl.appendChild(playBtn);
+
     const boardSpec = PACHINKO_BOARDS.find((b) => b.id === this.persisted.boardId) ?? PACHINKO_BOARDS[0];
     const boardBtn = document.createElement('button');
     boardBtn.type = 'button';
     boardBtn.className = 'pachinko-bar-btn';
-    boardBtn.textContent = `${boardSpec.icon} ${t(boardSpec.nameKey)}`;
-    boardBtn.title = t('pachinko.switch_board');
+    boardBtn.textContent = `${boardSpec.icon} ${t(boardSpec.shortNameKey)}`;
+    boardBtn.title = `${t(boardSpec.nameKey)} · ${t('pachinko.switch_board')}`;
     boardBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      boardBtn.blur();
       const idx = PACHINKO_BOARDS.findIndex((b) => b.id === this.persisted.boardId);
       const next = PACHINKO_BOARDS[(idx + 1) % PACHINKO_BOARDS.length];
       this.setBoard(next.id);
@@ -843,6 +1446,7 @@ export class PachinkoOverlayController {
     themeBtn.title = `${t(themeSpec.unlockHintKey)} (${this.persisted.unlockedThemes.length}/${PACHINKO_THEMES.length})`;
     themeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      themeBtn.blur();
       const unlocked = this.persisted.unlockedThemes;
       const idx = unlocked.indexOf(this.persisted.themeId);
       const next = unlocked[(idx + 1) % unlocked.length] ?? 'skin_sync';
@@ -850,17 +1454,36 @@ export class PachinkoOverlayController {
     });
     this.barEl.appendChild(themeBtn);
 
-    const modeBtn = document.createElement('button');
-    modeBtn.type = 'button';
-    modeBtn.className = 'pachinko-bar-btn';
-    modeBtn.textContent = this.persisted.ruleMode === 'focus' ? '⌨️' : '☕';
-    modeBtn.title =
-      this.persisted.ruleMode === 'focus' ? t('pachinko.mode_focus') : t('pachinko.mode_casual');
-    modeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      this.setRuleMode(this.persisted.ruleMode === 'focus' ? 'casual' : 'focus');
-    });
-    this.barEl.appendChild(modeBtn);
+    if (this.persisted.starOrbitTier > 0) {
+      const orbitBtn = document.createElement('button');
+      orbitBtn.type = 'button';
+      orbitBtn.className = this.persisted.wearStarOrbit
+        ? 'pachinko-bar-btn pachinko-orbit-btn is-on'
+        : 'pachinko-bar-btn pachinko-orbit-btn';
+      orbitBtn.textContent = `🪐${this.persisted.starOrbitTier}`;
+      orbitBtn.title = t('pachinko.star_orbit_toggle_tip', { tier: String(this.persisted.starOrbitTier) });
+      orbitBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        orbitBtn.blur();
+        this.setWearStarOrbit(!this.persisted.wearStarOrbit);
+      });
+      this.barEl.appendChild(orbitBtn);
+    }
+
+    if (this.persisted.playMode === 'manual') {
+      const modeBtn = document.createElement('button');
+      modeBtn.type = 'button';
+      modeBtn.className = 'pachinko-bar-btn';
+      modeBtn.textContent = this.persisted.ruleMode === 'focus' ? '⌨️' : '☕';
+      modeBtn.title =
+        this.persisted.ruleMode === 'focus' ? t('pachinko.mode_focus') : t('pachinko.mode_casual');
+      modeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        modeBtn.blur();
+        this.setRuleMode(this.persisted.ruleMode === 'focus' ? 'casual' : 'focus');
+      });
+      this.barEl.appendChild(modeBtn);
+    }
 
     const restartBtn = document.createElement('button');
     restartBtn.type = 'button';
@@ -869,9 +1492,11 @@ export class PachinkoOverlayController {
     restartBtn.title = t('pachinko.restart_run');
     restartBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      restartBtn.blur();
       this.beginFreshRun();
       this.renderToolbar();
       this.emitSnapshot();
+      this.wakeLoop();
     });
     this.barEl.appendChild(restartBtn);
 
@@ -882,14 +1507,17 @@ export class PachinkoOverlayController {
     closeBtn.title = t('pachinko.close_title');
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeBtn.blur();
       this.callbacks.onExitRequested();
     });
     this.barEl.appendChild(closeBtn);
   }
 
   private syncModalUI(): void {
-    const key =
-      this.sim.phase === 'draft'
+    const suppressModal = this.persisted.playMode === 'companion';
+    const key = suppressModal
+      ? 'none'
+      : this.sim.phase === 'draft'
         ? `draft:${this.sim.draftOptions.map((o) => `${o.spec.id}${o.nextLevel}`).join(',')}`
         : this.sim.phase === 'round_over'
           ? `over:${this.sim.score}:${this.sim.marblesLeft}:${this.persisted.ruleMode}:${this.lastRunWasNewRecord ? 1 : 0}:${this.lastRunNewlyUnlockedThemes.join(',')}`
@@ -900,11 +1528,19 @@ export class PachinkoOverlayController {
     if (key === 'none') {
       this.modalEl.classList.add('hidden');
       this.modalEl.textContent = '';
+      if (this.lastModalOpen) {
+        this.lastModalOpen = false;
+        this.callbacks.onModalStateChange?.(false);
+      }
       return;
     }
 
     this.modalEl.textContent = '';
     this.modalEl.classList.remove('hidden');
+    if (!this.lastModalOpen) {
+      this.lastModalOpen = true;
+      this.callbacks.onModalStateChange?.(true);
+    }
 
     if (this.sim.phase === 'draft') {
       const title = document.createElement('div');
@@ -1045,6 +1681,7 @@ export class PachinkoOverlayController {
         this.beginFreshRun();
         this.renderToolbar();
         this.emitSnapshot();
+        this.wakeLoop();
       }
     });
     actions.appendChild(playBtn);
@@ -1070,15 +1707,16 @@ export class PachinkoOverlayController {
   }
 
   private readonly onPointerMove = (e: PointerEvent): void => {
-    if (!this.active) return;
+    if (!this.active || this.persisted.playMode !== 'manual') return;
     if (this.sim.phase === 'aiming') {
       const pt = this.getLocalPoint(e);
       this.sim.setAimTarget(pt.x, pt.y);
+      this.wakeLoop();
     }
   };
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    if (!this.active) return;
+    if (!this.active || this.persisted.playMode !== 'manual') return;
     if (e.button === 2) return;
     if (e.button === 1 || e.altKey) {
       e.preventDefault();
@@ -1092,11 +1730,16 @@ export class PachinkoOverlayController {
       this.sim.setAimTarget(pt.x, pt.y);
       e.preventDefault();
       e.stopPropagation();
+      this.wakeLoop();
     }
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
-    if (!this.active || e.button !== 0 || !this.pointerDownPos) return;
+    if (!this.active || this.persisted.playMode !== 'manual' || e.button !== 0) return;
+    if (!this.pointerDownPos) {
+      // macOS Accessory WKWebView fallback when first pointerdown is absorbed
+      if (e.target !== this.canvas || this.sim.phase !== 'aiming') return;
+    }
     const pt = this.getLocalPoint(e);
     this.pointerDownPos = null;
     if (this.sim.phase === 'aiming') {
@@ -1109,13 +1752,14 @@ export class PachinkoOverlayController {
 
   private readonly onContextMenu = (e: MouseEvent): void => {
     if (!this.active) return;
+    this.pointerDownPos = null;
     e.preventDefault();
     e.stopPropagation();
     this.callbacks.onContextMenuRequested?.(e.clientX, e.clientY);
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (!this.active) return;
+    if (!this.active || this.persisted.playMode !== 'manual') return;
     if (e.key === 'Escape') {
       e.preventDefault();
       this.callbacks.onExitRequested();
@@ -1123,9 +1767,11 @@ export class PachinkoOverlayController {
       if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
         e.preventDefault();
         this.sim.nudgeAim(0.08);
+        this.wakeLoop();
       } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
         e.preventDefault();
         this.sim.nudgeAim(-0.08);
+        this.wakeLoop();
       } else if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
         this.tryLaunch();
@@ -1139,6 +1785,7 @@ export class PachinkoOverlayController {
           this.syncModalUI();
           this.renderToolbar();
           this.emitSnapshot();
+          this.wakeLoop();
         }
       }
     } else if (this.sim.phase === 'round_over' && (e.key === ' ' || e.key === 'Enter')) {
@@ -1150,6 +1797,7 @@ export class PachinkoOverlayController {
         this.beginFreshRun();
         this.renderToolbar();
         this.emitSnapshot();
+        this.wakeLoop();
       }
     }
   };
@@ -1164,6 +1812,8 @@ export class PachinkoOverlayController {
 
   dispose(): void {
     this.stop();
+    this.lootPillEl?.remove();
+    this.lootPillEl = null;
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);

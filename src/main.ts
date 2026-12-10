@@ -55,6 +55,7 @@ import {
   type KnittingPersistedState,
 } from './knittingState';
 import {
+  MAX_CHARGED_GOLD_MARBLES,
   PACHINKO_CHANNEL_NAME,
   PACHINKO_STORAGE_KEY,
   applySilentTypingCharge,
@@ -62,12 +63,15 @@ import {
   ensureLuminousHex,
   loadPachinkoPersisted,
   normalizePachinkoPersisted,
+  resolvePaletteForTheme,
   savePachinkoPersisted,
   type PachinkoCharacterTheme,
   type PachinkoHeadwearTier,
   type PachinkoMenuCommand,
   type PachinkoPersistedState,
+  type PachinkoPetAction,
   type PachinkoSnapshot,
+  type PachinkoTreatFlavor,
 } from './pachinkoTypes';
 import type { PachinkoOverlayController } from './pachinkoOverlay';
 import type { AccessoryStage3D } from './wardrobeAccessories';
@@ -1391,6 +1395,8 @@ let pachinkoLoadingPromise: Promise<PachinkoOverlayController | null> | null = n
 let pachinkoIdleDisposeTimer: number | null = null;
 let pachinkoTypingSaveTimer: number | null = null;
 let pachinkoLastSyncedActive = false;
+let pachinkoLastOverlayCapture = false;
+let pachinkoCompanionUiHovered = false;
 const PACHINKO_IDLE_DISPOSE_MS = 8000;
 const pachinkoChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(PACHINKO_CHANNEL_NAME) : null;
@@ -1432,6 +1438,43 @@ function resolvePachinkoCharacterTheme(): PachinkoCharacterTheme {
   };
 }
 
+function syncStarOrbitToEngines(): void {
+  const tier = pachinkoPersisted.starOrbitTier;
+  // Hide worn Starlight Orbit only during Manual cannon aim so top cannon/chest/crown stay uncluttered;
+  // Companion mode & post-game desktop stay at 100% full luminous glory!
+  const hideForManualBoard = pachinkoSnapshot.active && pachinkoPersisted.playMode === 'manual';
+  const visible = tier > 0 && pachinkoPersisted.wearStarOrbit && !hideForManualBoard;
+  const ch = resolvePachinkoCharacterTheme();
+  const pal = resolvePaletteForTheme(pachinkoPersisted.themeId, ch);
+  const style = {
+    tier: (tier > 0 ? tier : 1) as 1 | 2 | 3 | 4,
+    primary: pal.primary,
+    secondary: pal.secondary,
+    glow: pal.glow,
+  };
+  engine?.setStarOrbitVisible(visible, style);
+  engine3d?.setStarOrbitVisible(visible, style);
+}
+
+function syncKeyBubblesForPachinko(): void {
+  const show = settings.showKeyBubbles && !pachinkoSnapshot.active;
+  if (engine) engine.showKeyBubbles = show;
+  if (engine3d) engine3d.showKeyBubbles = show;
+}
+
+function syncPachinkoOverlayCapture(force = false): void {
+  const want =
+    pachinkoSnapshot.active &&
+    (pachinkoPersisted.playMode === 'manual' ||
+      Boolean(pachinkoController?.isModalOpen()) ||
+      pachinkoCompanionUiHovered);
+  if (!force && want === pachinkoLastOverlayCapture) return;
+  pachinkoLastOverlayCapture = want;
+  if (isTauriRuntime) {
+    void invoke('set_overlay_capture', { active: want }).catch(() => {});
+  }
+}
+
 function broadcastPachinkoSnapshot(saveDisk = true): void {
   if (saveDisk) {
     savePachinkoPersisted(pachinkoPersisted);
@@ -1440,6 +1483,9 @@ function broadcastPachinkoSnapshot(saveDisk = true): void {
     pachinkoChannel?.postMessage({ type: 'state', snapshot: pachinkoSnapshot });
   } catch {
     // ignore closed channel
+  }
+  if (isTauriRuntime) {
+    void emit('kuro-pachinko-state', pachinkoSnapshot).catch(() => {});
   }
 }
 
@@ -1477,8 +1523,13 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
           pachinkoPersisted,
           {
             onSnapshotChange(nextSnap) {
+              const prevPlayMode = pachinkoPersisted.playMode;
               pachinkoPersisted = normalizePachinkoPersisted(nextSnap);
               pachinkoSnapshot = nextSnap;
+              if (prevPlayMode !== pachinkoPersisted.playMode) {
+                syncStarOrbitToEngines();
+                syncPachinkoOverlayCapture();
+              }
               broadcastPachinkoSnapshot(true);
             },
             onExitRequested() {
@@ -1492,17 +1543,71 @@ async function ensurePachinkoController(): Promise<PachinkoOverlayController | n
             },
             onTriggerPetReaction(kind) {
               if (privacyActive) return;
+              if (kind === 'boop') {
+                if (active3d && engine3d) engine3d.triggerBoopDemo();
+                else engine?.triggerBoopDemo();
+                syncPetInteractionToLive({ kind: 'emotion', emotion: 'boop' });
+                return;
+              }
               const ev: PetInteractionEvent =
-                kind === 'boop'
-                  ? { kind: 'emotion', emotion: 'happy' }
-                  : kind === 'curious'
-                    ? { kind: 'emotion', emotion: 'curious' }
-                    : { kind: 'emotion', emotion: 'happy' };
+                kind === 'curious'
+                  ? { kind: 'emotion', emotion: 'curious' }
+                  : { kind: 'emotion', emotion: 'happy' };
               const target = active3d && engine3d ? engine3d : engine;
               if (target) {
                 applyPetInteraction(target, Boolean(active3d && engine3d), ev);
               }
               syncPetInteractionToLive(ev);
+            },
+            onPetAction(action: PachinkoPetAction, opts) {
+              if (privacyActive) return;
+              if (active3d && engine3d) {
+                engine3d.triggerPachinkoReaction(action, opts);
+              } else {
+                engine?.triggerPachinkoReaction(action, opts);
+              }
+            },
+            onGazeTarget(nx, ny) {
+              if (privacyActive) return;
+              if (active3d && engine3d) engine3d.setExternalGaze(nx, ny);
+              else engine?.setExternalGaze(nx, ny);
+            },
+            onPlayModeChange(mode) {
+              pachinkoPersisted = { ...pachinkoPersisted, playMode: mode };
+              pachinkoSnapshot = { ...pachinkoSnapshot, playMode: mode };
+              pachinkoCompanionUiHovered = false;
+              syncStarOrbitToEngines();
+              syncPachinkoOverlayCapture(true);
+            },
+            onModalStateChange() {
+              syncPachinkoOverlayCapture();
+            },
+            onWearStarOrbitChange(wear) {
+              pachinkoPersisted = { ...pachinkoPersisted, wearStarOrbit: wear };
+              syncStarOrbitToEngines();
+            },
+            onGrantTreatReward(flavor: PachinkoTreatFlavor, luckyCasts: number) {
+              const prevCount = fishingSnapshot.treatBag[flavor] ?? 0;
+              fishingSnapshot.treatBag[flavor] = Math.min(999, prevCount + 1);
+              if (luckyCasts > 0) {
+                fishingSnapshot.luckyCastsLeft = Math.min(99, (fishingSnapshot.luckyCastsLeft ?? 0) + luckyCasts);
+              }
+              fishingController?.applySnapshotFromStore(fishingSnapshot);
+              syncFishingSnapshotToBackend(true);
+            },
+            onQuickFeedTreat(flavor: PachinkoTreatFlavor) {
+              if (isNonCatBreedId(settings.catBreed)) return;
+              stopPachinkoDesktop();
+              startTreatModeDesktop(flavor);
+            },
+            canFeedCatTreat() {
+              return !isNonCatBreedId(settings.catBreed);
+            },
+            getFpsCap() {
+              return settings.fpsCap ?? 60;
+            },
+            isGpuEco() {
+              return gpuEcoActive;
             },
             getCharacterTheme() {
               return resolvePachinkoCharacterTheme();
@@ -1551,14 +1656,18 @@ async function startPachinkoDesktop(): Promise<void> {
 
   const ctrl = await ensurePachinkoController();
   if (!ctrl) return;
+  if (isTauriRuntime) {
+    void getCurrentWindow().show().catch(() => {});
+  }
   ctrl.applyPersistedState(pachinkoPersisted);
   ctrl.start();
   pachinkoSnapshot = ctrl.getSnapshot();
   pachinkoLastSyncedActive = true;
+  pachinkoCompanionUiHovered = false;
   syncSantaHatBubbleUI();
-  if (isTauriRuntime) {
-    void invoke('set_overlay_capture', { active: true }).catch(() => {});
-  }
+  syncStarOrbitToEngines();
+  syncKeyBubblesForPachinko();
+  syncPachinkoOverlayCapture(true);
   broadcastPachinkoSnapshot(true);
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
 }
@@ -1570,10 +1679,15 @@ function stopPachinkoDesktop(): void {
   const wasActive = pachinkoSnapshot.active || pachinkoLastSyncedActive;
   pachinkoSnapshot = buildPachinkoSnapshot(pachinkoPersisted, { active: false });
   pachinkoLastSyncedActive = false;
-  if (wasActive && isTauriRuntime) {
-    void invoke('set_overlay_capture', { active: false }).catch(() => {});
+  pachinkoCompanionUiHovered = false;
+  engine?.setExternalGaze(null);
+  engine3d?.setExternalGaze(null);
+  if (wasActive) {
+    syncPachinkoOverlayCapture(true);
   }
   syncSantaHatBubbleUI();
+  syncStarOrbitToEngines();
+  syncKeyBubblesForPachinko();
   broadcastPachinkoSnapshot(true);
   schedulePendingPachinkoDispose();
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
@@ -1595,6 +1709,16 @@ function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
       ? pachinkoController.getSnapshot()
       : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
     broadcastPachinkoSnapshot(true);
+  } else if (cmd.action === 'set-play-mode') {
+    pachinkoPersisted = { ...pachinkoPersisted, playMode: cmd.mode };
+    pachinkoController?.setPlayMode(cmd.mode);
+    pachinkoSnapshot = pachinkoController
+      ? pachinkoController.getSnapshot()
+      : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+    pachinkoCompanionUiHovered = false;
+    syncStarOrbitToEngines();
+    syncPachinkoOverlayCapture(true);
+    broadcastPachinkoSnapshot(true);
   } else if (cmd.action === 'set-board') {
     pachinkoPersisted = { ...pachinkoPersisted, boardId: cmd.boardId };
     pachinkoController?.setBoard(cmd.boardId);
@@ -1609,6 +1733,17 @@ function handlePachinkoMenuCommand(cmd: PachinkoMenuCommand): void {
       pachinkoSnapshot = pachinkoController
         ? pachinkoController.getSnapshot()
         : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+      syncStarOrbitToEngines();
+      broadcastPachinkoSnapshot(true);
+    }
+  } else if (cmd.action === 'set-wear-star-orbit') {
+    if (pachinkoPersisted.starOrbitTier > 0) {
+      pachinkoPersisted = { ...pachinkoPersisted, wearStarOrbit: Boolean(cmd.wear) };
+      pachinkoController?.setWearStarOrbit(Boolean(cmd.wear));
+      pachinkoSnapshot = pachinkoController
+        ? pachinkoController.getSnapshot()
+        : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+      syncStarOrbitToEngines();
       broadcastPachinkoSnapshot(true);
     }
   }
@@ -1788,6 +1923,18 @@ function onDesktopTreatFinished(flavor?: string): void {
   fishingController?.applySnapshotFromStore(fishingSnapshot);
   fishingController?.onTreatFeedingFinished(true);
   syncFishingSnapshotToBackend(true);
+  // Cross-system synergy: feeding a treat also charges +1 Gold Marble for Starlight Pachinko!
+  if (pachinkoPersisted.chargedGoldMarbles < MAX_CHARGED_GOLD_MARBLES) {
+    pachinkoPersisted = {
+      ...pachinkoPersisted,
+      chargedGoldMarbles: Math.min(MAX_CHARGED_GOLD_MARBLES, pachinkoPersisted.chargedGoldMarbles + 1),
+    };
+    pachinkoController?.applyPersistedState(pachinkoPersisted);
+    pachinkoSnapshot = pachinkoController
+      ? pachinkoController.getSnapshot()
+      : buildPachinkoSnapshot(pachinkoPersisted, { active: pachinkoSnapshot.active });
+    broadcastPachinkoSnapshot(true);
+  }
 }
 
 function disposeFishingController(): void {
@@ -1967,6 +2114,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     }
     ctrl.applySnapshotFromStore(fishingSnapshot);
     engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  syncStarOrbitToEngines();
     engine3d.setExternalRenderHook((dt) => {
       ctrl.stepFrame(dt);
     });
@@ -2017,6 +2165,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   }
   ctrl2d.applySnapshotFromStore(fishingSnapshot);
   engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  syncStarOrbitToEngines();
   canvas.classList.add('fishing-mode');
   ctrl2d.start();
   if (testCatchId) {
@@ -3142,7 +3291,7 @@ function syncEngine3DState(): void {
       ? settings.collarColor
       : 'none';
 
-  engine3d.showKeyBubbles = settings.showKeyBubbles;
+  engine3d.showKeyBubbles = settings.showKeyBubbles && !pachinkoSnapshot.active;
   engine3d.setRenderStyle('3d');
   ensureWardrobeAssetsLoaded();
   if (activeCat && !engine3d.isHandoverActive()) {
@@ -3197,6 +3346,7 @@ function syncEngine3DState(): void {
   engine3d.setTailKeyConfig(tailMode, tailIds);
   engine3d.setPrivacyMode(privacyActive);
   engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  syncStarOrbitToEngines();
   engine3d.setEyeGazeMode(settings.eyeGazeMode === 'window' ? 'window' : 'screen');
   engine3d.setFpsCap(settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0);
   engine3d.setPeekEdge(currentPeekEdge);
@@ -3229,7 +3379,7 @@ function syncEngine2DState(): void {
   const fpsCapNum = settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0;
 
   engine.syncPrivacyLabel();
-  engine.showKeyBubbles = settings.showKeyBubbles;
+  engine.showKeyBubbles = settings.showKeyBubbles && !pachinkoSnapshot.active;
   engine.setCatAppearance(nextCatId, activeCat);
   ensureWardrobeAssetsLoaded();
   const plazaSprite2d = isNonCatBreedId(nextCatId) ? null : getActivePlazaSprite2D();
@@ -3274,6 +3424,7 @@ function syncEngine2DState(): void {
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setPrivacyMode(privacyActive);
   engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  syncStarOrbitToEngines();
   engine.setSantaHatVisible(isSantaHatActive());
   engine.setEyeGazeMode(eyeGazeMode);
   engine.setFpsCap(fpsCapNum);
@@ -3769,6 +3920,7 @@ function syncMenuUI(): void {
   fishingController?.refreshLocale?.();
   pachinkoController?.refreshLocale();
   pachinkoController?.refreshCharacterTheme();
+  syncStarOrbitToEngines();
 
   if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
     setHoverFadeState(false, true);
@@ -3997,7 +4149,7 @@ function syncMenuUI(): void {
 
   const fpsCapNum = settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0;
   if (engine) {
-    engine.showKeyBubbles = settings.showKeyBubbles;
+    engine.showKeyBubbles = settings.showKeyBubbles && !pachinkoSnapshot.active;
   }
   const nextCatId = activeCat?.id || 'black';
   const prevCatId = appliedCatId;
@@ -5281,6 +5433,7 @@ async function bootstrap(): Promise<void> {
       }
       // Only invalidate cached binary assets when a skin's importedAt changed or newly gained open-character assets
       pachinkoController?.refreshCharacterTheme();
+      syncStarOrbitToEngines();
       for (const s of wardrobeState.importedSkins || []) {
         const prevTs = wardrobeSkinTimestamps.get(s.id);
         const cached = wardrobeAssetsCache.get(s.id);
@@ -5339,7 +5492,12 @@ async function bootstrap(): Promise<void> {
   await listen<FishingMenuCommand>('kuro-fishing-cmd', (ev) => {
     handleFishingMenuCommand(ev.payload);
   });
+  await listen<PachinkoMenuCommand>('kuro-pachinko-cmd', (ev) => {
+    handlePachinkoMenuCommand(ev.payload);
+  });
   syncFishingSnapshotToBackend(true);
+  syncStarOrbitToEngines();
+  broadcastPachinkoSnapshot(false);
 
   window.addEventListener('mousemove', (e) => {
     if (!treatModeActive) return;
@@ -5578,11 +5736,46 @@ async function bootstrap(): Promise<void> {
           fishingSnapshot.active &&
           document.hasFocus() &&
           (p.vk === 27 || p.vk === 32 || p.vk === 38 || p.vk === 87);
-        if (!p.repeat && !isModifierVk(p.vk) && !isFocusedFishingControl) {
+        const isFocusedManualPachinkoControl =
+          pachinkoSnapshot.active &&
+          pachinkoPersisted.playMode === 'manual' &&
+          document.hasFocus() &&
+          (p.vk === 27 || p.vk === 32 || p.vk === 13 || p.vk === 37 || p.vk === 39 || p.vk === 49 || p.vk === 50 || p.vk === 51);
+        if (!p.repeat && !isModifierVk(p.vk) && !isFocusedFishingControl && !isFocusedManualPachinkoControl) {
           recordFocusFishingInput({ kind: 'key', vk: p.vk, repeat: p.repeat });
-          if (!pachinkoSnapshot.active) {
-            recordPachinkoTypingCharge(1);
+          recordPachinkoTypingCharge(1);
+          if (!privacyActive) {
+            const spec = resolveKeyByVk(p.vk, settings.keyboardLayout);
+            const kbDef = getKeyboardLayout(settings.keyboardLayout);
+            const rawNormX = spec
+              ? (spec.uStart + spec.uWidth * 0.5) / Math.max(1, kbDef.totalUnits)
+              : 0.5;
+            const keyNormX = settings.keyboardOrientation === 'cat' ? 1 - rawNormX : rawNormX;
+            const isEnterOrSpace = p.vk === 13 || p.vk === 32 || spec?.id === 'enter' || spec?.id === 'space';
+            const isTailKey = Boolean(
+              spec &&
+                settings.tailKeyMode !== 'off' &&
+                (settings.tailKeyMode === 'custom'
+                  ? (settings.tailKeyIds ?? DEFAULT_TAIL_KEY_IDS).indexOf(spec.id) >= 0
+                  : isEnterOrSpace),
+            );
+            const pulseAmt = isTailKey || isEnterOrSpace ? 0.95 : 0.48;
+            if (active3d && engine3d) engine3d.pulseStarOrbit(pulseAmt);
+            else engine?.pulseStarOrbit(pulseAmt);
+
+            if (pachinkoSnapshot.active && pachinkoController) {
+              pachinkoController.onGlobalKeyDown({
+                vk: p.vk,
+                keyNormX: Math.max(0.12, Math.min(0.88, keyNormX)),
+                isLeftHalf: keyNormX < 0.5,
+                isTailKey,
+                isEnterOrSpace,
+              });
+            }
           }
+        }
+        if (isFocusedManualPachinkoControl) {
+          break;
         }
         if (fishingSnapshot.active) {
           break;
@@ -6109,10 +6302,11 @@ async function bootstrap(): Promise<void> {
     const nextHoverFade = Boolean(c.hoverFade);
     const altChanged = nextAltOverride !== prevAltOverride;
     altOverride = nextAltOverride;
-    setHoverFadeState(nextHoverFade, nextAltOverride);
+    setHoverFadeState(pachinkoSnapshot.active ? false : nextHoverFade, nextAltOverride);
 
     let handledInside = false;
-    if (c.insideWindow && !nextHoverFade) {
+    let nextCompanionUiHover = false;
+    if (c.insideWindow && (!nextHoverFade || pachinkoSnapshot.active)) {
       const target = active3d && engine3d ? canvas3d : canvas;
       const rect = target.getBoundingClientRect();
       if (rect.width >= 4 && rect.height >= 4) {
@@ -6121,6 +6315,21 @@ async function bootstrap(): Promise<void> {
         const cy = rect.top + c.relY * rect.height;
         lastPointerClientX = cx;
         lastPointerClientY = cy;
+        if (
+          pachinkoSnapshot.active &&
+          pachinkoPersisted.playMode === 'companion' &&
+          (!settings.clickThroughLocked || nextAltOverride)
+        ) {
+          const hitEl = (el: HTMLElement | null): boolean => {
+            if (!el || el.classList.contains('hidden')) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && cx >= r.left - 4 && cx <= r.right + 4 && cy >= r.top - 4 && cy <= r.bottom + 4;
+          };
+          nextCompanionUiHover =
+            hitEl(pachinkoTopBarEl) ||
+            hitEl(pachinkoModalEl) ||
+            hitEl(pachinkoController?.getLootPillElement() ?? null);
+        }
         if (treatModeActive && performance.now() - lastTreatDomMoveAt > 60) {
           lastTreatClientX = cx;
           lastTreatClientY = cy;
@@ -6146,6 +6355,10 @@ async function bootstrap(): Promise<void> {
       lastPointerClientY = -1;
       syncKeyboardHoverCursor(false);
       engine3d?.onNameTagPointerMove(-9999, -9999);
+    }
+    if (nextCompanionUiHover !== pachinkoCompanionUiHovered) {
+      pachinkoCompanionUiHovered = nextCompanionUiHover;
+      syncPachinkoOverlayCapture();
     }
 
     // In default 'screen' eye-gaze mode, `kuro-input` mouseMove already drives global eye gaze
@@ -6320,7 +6533,7 @@ async function bootstrap(): Promise<void> {
       setAllPeekEdge('none');
       scheduleAgentBubbleLayout();
     }
-    const isFishingDrag = fishingSnapshot.active || cafeModeActive;
+    const isFishingDrag = fishingSnapshot.active || cafeModeActive || pachinkoSnapshot.active;
     if (!isFishingDrag) {
       if (active3d && engine3d) engine3d.setDragging(true);
       else engine?.setDragging(true);
@@ -6375,7 +6588,7 @@ async function bootstrap(): Promise<void> {
       if (usedFallbackDrag) {
         void invoke('set_dragging', { dragging: false });
       }
-      if (isFishingDrag || fishingSnapshot.active || cafeModeActive) {
+      if (isFishingDrag || fishingSnapshot.active || cafeModeActive || pachinkoSnapshot.active) {
         setAllPeekEdge('none');
         scheduleAgentBubbleLayout();
         void invoke('save_window_pos').catch(() => {});

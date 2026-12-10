@@ -4017,6 +4017,23 @@ fn get_knitting_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
 }
 
 #[tauri::command]
+async fn pachinko_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let action = cmd.get("action").and_then(|v| v.as_str());
+        if matches!(action, Some("start" | "toggle")) {
+            close_context_menu_inner(&app);
+            if !state.paused_guard.load(Ordering::Relaxed) {
+                set_pet_visible(&app, true);
+            }
+            handover_stage::cancel(&app);
+        }
+        let _ = app.emit("kuro-pachinko-cmd", cmd);
+    })
+    .await;
+}
+
+#[tauri::command]
 async fn fishing_command_from_menu(app: AppHandle, cmd: serde_json::Value) {
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -4990,7 +5007,7 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
-    if state.fishing_active.load(Ordering::Relaxed) {
+    if state.fishing_active.load(Ordering::Relaxed) || state.overlay_capture.load(Ordering::Relaxed) {
         if let Ok(mut guard) = state.peek_edge.lock() {
             *guard = "none".to_string();
         }
@@ -11502,6 +11519,7 @@ pub fn run() {
             sync_knitting_state,
             get_knitting_state,
             fishing_command_from_menu,
+            pachinko_command_from_menu,
             record_treat_fed,
             preview_scale,
             preview_opacity,

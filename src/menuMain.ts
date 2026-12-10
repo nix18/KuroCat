@@ -15,6 +15,7 @@ import {
 } from './menuInlineWardrobe';
 import {
   clearSkillWorkflowActive,
+  closeInlineSkillDrawer,
   initInlineSkills,
   isSkillTextInputFocused,
   notifyInlineSkillsCafeState,
@@ -512,7 +513,12 @@ function syncSantaHatUI(): void {
     setToggleSwitch('sw-wear-santa-hat', Boolean(unlocked && knittingState.wearSantaHat));
   }
   if (isNaiwa) {
-    document.getElementById('style-card')?.classList.toggle('hidden', !fishingState.crownUnlocked && !unlocked);
+    document
+      .getElementById('style-card')
+      ?.classList.toggle(
+        'hidden',
+        !fishingState.crownUnlocked && !unlocked && pachinkoState.starOrbitTier <= 0,
+      );
   }
 }
 const goldRodFishingRowEl = document.getElementById('gold-rod-fishing-row') as HTMLDivElement | null;
@@ -560,9 +566,14 @@ const btnTileTreatEl = document.getElementById('btn-tile-treat') as HTMLButtonEl
 const tileTreatSubEl = document.getElementById('tile-treat-sub') as HTMLSpanElement | null;
 const tileModePachinkoEl = document.getElementById('tile-mode-pachinko') as HTMLDivElement | null;
 const btnTilePachinkoEl = document.getElementById('btn-tile-pachinko') as HTMLButtonElement | null;
+const tilePachinkoTitleEl = document.getElementById('tile-pachinko-title') as HTMLSpanElement | null;
 const tilePachinkoSubEl = document.getElementById('tile-pachinko-sub') as HTMLSpanElement | null;
 const pachinkoStatsBadgeEl = document.getElementById('pachinko-stats-badge') as HTMLSpanElement | null;
 const pachinkoCardMetaEl = document.getElementById('pachinko-card-meta') as HTMLDivElement | null;
+const starOrbitRowEl = document.getElementById('star-orbit-row') as HTMLDivElement | null;
+const starOrbitTierBadgeEl = document.getElementById('star-orbit-tier-badge') as HTMLSpanElement | null;
+const pachinkoOrbitRowEl = document.getElementById('pachinko-orbit-row') as HTMLDivElement | null;
+const pachinkoRuleRowEl = document.getElementById('pachinko-rule-row') as HTMLDivElement | null;
 
 const CAFE_ACTIVE_STORAGE_KEY = 'kurocat_cafe_active_v1';
 let cafeActive = (() => {
@@ -579,13 +590,20 @@ const pachinkoChannel: BroadcastChannel | null =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(PACHINKO_CHANNEL_NAME) : null;
 
 function sendPachinkoCommand(cmd: PachinkoMenuCommand): void {
+  if (inTauriMode) {
+    void invoke('pachinko_command_from_menu', { cmd }).catch(() => {
+      try {
+        pachinkoChannel?.postMessage({ type: 'command', cmd });
+      } catch {
+        // ignore
+      }
+    });
+    return;
+  }
   try {
     pachinkoChannel?.postMessage({ type: 'command', cmd });
   } catch {
     // ignore closed channel
-  }
-  if (cmd.action === 'toggle' || cmd.action === 'start') {
-    void invoke('close_context_menu').catch(() => {});
   }
 }
 
@@ -596,20 +614,59 @@ function syncPachinkoUI(): void {
   if (btnTilePachinkoEl) {
     btnTilePachinkoEl.setAttribute('aria-pressed', pachinkoState.active ? 'true' : 'false');
   }
+  if (tilePachinkoTitleEl) {
+    tilePachinkoTitleEl.textContent = pachinkoState.active
+      ? t('menu.tile_pachinko_active')
+      : t('menu.tile_pachinko_title');
+  }
   if (tilePachinkoSubEl) {
+    const modeShort =
+      pachinkoState.playMode === 'companion' ? t('pachinko.play_companion') : t('pachinko.play_manual');
     tilePachinkoSubEl.textContent = pachinkoState.active
-      ? t('pachinko.tile_sub_active', { score: String(pachinkoState.currentScore) })
+      ? `${modeShort} · ${t('pachinko.tile_sub_active', { score: String(pachinkoState.currentScore) })}`
       : t('pachinko.tile_sub_idle', {
           best: String(pachinkoState.highScore),
           gold: String(pachinkoState.chargedGoldMarbles),
         });
   }
   if (pachinkoStatsBadgeEl) {
-    pachinkoStatsBadgeEl.textContent = `★ ${pachinkoState.highScore}`;
+    pachinkoStatsBadgeEl.textContent =
+      pachinkoState.starOrbitTier > 0
+        ? `★ ${pachinkoState.highScore} · 🪐${pachinkoState.starOrbitTier}`
+        : `★ ${pachinkoState.highScore}`;
   }
   if (tabFishingLiveDotEl) {
     tabFishingLiveDotEl.classList.toggle('hidden', !fishingState.active && !cafeActive && !pachinkoState.active);
   }
+  const hasOrbit = pachinkoState.starOrbitTier > 0;
+  const wearOrbit = Boolean(hasOrbit && pachinkoState.wearStarOrbit);
+  if (starOrbitRowEl) {
+    starOrbitRowEl.classList.toggle('hidden', !hasOrbit);
+  }
+  if (starOrbitTierBadgeEl && hasOrbit) {
+    starOrbitTierBadgeEl.textContent = `Lv.${pachinkoState.starOrbitTier}`;
+  }
+  if (pachinkoOrbitRowEl) {
+    pachinkoOrbitRowEl.classList.toggle('hidden', !hasOrbit);
+  }
+  if (pachinkoRuleRowEl) {
+    // Casual/Focus ball-budget rule applies only to Manual aiming; hide in Companion mode so 298px drawer stays compact
+    pachinkoRuleRowEl.classList.toggle('hidden', pachinkoState.playMode === 'companion');
+  }
+  if (settings.catBreed === 'naiwa') {
+    document
+      .getElementById('style-card')
+      ?.classList.toggle(
+        'hidden',
+        !fishingState.crownUnlocked && !knittingState.santaHatUnlocked && !hasOrbit,
+      );
+  }
+  setToggleSwitch('sw-wear-star-orbit', wearOrbit);
+  setToggleSwitch('sw-pachinko-wear-star-orbit', wearOrbit);
+
+  document.querySelectorAll<HTMLButtonElement>('[data-pachinkoplay]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.pachinkoplay === pachinkoState.playMode);
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-pachinkorule]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.pachinkorule === pachinkoState.ruleMode);
   });
@@ -634,13 +691,18 @@ function syncPachinkoUI(): void {
     }
   });
   if (pachinkoCardMetaEl) {
-    pachinkoCardMetaEl.textContent = t('pachinko.card_meta', {
+    const baseMeta = t('pachinko.card_meta', {
       combo: String(pachinkoState.bestCombo),
       relics: String(pachinkoState.discoveredRelics.length),
       relicTotal: String(PACHINKO_RELICS.length),
       themes: String(pachinkoState.unlockedThemes.length),
       themeTotal: String(PACHINKO_THEMES.length),
     });
+    const orbitGoal =
+      pachinkoState.starOrbitTier === 0
+        ? ` · 🪐 Lv.1 (${Math.min(800, pachinkoState.totalScore)}/800)`
+        : '';
+    pachinkoCardMetaEl.textContent = `${baseMeta}${orbitGoal}`;
   }
 }
 
@@ -1229,7 +1291,10 @@ function syncFishingUI(): void {
   if (settings.catBreed === 'naiwa') {
     document
       .getElementById('style-card')
-      ?.classList.toggle('hidden', !showCrownRow && !knittingState.santaHatUnlocked);
+      ?.classList.toggle(
+        'hidden',
+        !showCrownRow && !knittingState.santaHatUnlocked && pachinkoState.starOrbitTier <= 0,
+      );
   }
   syncSantaHatUI();
   if (crownLockBadgeEl) {
@@ -1434,6 +1499,7 @@ function syncInteractCollapseUI(): void {
     }
     if (fishingState.crownUnlocked && fishingState.wearCrown) extras.push('👑');
     if (knittingState.santaHatUnlocked && knittingState.wearSantaHat) extras.push('🎅');
+    if (pachinkoState.starOrbitTier > 0 && pachinkoState.wearStarOrbit) extras.push('🪐');
     styleSummaryPillEl.textContent = extras.join(' ');
     styleSummaryPillEl.classList.toggle('hidden', !interactCollapsed.style || extras.length === 0);
   }
@@ -1516,6 +1582,9 @@ function syncInteractCollapseUI(): void {
       'is-drawer-open',
       !isNonCatBreedId(settings.catBreed) && !interactCollapsed.treat,
     );
+  }
+  if (tileModePachinkoEl) {
+    tileModePachinkoEl.classList.toggle('is-drawer-open', !interactCollapsed.pachinko);
   }
 }
 
@@ -1839,10 +1908,13 @@ function syncUI(): void {
   document.getElementById('render-mode-row')?.classList.toggle('hidden', isNonCat || isWin7UlwMode);
   document.getElementById('render-mode-divider')?.classList.toggle('hidden', isNonCat || isWin7UlwMode);
   document.getElementById('treat-card')?.classList.toggle('hidden', isNonCat);
-  // Naiwa wears 3D hats/glasses in Plaza Accessories + unlocked Golden Crown / Knitted Santa Hat in style-card
+  // Naiwa wears 3D hats/glasses in Plaza Accessories + unlocked Golden Crown / Knitted Santa Hat / Starlight Orbit in style-card
   document
     .getElementById('style-card')
-    ?.classList.toggle('hidden', isNaiwa && !fishingState.crownUnlocked && !knittingState.santaHatUnlocked);
+    ?.classList.toggle(
+      'hidden',
+      isNaiwa && !fishingState.crownUnlocked && !knittingState.santaHatUnlocked && pachinkoState.starOrbitTier <= 0,
+    );
   const collarRowEl = document.getElementById('collar-row');
   if (collarRowEl) {
     collarRowEl.classList.toggle('hidden', isNonCat);
@@ -2162,11 +2234,12 @@ async function bootstrap(): Promise<void> {
         }
         const nextCollapsed = !interactCollapsed[section];
         interactCollapsed[section] = nextCollapsed;
-        // Keep Fishing & Treat inline drawers mutually exclusive so Interact tab stays clean
-        if (!nextCollapsed && section === 'fishing') {
-          interactCollapsed.treat = true;
-        } else if (!nextCollapsed && section === 'treat') {
-          interactCollapsed.fishing = true;
+        // Keep Fishing / Treat / Pachinko & Skills inline drawers mutually exclusive so Interact tab stays compact
+        if (!nextCollapsed && (section === 'fishing' || section === 'treat' || section === 'pachinko')) {
+          if (section !== 'fishing') interactCollapsed.fishing = true;
+          if (section !== 'treat') interactCollapsed.treat = true;
+          if (section !== 'pachinko') interactCollapsed.pachinko = true;
+          closeInlineSkillDrawer();
         }
         saveInteractCollapsed(interactCollapsed);
         syncInteractCollapseUI();
@@ -2175,7 +2248,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const target = (e.target as HTMLElement).closest<HTMLElement>(
-      '[data-action], [data-emotion], [data-treatflavor], [data-fishrule], [data-fishreel], [data-fishplay], [data-pachinkorule], [data-pachinkoboard], [data-pachinkotheme], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
+      '[data-action], [data-emotion], [data-treatflavor], [data-fishrule], [data-fishreel], [data-fishplay], [data-pachinkoplay], [data-pachinkorule], [data-pachinkoboard], [data-pachinkotheme], [data-breed], [data-rendermode], [data-collar], [data-tagmat], [data-headphonemode], [data-tabletmode], [data-gamepadmode], [data-eyegazemode], [data-hoverfade], [data-kblayout], [data-kborient], [data-pointer], [data-finish], [data-tailmode], [data-fpscap], [data-livechroma]',
     );
     if (!target) return;
 
@@ -2202,6 +2275,14 @@ async function bootstrap(): Promise<void> {
         fishingState.playMode = fishPlayAttr;
         syncFishingUI();
         void sendFishingCommand({ action: 'set-play-mode', mode: fishPlayAttr });
+        return;
+      }
+
+      const pPlayAttr = target.dataset.pachinkoplay;
+      if (pPlayAttr === 'companion' || pPlayAttr === 'manual') {
+        pachinkoState.playMode = pPlayAttr;
+        syncPachinkoUI();
+        sendPachinkoCommand({ action: 'set-play-mode', mode: pPlayAttr });
         return;
       }
 
@@ -2578,6 +2659,15 @@ async function bootstrap(): Promise<void> {
             broadcastKnittingState(knittingState);
             syncFishingUI();
             syncInteractCollapseUI();
+          }
+          break;
+        case 'toggle-wear-star-orbit':
+          if (pachinkoState.starOrbitTier > 0) {
+            const nextWear = !pachinkoState.wearStarOrbit;
+            pachinkoState.wearStarOrbit = nextWear;
+            syncPachinkoUI();
+            syncInteractCollapseUI();
+            sendPachinkoCommand({ action: 'set-wear-star-orbit', wear: nextWear });
           }
           break;
         case 'toggle-gold-rod':
@@ -3121,6 +3211,15 @@ async function bootstrap(): Promise<void> {
         void sendFishingCommand({ action: 'cafe-stop' });
       }
     },
+    onDrawerOpened: () => {
+      if (!interactCollapsed.fishing || !interactCollapsed.treat || !interactCollapsed.pachinko) {
+        interactCollapsed.fishing = true;
+        interactCollapsed.treat = true;
+        interactCollapsed.pachinko = true;
+        saveInteractCollapsed(interactCollapsed);
+        syncInteractCollapseUI();
+      }
+    },
   });
   await setActiveLocaleAsync(settings.language, resolvedBackendLocale);
   onLocaleLoaded(() => {
@@ -3441,6 +3540,14 @@ async function bootstrap(): Promise<void> {
     syncFishingUI();
   });
 
+  await listen<PachinkoSnapshot>('kuro-pachinko-state', (ev) => {
+    if (ev.payload) {
+      pachinkoState = ev.payload;
+      syncPachinkoUI();
+      syncInteractCollapseUI();
+    }
+  });
+
   await listen<{ active?: boolean; todayCups?: number }>('kuro-cafe-state', (ev) => {
     cafeActive = Boolean(ev.payload?.active);
     if (typeof ev.payload?.todayCups === 'number') {
@@ -3508,6 +3615,18 @@ async function bootstrap(): Promise<void> {
       ]);
       settings = latestSettings;
       knittingState = loadKnittingPersisted();
+      pachinkoState = buildPachinkoSnapshot(loadPachinkoPersisted(), {
+        active: pachinkoState.active,
+        currentScore: pachinkoState.currentScore,
+        currentCombo: pachinkoState.currentCombo,
+        marblesLeft: pachinkoState.marblesLeft,
+        feverActive: pachinkoState.feverActive,
+      });
+      try {
+        pachinkoChannel?.postMessage({ type: 'request-state' });
+      } catch {
+        // ignore
+      }
       if (latestWardrobe) {
         setInlineWardrobeState(latestWardrobe);
       }

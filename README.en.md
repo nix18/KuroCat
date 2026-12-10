@@ -2,8 +2,8 @@
   <img src="docs/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
   <h1>KuroCat — Multi-Character Derivative Edition</h1>
   <p>
-    <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.2.2</code>)</strong><br />
-    <sub>Rust + Tauri v2 · Official 3D/2D Cats + Naiwa 3D + 13 HD Chibi Companions (Sailboat Fishing &amp; Skins Plaza Ready) · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
+    <strong>Cross-platform transparent desktop typing pet &amp; AI coding companion forked from <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a> (synced to upstream <code>v5.2.3</code>)</strong><br />
+    <sub>Rust + Tauri v2 · Official 3D/2D Cats + Naiwa 3D + 13 HD Chibi Companions + Open Skills Plaza &amp; Starlight Typing Pinball 2.0 · Windows / macOS / Linux / Kylin V10 · Built-in MCP</sub>
   </p>
 
   <p>
@@ -18,13 +18,15 @@
     <a href="https://github.com/nix18/KuroCat/releases/latest"><img src="https://img.shields.io/github/v/release/nix18/KuroCat?style=flat-square&color=38bdf8" alt="Latest Release" /></a>
     <a href="https://github.com/nix18/KuroCat/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/nix18/KuroCat/release.yml?style=flat-square&label=Cross-Platform%20CI" alt="CI Status" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/nix18/KuroCat?style=flat-square&color=22c55e" alt="MIT License" /></a>
+    <a href="https://kurocat.org/skills/"><img src="https://img.shields.io/badge/Skills%20Plaza-kurocat.org%2Fskills-d4f044?style=flat-square&labelColor=18181b" alt="KuroCat Skills Plaza" /></a>
+    <a href="https://kurocat.org/skins/"><img src="https://img.shields.io/badge/Skins%20Plaza-kurocat.org%2Fskins-d4f044?style=flat-square&labelColor=18181b" alt="KuroCat Skins Plaza" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Kylin%20V10-818cf8?style=flat-square" alt="Cross Platform" />
   </p>
 </div>
 
 ## 🎬 Live Showcase
 
-Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 unified HD Chibi big-head companions (`896×1112` RGBA)** featuring Live2D eye gaze tracking and signature animated "third-hand" tails — **4× AI HD BigFish, Rosewatch (blue-gold lace bow streamer tail), Mad Hatter & Classic Nailong**, plus **9 brand-new AI Gijinka companions: Doubao, GPT White Dragon, Gemini Star Idol (pink/gold heterochromia), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch**:
+Includes all upstream `v5.2.3` **Open Skills Plaza (3D Cat Café &amp; Daily Typing Stats), 3D/2D cats &amp; parametric MCP custom cats**, plus **13 unified HD Chibi big-head companions (`896×1112` RGBA)** featuring Live2D eye gaze tracking and signature animated "third-hand" tails — **4× AI HD BigFish, Rosewatch (blue-gold lace bow streamer tail), Mad Hatter &amp; Classic Nailong**, plus **9 brand-new AI Gijinka companions: Doubao, GPT White Dragon, Gemini Star Idol (pink/gold heterochromia), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch**:
 
 <table>
   <tr>
@@ -67,9 +69,19 @@ Includes all upstream **3D/2D cats & parametric MCP custom cats**, plus **13 uni
 </table>
 
 <div align="center">
-  <img src="docs/pachinko-demo.webp" alt="Starlight Pachinko Workshop live transparent showcase on 2D HD Chibi Rosewatch and 3D Black Cat" width="660" />
+  <img src="docs/pachinko-demo.webp" alt="Starlight Typing Pinball 2.0 live transparent showcase on 2D HD Chibi Rosewatch (Companion typing mode + wearable Starlight Orbit) and 3D Black Cat (Manual aim + Crown & Starlight Orbit)" width="660" />
   <br />
-  <strong>🔮 New "Starlight Pachinko Workshop" Easter Egg: 4 Unique Boards · 8 Roguelite Relics · 1-Bounce Aim Preview · Typing-Charged Gold Marbles · 100% Skins Plaza 2D/3D Compatible (True 0-FPS Idle)</strong>
+  <strong>🔮 Upgraded "Starlight Typing Pinball 2.0": ✨ Click-Through Typing Companion Mode (Keycap Launch · Paw Flippers · Enter/Space Third-Hand Tail-Whip ×2 · Typing Flow FEVER) + 🎯 Manual Aim · Live Eye Tracking &amp; Head-Bonk Boop · Crystal Chest Shared Fishing Treats · Permanent Wearable 🪐 Starlight Orbit Lv.1–4 (True 0-FPS Idle)</strong>
+</div>
+
+<br />
+
+<div align="center">
+  <a href="https://kurocat.org/skills/" target="_blank" rel="noopener">
+    <img src="docs/skills-demo.webp" alt="Synced upstream v5.2.3 Open Skills Plaza: 3D Cat Cafe and Daily Typing Stats" width="660" />
+  </a>
+  <br />
+  <strong>🧩 Synced Upstream v5.2.3 Open Skills Plaza: One-Click Install ☕ 3D Cat Café (<code>KCS-CAT-CAFE</code>) &amp; 📊 Daily Typing Stats (<code>KCS-DAILY-STATS</code>) in Zero-Network Sandbox</strong>
 </div>
 
 <br />
@@ -104,9 +116,13 @@ Grab prebuilt packages from [**GitHub Releases**](https://github.com/nix18/KuroC
 
 ## ✨ Derivative Highlights
 
-Built on top of upstream KuroCat `v5.2.2` (Sailboat Fishing & 1% Golden Crown, Skins & Accessories Plaza native Open Characters, 3D Naiwa frog, Santa Hat knitting, AI Thinking pose & usage bubble, password privacy guard, OBS transparent & Live Chroma capture, and Debian 10 / UOS 20 / Kylin V10 / LoongArch64 builds):
+Built on top of upstream KuroCat `v5.2.3` (Open Skills Plaza with 3D Cat Café &amp; Daily Typing Stats, zero-detachment Skins Plaza 2D/3D/GLB rigs, Xbox/BigFish gamepad polish, Wayland input auth &amp; 9-locale MCP bubbles, Sailboat Fishing &amp; 1% Golden Crown, 3D Naiwa frog, Santa Hat knitting, AI Thinking pose &amp; usage bubble, password privacy guard, OBS transparent &amp; Live Chroma capture, and Debian 10 / UOS 20 / Kylin V10 / LoongArch64 builds):
 
-- **🔮 Starlight Pachinko Workshop (100% Skins Plaza Compatible Mini-Game)**: Launch from *Menu → Interact → Starlight Pachinko* right inside the `420×440` transparent desktop pet window. Flank peg archways keep the character's face and keyboard completely unobstructed while a luminous floating crown halo turns your pet into a **Head-Bonk Crit Bumper** (with automatic elevation for 3D cats, tall hats, headphones, and all Skins Plaza 2D/3D characters). Features **1-bounce trajectory prediction**, **All-Gold Aurora Clear fireworks**, **4 mechanically distinct boards** (Star Arch, Twin-Star Linked Orbit, Cascade Wave, Crown Vault `×2` Gate), **8 roguelite relics** (Chain Bolt, Twin Split, Midas Pegs, Star Magnet, Hyper Halo, Combo Surge, Portal Loop, Prism Echo), **6 unlockable themes** (including live **Skin-Sync** with HSL luminous color protection), C-major pentatonic Web Audio synth, silent typing-charged Gold Marbles, locked 60 FPS gameplay, and true **0-FPS** shutdown when closed.
+- **🔮 Starlight Typing Pinball 2.0 (Typing-Linked Companion + Rich Character Interaction + Permanent Rewards)**: Launch from *Menu → Interact → Starlight Pachinko* and seamlessly toggle **✨ Auto Companion Mode (click-through by default, zero workflow interruption)** and **🎯 Manual Aim Mode**:
+  - **Real-Time Typing Linkage**: Global OS keystrokes spawn keycap ripples, swing **Left/Right Paw Star-Flippers**, auto-launch a Starball off the pressed keycap every 12 keys, fire the signature **Third-Hand Tail-Whip Super-Shot (`×2`)** on Enter/Space/Tail-Key, and ignite **Typing Flow FEVER `×2`** at sustained ≥5 CPS;
+  - **Deep Character Reactions**: All 2D/3D/HD Chibi/Skins Plaza companions live-track flying marbles with their eyes &amp; head, react with genuine **Head-Bonk `boop`** animations on crown-halo crits, dance during Fever/combos, and pout on misses — while keeping faces and keyboard 100% clear;
+  - **Cross-Mode Permanent Rewards &amp; Fishing Synergy**: Unlock the wearable **🪐 Starlight Orbit (Lv.1–Lv.4)** that persists orbiting your pet outside Pachinko, sparkles on daily typing, and stacks cleanly with Golden Crown / Santa Hat / Skins Plaza headwear (2D feathered Back+Front sandwich, 3D depth-occluded self-lit rings, native `procedural_3d`/`glb_3d` mounts). Shattering the gliding **Starlight Crystal Chest** pops a non-blocking quick-feed pill and drops shared **Fishing Cat Treats (`treatBag`) + Lucky Casts**, while feeding a treat in Fishing charges `+1` Gold Marble in Pachinko;
+  - Includes 4 unique boards, 8 roguelite relics, 6 unlockable themes (with HSL-protected **Skin-Sync**), C-major pentatonic Web Audio synth, locked 60 FPS gameplay, and true **0-FPS** sleep after 1.5s stillness or close.
 - **⛵ Sailboat Fishing & Skins Wardrobe for All 13 HD Chibis**: Every illustrated chibi companion (`dafeiyu`, `rosewatch`, `nailong`, `nailong_classic`, and all 9 AI gijinka characters) natively joins 2D Sailboat Fishing with per-character sunhat/Golden Crown anchors, Live2D bobber gaze, custom sleeves gripping the cork rod & spinning reel, signature tail wagging along the boat deck, and HD Wardrobe thumbnails.
 - **🎨 13 Unified HD Chibi Companions (Precision Eye-Region Polish)**: 4× AI super-resolved BigFish (`896×1112`), Rosewatch, Mad Hatter & Classic Nailong, plus **Doubao, GPT White Dragon, Gemini Star Idol (live crimson-pink / golden-amber heterochromia eye gaze), Gugugaga, Grok Gothic, Qwen Azure Silk, Kimi Moon Maid, GLM Fox Maid, and MiniMax Conch** all run on the unified lightweight native 2D big-head chibi engine with asymmetric eye sockets, 2× HiDPI bangs compositing, AI Thinking chin-rest pose, 3-limb mouse+keyboard+tail concurrency, privacy eye-cover, and edge peeking.
 - **🐾 12 Signature Procedural "Third Hand" Tails**: BigFish whale tail, Rosewatch's new **royal-blue & antique-gold scalloped lace bow ribbon streamer**, Nailong bouncy dino tail, Doubao crimson knit scarf fringe streamer, GPT pearl-white scaled dragon tail, Gemini lavender-pink starry cat tail, Gugugaga chubby penguin tail, Grok obsidian-gold-crimson gothic demon arrow tail, Qwen azure silk tassel streamer, Kimi starry crescent moon prism ribbon, GLM jet-black snow-tipped fluffy fox tail, and MiniMax coral-pearl conch ribbon.

@@ -397,6 +397,23 @@
                   <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
                 </button>
               </div>
+              <div class="setting-row crown-setting-row hidden" id="star-orbit-row">
+                <span class="setting-label crown-label">
+                  <span id="star-orbit-label" data-i18n="menu.star_orbit_label">🪐 星轨光环</span>
+                  <span class="crown-lock-badge" id="star-orbit-tier-badge">Lv.1</span>
+                </span>
+                <button
+                  class="inline-switch-btn"
+                  data-action="toggle-wear-star-orbit"
+                  id="sw-wear-star-orbit"
+                  type="button"
+                  role="switch"
+                  aria-checked="false"
+                  aria-label="Starlight Orbit Aura"
+                >
+                  <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                </button>
+              </div>
             </div>
           </section>
 
@@ -582,87 +599,6 @@
               </button>
             </div>
 
-            <div class="interact-mode-tile interact-mode-tile-wide" id="tile-mode-pachinko">
-              <button
-                class="interact-tile-main"
-                id="btn-tile-pachinko"
-                data-action="toggle-pachinko"
-                type="button"
-                aria-pressed="false"
-              >
-                <span class="interact-tile-icon" aria-hidden="true">🔮</span>
-                <span class="interact-tile-text">
-                  <span class="interact-tile-title" id="tile-pachinko-title" data-i18n="menu.tile_pachinko_title">星轨弹珠工坊</span>
-                  <span class="interact-tile-sub" id="tile-pachinko-sub">最高 0 · 金珠 ×1</span>
-                </span>
-              </button>
-              <button
-                class="interact-tile-gear"
-                data-collapse-toggle="pachinko"
-                type="button"
-                aria-expanded="false"
-                data-i18n-title="menu.tile_settings_title"
-                title="展开详细设置"
-                aria-label="Pachinko options"
-              >
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M6 9l6 6 6-6"></path>
-                </svg>
-              </button>
-            </div>
-
-            <!-- Drawer 0: Starlight Pachinko Details (Hidden when collapsed; opens directly below tiles) -->
-            <section class="menu-card collapsible-section interact-inline-drawer is-collapsed" id="pachinko-card" data-collapse-card="pachinko">
-              <button
-                class="card-head section-collapse-head"
-                data-collapse-toggle="pachinko"
-                type="button"
-                aria-expanded="false"
-                data-i18n-title="menu.section_toggle_title"
-                title="展开 / 折叠"
-              >
-                <span class="card-title-group">
-                  <span class="card-title" data-i18n="menu.section_pachinko_settings">🔮 弹珠工坊设置</span>
-                  <span class="fishing-casts-badge" id="pachinko-stats-badge">★ 0</span>
-                </span>
-                <span class="card-head-right">
-                  <svg class="section-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M6 9l6 6 6-6"></path>
-                  </svg>
-                </span>
-              </button>
-              <div class="section-collapse-body">
-                <div class="setting-row">
-                  <span class="setting-label" data-i18n="pachinko.rule_label">游玩模式</span>
-                  <div class="seg-control seg-2">
-                    <button class="seg-btn active" data-pachinkorule="casual" id="btn-pachinko-casual" data-i18n="pachinko.mode_casual" type="button">☕ 休闲</button>
-                    <button class="seg-btn" data-pachinkorule="focus" id="btn-pachinko-focus" data-i18n="pachinko.mode_focus" type="button">⌨️ 攒键</button>
-                  </div>
-                </div>
-                <div class="pachinko-setting-col">
-                  <span class="setting-label" data-i18n="pachinko.board_label">星轨盘面</span>
-                  <div class="seg-control seg-4 pachinko-board-seg">
-                    <button class="seg-btn active" data-pachinkoboard="archway" type="button">🏛️ 拱门</button>
-                    <button class="seg-btn" data-pachinkoboard="constellation" type="button">✨ 星轨</button>
-                    <button class="seg-btn" data-pachinkoboard="cascade" type="button">🌊 瀑布</button>
-                    <button class="seg-btn" data-pachinkoboard="crown_vault" type="button">👑 穹顶</button>
-                  </div>
-                </div>
-                <div class="setting-row pachinko-theme-setting-row">
-                  <span class="setting-label" data-i18n="pachinko.theme_label">星珠主题</span>
-                  <div class="pachinko-theme-row" id="pachinko-theme-row">
-                    <button class="seg-btn active" data-pachinkotheme="skin_sync" type="button">🎨</button>
-                    <button class="seg-btn" data-pachinkotheme="starlight" type="button">✨</button>
-                    <button class="seg-btn" data-pachinkotheme="sakura" type="button">🌸</button>
-                    <button class="seg-btn" data-pachinkotheme="cyber" type="button">⚡</button>
-                    <button class="seg-btn" data-pachinkotheme="koi" type="button">🎏</button>
-                    <button class="seg-btn" data-pachinkotheme="prism" type="button">💎</button>
-                  </div>
-                </div>
-                <div class="pachinko-card-meta" id="pachinko-card-meta"></div>
-              </div>
-            </section>
-
             <!-- Shown only when dafeiyu is selected -->
             <div class="dafeiyu-fishing-note hidden" id="dafeiyu-fishing-note" data-i18n="menu.dafeiyu_fishing_note">🐳 大肥鱼已支持 2D 钓鱼（猫条仅猫咪可投喂）</div>
 
@@ -844,6 +780,108 @@
                   <span id="btn-feed-treat-label" data-i18n="menu.treat_feed_action">🍖 喂一根猫条</span>
                 </button>
               </div>
+              </div>
+            </section>
+
+            <div class="interact-mode-tile interact-mode-tile-wide" id="tile-mode-pachinko">
+              <button
+                class="interact-tile-main"
+                id="btn-tile-pachinko"
+                data-action="toggle-pachinko"
+                type="button"
+                aria-pressed="false"
+              >
+                <span class="interact-tile-icon" aria-hidden="true">🔮</span>
+                <span class="interact-tile-text">
+                  <span class="interact-tile-title" id="tile-pachinko-title" data-i18n="menu.tile_pachinko_title">星轨弹珠工坊</span>
+                  <span class="interact-tile-sub" id="tile-pachinko-sub">最高 0 · 金珠 ×1</span>
+                </span>
+              </button>
+              <button
+                class="interact-tile-gear"
+                data-collapse-toggle="pachinko"
+                type="button"
+                aria-expanded="false"
+                data-i18n-title="menu.tile_settings_title"
+                title="展开详细设置"
+                aria-label="Pachinko options"
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6"></path>
+                </svg>
+              </button>
+            </div>
+
+            <!-- Drawer 3: Starlight Pachinko Details (Opens directly below Pachinko tile!) -->
+            <section class="menu-card collapsible-section interact-inline-drawer is-collapsed" id="pachinko-card" data-collapse-card="pachinko">
+              <button
+                class="card-head section-collapse-head"
+                data-collapse-toggle="pachinko"
+                type="button"
+                aria-expanded="false"
+                data-i18n-title="menu.section_toggle_title"
+                title="展开 / 折叠"
+              >
+                <span class="card-title-group">
+                  <span class="card-title" data-i18n="menu.section_pachinko_settings">🔮 弹珠工坊设置</span>
+                  <span class="fishing-casts-badge" id="pachinko-stats-badge">★ 0</span>
+                </span>
+                <span class="card-head-right">
+                  <svg class="section-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 9l6 6 6-6"></path>
+                  </svg>
+                </span>
+              </button>
+              <div class="section-collapse-body">
+                <div class="setting-row">
+                  <span class="setting-label" data-i18n="pachinko.play_mode_label">互动方式</span>
+                  <div class="seg-control seg-2">
+                    <button class="seg-btn active" data-pachinkoplay="companion" id="btn-pachinko-play-companion" data-i18n="pachinko.play_companion" type="button">✨ 伴随</button>
+                    <button class="seg-btn" data-pachinkoplay="manual" id="btn-pachinko-play-manual" data-i18n="pachinko.play_manual" type="button">🎯 手动</button>
+                  </div>
+                </div>
+                <div class="setting-row" id="pachinko-rule-row">
+                  <span class="setting-label" data-i18n="pachinko.rule_label">游玩模式</span>
+                  <div class="seg-control seg-2">
+                    <button class="seg-btn active" data-pachinkorule="casual" id="btn-pachinko-casual" data-i18n="pachinko.mode_casual" type="button">☕ 休闲</button>
+                    <button class="seg-btn" data-pachinkorule="focus" id="btn-pachinko-focus" data-i18n="pachinko.mode_focus" type="button">⌨️ 攒键</button>
+                  </div>
+                </div>
+                <div class="pachinko-setting-col">
+                  <span class="setting-label" data-i18n="pachinko.board_label">星轨盘面</span>
+                  <div class="seg-control seg-4 pachinko-board-seg">
+                    <button class="seg-btn active" data-pachinkoboard="archway" type="button">🏛️ 拱门</button>
+                    <button class="seg-btn" data-pachinkoboard="constellation" type="button">✨ 星轨</button>
+                    <button class="seg-btn" data-pachinkoboard="cascade" type="button">🌊 瀑布</button>
+                    <button class="seg-btn" data-pachinkoboard="crown_vault" type="button">👑 穹顶</button>
+                  </div>
+                </div>
+                <div class="pachinko-setting-col">
+                  <span class="setting-label" data-i18n="pachinko.theme_label">星珠主题</span>
+                  <div class="pachinko-theme-row" id="pachinko-theme-row">
+                    <button class="seg-btn active" data-pachinkotheme="skin_sync" type="button">🎨</button>
+                    <button class="seg-btn" data-pachinkotheme="starlight" type="button">✨</button>
+                    <button class="seg-btn" data-pachinkotheme="sakura" type="button">🌸</button>
+                    <button class="seg-btn" data-pachinkotheme="cyber" type="button">⚡</button>
+                    <button class="seg-btn" data-pachinkotheme="koi" type="button">🎏</button>
+                    <button class="seg-btn" data-pachinkotheme="prism" type="button">💎</button>
+                  </div>
+                </div>
+                <div class="setting-row hidden" id="pachinko-orbit-row">
+                  <span class="setting-label" id="pachinko-orbit-label" data-i18n="menu.star_orbit_label">🪐 星轨光环</span>
+                  <button
+                    class="inline-switch-btn"
+                    data-action="toggle-wear-star-orbit"
+                    id="sw-pachinko-wear-star-orbit"
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    aria-label="Wear Starlight Orbit"
+                  >
+                    <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+                  </button>
+                </div>
+                <div class="pachinko-card-meta" id="pachinko-card-meta"></div>
               </div>
             </section>
           </div>

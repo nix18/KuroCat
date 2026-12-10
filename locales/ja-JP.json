@@ -315,7 +315,9 @@
     "skill_install_failed": "導入に失敗しました。コードまたは通信を確認してください",
     "skill_open_btn": "パネルを開く",
     "tile_pachinko_title": "星軌パチンコ工房",
-    "section_pachinko_settings": "🔮 パチンコ設定"
+    "section_pachinko_settings": "🔮 パチンコ設定",
+    "tile_pachinko_active": "パチンコ終了",
+    "star_orbit_label": "🪐 星軌オービット"
   },
   "privacy": {
     "keys_hidden": "🔒 パスワード入力中 · キー非表示",
@@ -600,7 +602,7 @@
     "board_label": "盤面",
     "theme_label": "テーマ",
     "mode_casual": "☕ 気楽",
-    "mode_focus": "⌨️ タイピング",
+    "mode_focus": "⌨️ 集中",
     "restart_run": "リスタート",
     "draft_title": "✨ 星軌レリックを1つ選択（1/2/3キー）",
     "round_over_title": "🎉 ラウンド終了",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 極光クリア!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "遊び方",
+    "play_companion": "✨ 伴走",
+    "play_manual": "🎯 手動",
+    "play_mode_switch_tip": "透過タイピング連動モードと手動照準モードを切替",
+    "companion_hint": "打鍵で発射・左右キーでフリッパー・Enter/Spaceでしっぽ強打！",
+    "star_orbit_toggle_tip": "常駐星軌オービット Lv.{tier} を切替（終了後も表示）",
+    "fx_typing_fever": "⌨️ タイピングFEVER ×2!",
+    "fx_tail_whip": "🐾 しっぽ強打 ×2!",
+    "fx_flipper_save": "⚡ フリッパー救出!",
+    "fx_chest_crack": "🎁 星晶宝箱!",
+    "fx_orbit_unlock": "🪐 星軌 Lv.{tier} 解放!",
+    "loot_treat_earned": "{icon} {flavor}おやつ ×1 獲得",
+    "loot_candy_clear": "{icon} オーロラ星キャンディ ×1",
+    "loot_candy_chest": "{icon} 宝箱星キャンディ ×1",
+    "loot_feed_now": "今すぐあげる",
+    "loot_celebrate_now": "お祝い ✨"
   }
 }

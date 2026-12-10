@@ -315,7 +315,9 @@
     "skill_install_failed": "Installation fehlgeschlagen. Code oder Netz prüfen.",
     "skill_open_btn": "Öffnen",
     "tile_pachinko_title": "Sternen-Pachinko",
-    "section_pachinko_settings": "🔮 Pachinko-Einstellungen"
+    "section_pachinko_settings": "🔮 Pachinko-Einstellungen",
+    "tile_pachinko_active": "Pachinko beenden",
+    "star_orbit_label": "🪐 Sternenorbit"
   },
   "privacy": {
     "keys_hidden": "🔒 Passwort · Tasten verborgen",
@@ -600,7 +602,7 @@
     "board_label": "Board",
     "theme_label": "Marble Theme",
     "mode_casual": "☕ Locker",
-    "mode_focus": "⌨️ Tippen",
+    "mode_focus": "⌨️ Fokus",
     "restart_run": "Restart run",
     "draft_title": "✨ Pick 1 Starlight Relic (Keys 1/2/3)",
     "round_over_title": "🎉 Run Complete",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 AURORA CLEAR!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "Spielstil",
+    "play_companion": "✨ Auto",
+    "play_manual": "🎯 Manuell",
+    "play_mode_switch_tip": "Klickdurchlässigen Tipp-Modus vs. Manuelles Zielen umschalten",
+    "companion_hint": "Tippe zum Starten · Links/Rechts Flipper · Enter/Space Schwanzschlag!",
+    "star_orbit_toggle_tip": "Dauerhaften Sternenorbit Lv.{tier} umschalten",
+    "fx_typing_fever": "⌨️ TIPP-FEVER ×2!",
+    "fx_tail_whip": "🐾 SCHWANZ-CRIT ×2!",
+    "fx_flipper_save": "⚡ FLIPPER-SAVE!",
+    "fx_chest_crack": "🎁 STERNTRUHE!",
+    "fx_orbit_unlock": "🪐 ORBIT LV.{tier}!",
+    "loot_treat_earned": "{icon} +1 {flavor}-Leckerli",
+    "loot_candy_clear": "{icon} +1 Aurora-Sternbonbon",
+    "loot_candy_chest": "{icon} +1 Truhen-Sternbonbon",
+    "loot_feed_now": "Füttern",
+    "loot_celebrate_now": "Feiern ✨"
   }
 }

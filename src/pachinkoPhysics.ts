@@ -6,6 +6,7 @@ import {
   type PachinkoBoardId,
   type PachinkoFloatingLabels,
   type PachinkoHeadwearTier,
+  type PachinkoPlayMode,
   type PachinkoRelicId,
   type PachinkoRelicSpec,
 } from './pachinkoTypes';
@@ -39,11 +40,34 @@ export interface PachinkoMarble {
   r: number;
   isGold: boolean;
   gateBoosted: boolean;
+  tailCrit: boolean;
+  fromTyping: boolean;
   isSplit: boolean;
   portalUsed: boolean;
   hitCount: number;
   stallTime: number;
   trail: Array<{ x: number; y: number }>;
+}
+
+export interface PachinkoKeyRipple {
+  x: number;
+  y: number;
+  r: number;
+  maxR: number;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
+export interface PachinkoCrystalChest {
+  x: number;
+  y: number;
+  r: number;
+  hp: number;
+  maxHp: number;
+  flash: number;
+  cracked: boolean;
+  hitCooldown: number;
 }
 
 export interface PachinkoFloatingText {
@@ -100,21 +124,32 @@ export interface PachinkoSimEvent {
     | 'gold_hit'
     | 'bumper_hit'
     | 'head_bonk'
+    | 'head_approach'
     | 'lightning'
     | 'split'
     | 'portal'
     | 'fever_start'
+    | 'typing_fever'
     | 'free_ball'
     | 'bucket_bonus'
     | 'board_clear'
     | 'midas_burst'
     | 'gate_boost'
+    | 'flipper_save'
+    | 'tail_whip'
+    | 'chest_hit'
+    | 'chest_cracked'
+    | 'auto_relic'
+    | 'gutter_miss'
     | 'draft_ready'
     | 'round_over';
   combo?: number;
   points?: number;
   x?: number;
   y?: number;
+  side?: -1 | 1;
+  relicId?: PachinkoRelicId;
+  relicLevel?: number;
 }
 
 export interface PachinkoDraftOption {
@@ -163,6 +198,7 @@ export class PachinkoSimulation {
   height = 440;
   headwearTier: PachinkoHeadwearTier = 'none';
   is3d = false;
+  playMode: PachinkoPlayMode = 'companion';
   boardId: PachinkoBoardId = 'archway';
   pendingBoardId: PachinkoBoardId | null = null;
   phase: PachinkoPhase = 'aiming';
@@ -178,6 +214,44 @@ export class PachinkoSimulation {
   headBumperR = 46;
   headBumperBounce = 0;
   headBumperCooldown = 0;
+  private headApproachCooldown = 0;
+
+  // Starlight Crystal Chest gliding cleanly along upper arch (3 HP -> bursts Cat Treat + Gold Marble!)
+  chest: PachinkoCrystalChest = {
+    x: 277,
+    y: 52,
+    r: 11,
+    hp: 3,
+    maxHp: 3,
+    flash: 0,
+    cracked: false,
+    hitCooldown: 0,
+  };
+  private chestPhase = 0;
+
+  // Left / Right Paw Star-Flippers flanking lower keyboard edges
+  flipperY = 318;
+  leftFlipperX = 64;
+  rightFlipperX = 356;
+  flipperLen = 54;
+  leftFlipperSwing = 0;
+  rightFlipperSwing = 0;
+  private leftFlipperCooldown = 0;
+  private rightFlipperCooldown = 0;
+
+  // Third-Hand Tail-Whip Super-Shot arc & cooldown
+  tailWhipCooldown = 0;
+  readonly tailWhipMaxCooldown = 1.6;
+  tailWhipArcLife = 0;
+  tailWhipArcMaxLife = 0.34;
+  tailWhipSide: -1 | 1 = 1;
+
+  // Real-time typing flow CPS heat
+  private typingTimestamps: number[] = [];
+  typingCps = 0;
+  typingHeat = 0;
+  private typingFeverCooldown = 0;
+  private companionPegMilestone = 0;
 
   // Crown Vault x2 Golden Gate coordinates (active only on crown_vault board)
   gateLeftX = 148;
@@ -197,6 +271,7 @@ export class PachinkoSimulation {
   floatingTexts: PachinkoFloatingText[] = [];
   lightningArcs: PachinkoLightningArc[] = [];
   shockwaves: PachinkoShockwave[] = [];
+  keyRipples: PachinkoKeyRipple[] = [];
 
   activeRelics: Map<PachinkoRelicId, number> = new Map();
   draftOptions: PachinkoDraftOption[] = [];
@@ -255,6 +330,14 @@ export class PachinkoSimulation {
     this.gateRightX = w * 0.66;
     this.gateY = Math.max(this.launchOriginY + 28, this.headHaloTopY - 12);
 
+    this.chest.x = w * (0.5 + 0.16 * Math.cos(this.chestPhase));
+    this.chest.y = Math.max(this.launchOriginY + 24, Math.min(this.headHaloTopY - 16, Math.round(h * 0.115)));
+
+    this.flipperY = Math.round(h * 0.725);
+    this.leftFlipperX = Math.round(w * 0.085);
+    this.rightFlipperX = Math.round(w * 0.915);
+    this.flipperLen = Math.max(44, Math.round(w * 0.155));
+
     this.catcherY = h - 43;
     this.catcherW = Math.max(56, Math.round(w * 0.16));
     if (changed && this.pegs.length > 0 && this.marbles.length === 0) {
@@ -291,9 +374,39 @@ export class PachinkoSimulation {
     this.floatingTexts = [];
     this.lightningArcs = [];
     this.shockwaves = [];
-    this.phase = this.marblesLeft > 0 ? 'aiming' : 'round_over';
+    this.keyRipples = [];
+    this.leftFlipperSwing = 0;
+    this.rightFlipperSwing = 0;
+    this.tailWhipArcLife = 0;
+    this.companionPegMilestone = 0;
+    this.phase = this.playMode === 'companion' ? 'aiming' : this.marblesLeft > 0 ? 'aiming' : 'round_over';
     this.aimAngle = Math.PI * 0.5;
     this.rebuildBoard(boardId);
+  }
+
+  setPlayMode(mode: PachinkoPlayMode): void {
+    this.playMode = mode;
+    if (mode === 'companion' && (this.phase === 'draft' || this.phase === 'round_over')) {
+      if (this.phase === 'draft' && this.draftOptions.length > 0) {
+        this.chooseDraftRelic(this.draftOptions[0].spec.id);
+      } else {
+        this.phase = this.marbles.length > 0 ? 'playing' : 'aiming';
+      }
+    }
+  }
+
+  private resetChest(): void {
+    this.chestPhase = 0;
+    this.chest.x = this.width * 0.66;
+    this.chest.y = Math.max(
+      this.launchOriginY + 24,
+      Math.min(this.headHaloTopY - 16, Math.round(this.height * 0.115)),
+    );
+    this.chest.hp = 3;
+    this.chest.maxHp = 3;
+    this.chest.flash = 0;
+    this.chest.cracked = false;
+    this.chest.hitCooldown = 0;
   }
 
   setBoard(boardId: PachinkoBoardId): void {
@@ -388,6 +501,7 @@ export class PachinkoSimulation {
     }
 
     this.pegs = pegs;
+    this.resetChest();
     const midasLv = this.getRelicLevel('midas_touch');
     if (midasLv > 0) {
       this.applyMidasToLiveBoard(midasLv * 3, false);
@@ -532,6 +646,8 @@ export class PachinkoSimulation {
       r: isGold ? MARBLE_RADIUS + 1.1 : MARBLE_RADIUS,
       isGold,
       gateBoosted: false,
+      tailCrit: false,
+      fromTyping: false,
       isSplit: false,
       portalUsed: false,
       hitCount: 0,
@@ -539,6 +655,286 @@ export class PachinkoSimulation {
       trail: [],
     });
     return true;
+  }
+
+  /**
+   * Companion / Typing-linked launch: pops a luminous Starball UPWARD right off the pressed keycap!
+   */
+  launchFromKeycap(keyNormX: number, isGold = false, tailCrit = false): boolean {
+    if (this.marbles.length >= 5) return false;
+    const clampedX = Math.max(0.14, Math.min(0.86, keyNormX));
+    const startX = clampedX * this.width;
+    const startY = this.height - 86;
+    // Aim naturally up and slightly toward the nearest flank gold pegs so keycap launches feel heroic!
+    const targetSide = clampedX < 0.5 ? -1 : 1;
+    const vx = targetSide * (45 + this.rng() * 85) + (0.5 - clampedX) * 140;
+    const vy = -(540 + this.rng() * 65);
+    this.phase = 'playing';
+    this.marbles.push({
+      id: this.nextEntityId++,
+      x: startX,
+      y: startY,
+      vx,
+      vy,
+      r: isGold || tailCrit ? MARBLE_RADIUS + 1.0 : MARBLE_RADIUS - 0.2,
+      isGold,
+      gateBoosted: false,
+      tailCrit,
+      fromTyping: true,
+      isSplit: false,
+      portalUsed: false,
+      hitCount: 0,
+      stallTime: 0,
+      trail: [],
+    });
+    this.spawnParticles(startX, startY, tailCrit ? '#fde047' : '#7dd3fc', 7);
+    this.addShockwave(startX, startY, 26, tailCrit ? '#fde047' : '#7dd3fc');
+    return true;
+  }
+
+  /**
+   * Real-time OS keystroke impulse: spawns a keycap ripple, nudges nearby low marbles,
+   * activates Left/Right Paw Star-Flipper, and tracks rolling 3-second Typing Flow CPS!
+   */
+  applyTypingImpulse(
+    nowSec: number,
+    keyNormX: number,
+    isLeftHalf: boolean,
+    color = '#7dd3fc',
+  ): PachinkoSimEvent[] {
+    const events: PachinkoSimEvent[] = [];
+    const clampedX = Math.max(0.12, Math.min(0.88, keyNormX));
+    const kx = clampedX * this.width;
+    const ky = this.height - 84;
+
+    if (this.keyRipples.length > 12) this.keyRipples.shift();
+    this.keyRipples.push({
+      x: kx,
+      y: ky,
+      r: 5,
+      maxR: 28,
+      color,
+      life: 0.34,
+      maxLife: 0.34,
+    });
+
+    // Update rolling 3.0s CPS heat
+    this.typingTimestamps.push(nowSec);
+    while (this.typingTimestamps.length > 0 && nowSec - this.typingTimestamps[0] > 3.0) {
+      this.typingTimestamps.shift();
+    }
+    this.typingCps = this.typingTimestamps.length / 3.0;
+    this.typingHeat = Math.min(1, Math.max(0, (this.typingCps - 1.5) / 4.5));
+
+    if (this.typingCps >= 5.0 && this.typingFeverCooldown <= 0 && this.feverTimer <= 0.5) {
+      this.feverTimer = Math.max(this.feverTimer, 4.8);
+      this.typingFeverCooldown = 12;
+      this.addFloatingText(this.width * 0.5, this.height - 104, this.labels.typingFever, '#fb923c', 1.15);
+      events.push({ type: 'typing_fever', combo: this.combo });
+    }
+
+    // Trigger Left / Right Paw Star-Flipper first so flank saves get priority & combo reward!
+    const flipEv = this.triggerFlipper(isLeftHalf ? 'left' : 'right');
+    const savedByFlipper = flipEv.some((e) => e.type === 'flipper_save');
+    for (let i = 0; i < flipEv.length; i++) events.push(flipEv[i]);
+
+    // Keycap updraft nudge on nearby low-flying marbles not already saved by flipper
+    if (!savedByFlipper) {
+      for (let i = 0; i < this.marbles.length; i++) {
+        const m = this.marbles[i];
+        if (m.y > this.height * 0.58 && m.y < this.height - 46 && Math.abs(m.x - kx) < 62 && m.vy > -80) {
+          m.vy = Math.min(m.vy - 145, -185);
+          m.vx += (m.x - kx) * 1.4;
+        }
+      }
+    }
+
+    return events;
+  }
+
+  /** Swings Left or Right Paw Star-Flipper upward, saving falling flank marbles! */
+  triggerFlipper(side: 'left' | 'right'): PachinkoSimEvent[] {
+    const events: PachinkoSimEvent[] = [];
+    if (side === 'left') {
+      if (this.leftFlipperCooldown > 0) return events;
+      this.leftFlipperSwing = 1;
+      this.leftFlipperCooldown = 0.13;
+    } else {
+      if (this.rightFlipperCooldown > 0) return events;
+      this.rightFlipperSwing = 1;
+      this.rightFlipperCooldown = 0.13;
+    }
+
+    const baseX = side === 'left' ? this.leftFlipperX : this.rightFlipperX;
+    const tipX = side === 'left' ? baseX + this.flipperLen : baseX - this.flipperLen;
+    const minX = Math.min(baseX, tipX) - 18;
+    const maxX = Math.max(baseX, tipX) + 18;
+    let saved = false;
+
+    for (let i = 0; i < this.marbles.length; i++) {
+      const m = this.marbles[i];
+      if (m.x >= minX && m.x <= maxX && Math.abs(m.y - this.flipperY) <= 34 && m.vy > -120) {
+        m.vy = -(425 + this.rng() * 55);
+        m.vx = (side === 'left' ? 1 : -1) * (155 + this.rng() * 85);
+        m.y = Math.min(m.y, this.flipperY - 12);
+        this.combo += 1;
+        if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
+        const pts = 45 * this.getComboMultiplier();
+        this.score += pts;
+        this.ballScore += pts;
+        this.spawnParticles(m.x, this.flipperY, '#38bdf8', 8);
+        this.addShockwave(m.x, this.flipperY, 30, '#38bdf8');
+        this.addFloatingText(m.x, this.flipperY - 16, `${this.labels.flipperSave} +${pts}`, '#7dd3fc', 0.96);
+        events.push({ type: 'flipper_save', points: pts, combo: this.combo, x: m.x, y: this.flipperY, side: side === 'left' ? -1 : 1 });
+        saved = true;
+      }
+    }
+    if (saved) {
+      this.shakeTimer = Math.max(this.shakeTimer, 0.08);
+      this.shakeAmp = Math.max(this.shakeAmp, 2.0);
+    }
+    return events;
+  }
+
+  /**
+   * Signature Third-Hand Tail-Whip Super-Shot (triggered by Enter/Space/Tail Key):
+   * Supercharges low airborne marbles into x2 Tail-Crit Orbs aimed at Gold Pegs / Starlight Chest,
+   * or whips out a fresh Tail-Crit Orb directly in Companion mode!
+   */
+  triggerTailWhip(keyNormX = 0.72): PachinkoSimEvent[] {
+    const events: PachinkoSimEvent[] = [];
+    if (this.tailWhipCooldown > 0) return events;
+    this.tailWhipCooldown = this.tailWhipMaxCooldown;
+    this.tailWhipArcLife = this.tailWhipArcMaxLife;
+    this.tailWhipSide = keyNormX < 0.5 ? -1 : 1;
+
+    // Pick highest-value target (unhit Crystal Chest or nearest unhit Gold Peg)
+    let targetX = this.width * 0.5;
+    let targetY = this.height * 0.22;
+    if (!this.chest.cracked) {
+      targetX = this.chest.x;
+      targetY = this.chest.y;
+    } else {
+      const gold = this.pegs.find((p) => p.kind === 'gold' && !p.hit);
+      if (gold) {
+        targetX = gold.x;
+        targetY = gold.y;
+      }
+    }
+
+    let boostedAny = false;
+    for (let i = 0; i < this.marbles.length; i++) {
+      const m = this.marbles[i];
+      if (m.y > this.height * 0.42) {
+        const dx = targetX - m.x;
+        const dy = targetY - m.y;
+        const dist = Math.max(20, Math.hypot(dx, dy));
+        const speed = 560;
+        m.vx = (dx / dist) * speed * 0.75 + m.vx * 0.25;
+        m.vy = Math.min(-380, (dy / dist) * speed);
+        m.tailCrit = true;
+        m.r = Math.max(m.r, MARBLE_RADIUS + 0.9);
+        this.spawnParticles(m.x, m.y, '#fde047', 10);
+        this.addShockwave(m.x, m.y, 38, '#fde047');
+        boostedAny = true;
+      }
+    }
+
+    if (!boostedAny && this.playMode === 'companion' && this.marbles.length < 5) {
+      const startX = (this.tailWhipSide > 0 ? 0.76 : 0.24) * this.width;
+      const startY = this.height * 0.7;
+      const dx = targetX - startX;
+      const dy = targetY - startY;
+      const dist = Math.max(20, Math.hypot(dx, dy));
+      this.phase = 'playing';
+      this.marbles.push({
+        id: this.nextEntityId++,
+        x: startX,
+        y: startY,
+        vx: (dx / dist) * 545,
+        vy: Math.min(-420, (dy / dist) * 565),
+        r: MARBLE_RADIUS + 0.9,
+        isGold: false,
+        gateBoosted: false,
+        tailCrit: true,
+        fromTyping: true,
+        isSplit: false,
+        portalUsed: false,
+        hitCount: 0,
+        stallTime: 0,
+        trail: [],
+      });
+      boostedAny = true;
+    }
+
+    const fxX = this.width * (this.tailWhipSide > 0 ? 0.68 : 0.32);
+    const fxY = this.height * 0.64;
+    this.addFloatingText(fxX, fxY, this.labels.tailWhip, '#fde047', 1.08);
+    this.shakeTimer = Math.max(this.shakeTimer, 0.12);
+    this.shakeAmp = Math.max(this.shakeAmp, 2.8);
+    events.push({ type: 'tail_whip', side: this.tailWhipSide, x: fxX, y: fxY });
+    return events;
+  }
+
+  /** Returns normalized (0..1) coords of the primary active marble for live pet eye/head tracking! */
+  getFocusMarbleNormalized(): { nx: number; ny: number } | null {
+    if (this.marbles.length === 0) return null;
+    let best = this.marbles[0];
+    let bestScore = -Infinity;
+    for (let i = 0; i < this.marbles.length; i++) {
+      const m = this.marbles[i];
+      const distHead = Math.hypot(m.x - this.headBumperX, m.y - this.headHaloTopY);
+      const priority = (m.isGold || m.tailCrit ? 120 : 0) - distHead;
+      if (priority > bestScore) {
+        bestScore = priority;
+        best = m;
+      }
+    }
+    return {
+      nx: Math.max(0, Math.min(1, best.x / Math.max(1, this.width))),
+      ny: Math.max(0, Math.min(1, best.y / Math.max(1, this.height))),
+    };
+  }
+
+  /** True when zero animations/marbles/FX are active (enables true 0-FPS companion idle sleep). */
+  isVisuallyIdle(): boolean {
+    return (
+      this.marbles.length === 0 &&
+      this.particles.length === 0 &&
+      this.floatingTexts.length === 0 &&
+      this.lightningArcs.length === 0 &&
+      this.shockwaves.length === 0 &&
+      this.keyRipples.length === 0 &&
+      this.headBumperBounce <= 0 &&
+      this.leftFlipperSwing <= 0 &&
+      this.rightFlipperSwing <= 0 &&
+      this.tailWhipArcLife <= 0 &&
+      this.shakeTimer <= 0 &&
+      this.catcherFlash <= 0 &&
+      this.gateFlash <= 0 &&
+      this.chest.flash <= 0 &&
+      this.feverTimer <= 0
+    );
+  }
+
+  /** Auto-picks the best relic in Companion mode so players get builds without blocking popups! */
+  private autoPickCompanionRelic(): { id: PachinkoRelicId; level: number } | null {
+    const canAddNew = this.activeRelics.size < MAX_ACTIVE_RELICS;
+    const eligible = PACHINKO_RELICS.filter((r) => {
+      const lv = this.getRelicLevel(r.id);
+      return lv < 3 && (lv > 0 || canAddNew);
+    });
+    if (eligible.length === 0) return null;
+    const spec = eligible[Math.floor(this.rng() * eligible.length)];
+    const nextLv = Math.min(3, this.getRelicLevel(spec.id) + 1);
+    this.activeRelics.set(spec.id, nextLv);
+    const hyperLv = this.getRelicLevel('hyper_bumper');
+    this.headBumperR = Math.round(Math.min(this.width, this.height) * (hyperLv > 0 ? 0.125 + hyperLv * 0.01 : 0.11));
+    this.headBumperY = this.headHaloTopY + this.headBumperR;
+    if (spec.id === 'midas_touch') {
+      this.applyMidasToLiveBoard(3, true);
+    }
+    return { id: spec.id, level: nextLv };
   }
 
   openDraft(): void {
@@ -639,32 +1035,64 @@ export class PachinkoSimulation {
     }
   }
 
-  private addFloatingText(x: number, y: number, text: string, color: string, scale = 1): void {
+  /** Anti-overlap floating text spawner shared by sim events and overlay callouts! */
+  public pushFloatingText(
+    x: number,
+    y: number,
+    text: string,
+    color: string,
+    scale = 1,
+    life = 0.88,
+  ): void {
+    this.addFloatingText(x, y, text, color, scale, life);
+  }
+
+  private addFloatingText(
+    x: number,
+    y: number,
+    text: string,
+    color: string,
+    scale = 1,
+    life = 0.82,
+  ): void {
     if (this.floatingTexts.length > 16) this.floatingTexts.shift();
-    let fy = Math.max(44, Math.min(this.height - 62, y));
-    const fx = Math.max(66, Math.min(this.width - 66, x));
-    // Anti-overlap vertical stacking so rapid combo numbers stay crystal clear!
-    for (let pass = 0; pass < 3; pass++) {
+    const minY = 48;
+    const maxY = this.height - 72;
+    let fy = Math.max(minY, Math.min(maxY, y));
+    let fx = Math.max(76, Math.min(this.width - 76, x));
+    // Keep top-band announcements cleanly below the left/right HUD pills
+    if (fy < 58) {
+      fx = Math.max(106, Math.min(this.width - 106, fx));
+    }
+    // Anti-overlap cascade: try shifting downward first when near top band, else upward, else horizontal offset
+    for (let pass = 0; pass < 6; pass++) {
       let collided = false;
       for (let i = 0; i < this.floatingTexts.length; i++) {
         const ft = this.floatingTexts[i];
-        if (Math.abs(ft.x - fx) < 46 && Math.abs(ft.y - fy) < 17) {
-          fy = Math.max(42, fy - 17);
+        if (Math.abs(ft.x - fx) < 88 && Math.abs(ft.y - fy) < 19) {
           collided = true;
           break;
         }
       }
       if (!collided) break;
+      if (fy <= 62) {
+        fy = Math.min(maxY, fy + 20);
+      } else if (fy - 20 >= minY) {
+        fy -= 20;
+      } else {
+        fy = Math.min(maxY, fy + 20);
+        fx = Math.max(82, Math.min(this.width - 82, fx + (pass % 2 === 0 ? 44 : -44)));
+      }
     }
     this.floatingTexts.push({
       x: fx,
       y: fy,
-      vy: -36,
+      vy: -32,
       text,
       color,
       scale,
-      life: 0.82,
-      maxLife: 0.82,
+      life,
+      maxLife: life,
     });
   }
 
@@ -703,8 +1131,9 @@ export class PachinkoSimulation {
     const basePts = peg.kind === 'gold' ? 90 : peg.kind === 'bumper' ? 35 : 20;
     const goldBallMult = marble?.isGold ? 2 : 1;
     const gateMult = marble?.gateBoosted ? 2 : 1;
+    const tailMult = marble?.tailCrit ? 2 : 1;
     const mult = this.getComboMultiplier();
-    const pts = Math.round(basePts * mult * goldBallMult * gateMult * bonusFactor);
+    const pts = Math.round(basePts * mult * goldBallMult * gateMult * tailMult * bonusFactor);
     this.score += pts;
     this.ballScore += pts;
     if (this.ballScore > this.bestRunBallScore) this.bestRunBallScore = this.ballScore;
@@ -780,16 +1209,35 @@ export class PachinkoSimulation {
     const events: PachinkoSimEvent[] = [];
 
     this.animPhase = (this.animPhase + dt * 2.8) % (Math.PI * 2);
+    if (!this.chest.cracked) {
+      this.chestPhase = (this.chestPhase + dt * 0.72) % (Math.PI * 2);
+      this.chest.x = this.width * (0.5 + 0.16 * Math.cos(this.chestPhase));
+    }
     if (this.headBumperBounce > 0) this.headBumperBounce = Math.max(0, this.headBumperBounce - dt * 4.5);
     if (this.headBumperCooldown > 0) this.headBumperCooldown = Math.max(0, this.headBumperCooldown - dt);
+    if (this.headApproachCooldown > 0) this.headApproachCooldown = Math.max(0, this.headApproachCooldown - dt);
+    if (this.leftFlipperSwing > 0) this.leftFlipperSwing = Math.max(0, this.leftFlipperSwing - dt * 5.2);
+    if (this.rightFlipperSwing > 0) this.rightFlipperSwing = Math.max(0, this.rightFlipperSwing - dt * 5.2);
+    if (this.leftFlipperCooldown > 0) this.leftFlipperCooldown = Math.max(0, this.leftFlipperCooldown - dt);
+    if (this.rightFlipperCooldown > 0) this.rightFlipperCooldown = Math.max(0, this.rightFlipperCooldown - dt);
+    if (this.tailWhipCooldown > 0) this.tailWhipCooldown = Math.max(0, this.tailWhipCooldown - dt);
+    if (this.tailWhipArcLife > 0) this.tailWhipArcLife = Math.max(0, this.tailWhipArcLife - dt);
+    if (this.typingFeverCooldown > 0) this.typingFeverCooldown = Math.max(0, this.typingFeverCooldown - dt);
+    if (this.typingHeat > 0) this.typingHeat = Math.max(0, this.typingHeat - dt * 0.22);
+    if (this.typingHeat <= 0.01 && this.typingCps > 0) {
+      this.typingCps = Math.max(0, this.typingCps - dt * 2.5);
+    }
+    if (this.chest.flash > 0) this.chest.flash = Math.max(0, this.chest.flash - dt * 3.5);
+    if (this.chest.hitCooldown > 0) this.chest.hitCooldown = Math.max(0, this.chest.hitCooldown - dt);
     if (this.catcherFlash > 0) this.catcherFlash = Math.max(0, this.catcherFlash - dt * 2.6);
     if (this.gateFlash > 0) this.gateFlash = Math.max(0, this.gateFlash - dt * 2.4);
     if (this.feverTimer > 0) this.feverTimer = Math.max(0, this.feverTimer - dt);
     if (this.shakeTimer > 0) this.shakeTimer = Math.max(0, this.shakeTimer - dt);
 
-    // Move bottom free-ball catcher smoothly left <-> right
-    const catchMinX = this.catcherW * 0.5 + 22;
-    const catchMaxX = this.width - this.catcherW * 0.5 - 22;
+    // Move bottom free-ball catcher smoothly left <-> right (widens +25% during Fever!)
+    const effCatchW = this.feverTimer > 0 ? Math.round(this.catcherW * 1.25) : this.catcherW;
+    const catchMinX = effCatchW * 0.5 + 22;
+    const catchMaxX = this.width - effCatchW * 0.5 - 22;
     const catchSpeed = this.feverTimer > 0 ? 112 : 84;
     this.catcherX += this.catcherDir * catchSpeed * dt;
     if (this.catcherX >= catchMaxX) {
@@ -826,6 +1274,13 @@ export class PachinkoSimulation {
       const t = 1 - Math.max(0, sw.life / sw.maxLife);
       sw.r = 8 + (sw.maxR - 8) * t;
       if (sw.life <= 0) this.shockwaves.splice(i, 1);
+    }
+    for (let i = this.keyRipples.length - 1; i >= 0; i--) {
+      const kr = this.keyRipples[i];
+      kr.life -= dt;
+      const t = 1 - Math.max(0, kr.life / kr.maxLife);
+      kr.r = 5 + (kr.maxR - 5) * t;
+      if (kr.life <= 0) this.keyRipples.splice(i, 1);
     }
 
     // Update pegs (Cascade board animated vertical wave + Prism Echo)
@@ -944,11 +1399,70 @@ export class PachinkoSimulation {
           m.stallTime = 0;
         }
 
-        // Pet Head-Bonk Starlight Halo collision (strictly UPPER crown arc above head!)
+        // Starlight Crystal Chest collision (upper-center bonus pinata -> drops Cat Treat + Gold Marble!)
+        if (!this.chest.cracked) {
+          const cdx = m.x - this.chest.x;
+          const cdy = m.y - this.chest.y;
+          const cDist = Math.hypot(cdx, cdy);
+          const cMin = m.r + this.chest.r;
+          if (cDist < cMin && cDist > 0.001) {
+            const nx = cdx / cDist;
+            const ny = cdy / cDist;
+            m.x = this.chest.x + nx * (cMin + 0.8);
+            m.y = this.chest.y + ny * (cMin + 0.8);
+            const dot = m.vx * nx + m.vy * ny;
+            if (dot < 0) {
+              m.vx = (m.vx - 2 * dot * nx) * 1.06 + (nx >= 0 ? 55 : -55);
+              m.vy = (m.vy - 2 * dot * ny) * 1.06;
+            }
+            if (this.chest.hitCooldown <= 0) {
+              this.chest.hitCooldown = 0.14;
+              this.chest.flash = 1;
+              const dmg = m.isGold || m.tailCrit || m.gateBoosted ? 2 : 1;
+              this.chest.hp = Math.max(0, this.chest.hp - dmg);
+              this.combo += 1;
+              if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
+              if (this.chest.hp <= 0) {
+                this.chest.cracked = true;
+                const cPts = 260 * this.getComboMultiplier();
+                this.score += cPts;
+                this.ballScore += cPts;
+                this.hitstopTimer = Math.max(this.hitstopTimer, 0.045);
+                this.shakeTimer = Math.max(this.shakeTimer, 0.18);
+                this.shakeAmp = Math.max(this.shakeAmp, 3.6);
+                this.spawnParticles(this.chest.x, this.chest.y, '#fde047', 16);
+                this.addShockwave(this.chest.x, this.chest.y, 64, '#fde047');
+                this.addFloatingText(this.chest.x, this.chest.y - 6, `${this.labels.chestCrack} +${cPts}`, '#fde047', 1.16);
+                events.push({ type: 'chest_cracked', points: cPts, combo: this.combo, x: this.chest.x, y: this.chest.y });
+              } else {
+                const hPts = 65 * this.getComboMultiplier();
+                this.score += hPts;
+                this.ballScore += hPts;
+                this.spawnParticles(this.chest.x, this.chest.y, '#c4b5fd', 7);
+                this.addShockwave(this.chest.x, this.chest.y, 32, '#c4b5fd');
+                this.addFloatingText(this.chest.x, this.chest.y - 8, `+${hPts}`, '#e9d5ff', 0.98);
+                events.push({ type: 'chest_hit', points: hPts, combo: this.combo, x: this.chest.x, y: this.chest.y });
+              }
+            }
+          }
+        }
+
+        // Pet Head-Bonk anticipation (eyes widen curiously right before orb hits crown halo!)
         const hdx = m.x - this.headBumperX;
         const hdy = m.y - this.headBumperY;
         const hDist = Math.hypot(hdx, hdy);
         const hMin = m.r + this.headBumperR;
+        if (
+          this.headApproachCooldown <= 0 &&
+          m.vy > 45 &&
+          hDist > hMin &&
+          hDist < hMin + 42 &&
+          hdy < -this.headBumperR * 0.35 &&
+          Math.abs(hdx) < this.headBumperR * 0.9
+        ) {
+          this.headApproachCooldown = 1.25;
+          events.push({ type: 'head_approach', x: m.x, y: m.y });
+        }
         if (hDist < hMin && hDist > 0.001 && hdy < -this.headBumperR * 0.32 && Math.abs(hdx) <= this.headBumperR * 0.85) {
           const nx = hdx / hDist;
           const ny = hdy / hDist;
@@ -1004,6 +1518,8 @@ export class PachinkoSimulation {
                 r: Math.max(6, m.r - 0.8),
                 isGold: m.isGold,
                 gateBoosted: m.gateBoosted,
+                tailCrit: m.tailCrit,
+                fromTyping: m.fromTyping,
                 isSplit: true,
                 portalUsed: m.portalUsed,
                 hitCount: 0,
@@ -1042,12 +1558,13 @@ export class PachinkoSimulation {
           }
         }
 
-        // Bottom moving free-ball catcher
+        // Bottom moving free-ball catcher (widens +25% in Fever!)
+        const activeCatchW = this.feverTimer > 0 ? this.catcherW * 1.25 : this.catcherW;
         if (
           m.vy > 0 &&
           m.y + m.r >= this.catcherY - 6 &&
           m.y - m.r <= this.catcherY + 10 &&
-          Math.abs(m.x - this.catcherX) <= this.catcherW * 0.52
+          Math.abs(m.x - this.catcherX) <= activeCatchW * 0.52
         ) {
           this.marblesLeft += 1;
           this.catcherFlash = 1;
@@ -1084,6 +1601,9 @@ export class PachinkoSimulation {
             this.addFloatingText(m.x, m.y + 18, this.labels.portal, '#2dd4bf', 1.0);
             events.push({ type: 'portal', x: m.x, y: m.y });
           } else {
+            if (!inCorner && this.playMode === 'manual' && m.hitCount <= 1 && this.marbles.length === 1) {
+              events.push({ type: 'gutter_miss', x: m.x, y: this.height - 20 });
+            }
             this.marbles.splice(mIdx, 1);
           }
         }
@@ -1126,6 +1646,29 @@ export class PachinkoSimulation {
 
     if (this.marbles.length === 0) {
       if (this.ballScore > this.bestRunBallScore) this.bestRunBallScore = this.ballScore;
+      if (this.playMode === 'companion') {
+        // Companion mode NEVER interrupts the user with blocking modals!
+        const hitMilestone = Math.floor(this.pegsHitInRun / 28);
+        if (this.pendingBoardClear || hitMilestone > this.companionPegMilestone) {
+          this.companionPegMilestone = hitMilestone;
+          const picked = this.autoPickCompanionRelic();
+          if (picked) {
+            events.push({ type: 'auto_relic', relicId: picked.id, relicLevel: picked.level });
+          }
+        }
+        if (this.pendingBoardId) {
+          const nextB = this.pendingBoardId;
+          this.pendingBoardId = null;
+          this.pendingBoardClear = false;
+          this.rebuildBoard(nextB);
+        } else if (this.pendingBoardClear || this.countRemainingGoldPegs() === 0) {
+          this.pendingBoardClear = false;
+          this.rebuildBoard(this.boardId);
+        }
+        this.combo = 0;
+        this.phase = 'aiming';
+        return events;
+      }
       const shouldDraft =
         this.marblesLeft > 0 &&
         (this.pendingBoardClear || this.ballsFiredInRun === 1 || this.ballsFiredInRun === 3);

@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import type { Character3DAdapter, Character3DFrameState } from './customCharacterTypes';
+import type {
+  Character3DAccessoryFit,
+  Character3DAdapter,
+  Character3DAuraFit,
+  Character3DFrameState,
+} from './customCharacterTypes';
 import {
   createScopedAnimeLights,
   disposeGlbObject,
@@ -164,6 +169,8 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
 
   private visible = false;
   private disposed = false;
+  private accessoryFit: Character3DAccessoryFit | null = null;
+  private auraFit: Character3DAuraFit | null = null;
 
   // Measured rest hand-tip & arm vector in charGroup space (for zero-detachment aim mouse reach)
   private readonly leftRestTip = new THREE.Vector3(-0.42, 0.36, 0.68);
@@ -295,6 +302,8 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
     for (const b of bodyBoxes) bodyUnion.union(b);
     const hasBody = !bodyUnion.isEmpty();
 
+    let headTopLocalY = 0.72;
+    let headOrbitRadius = 0.64;
     if (byMount.head.length > 0) {
       const headUnion = new THREE.Box3();
       for (const s of byMount.head) headUnion.union(s.box);
@@ -306,6 +315,14 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
         neckY = clampNum(bodyUnion.max.y, headUnion.min.y, headUnion.min.y + Math.min(0.24, headH * 0.36));
       }
       pivots.head.set(cx, clampNum(neckY, 0.5, 1.65), cz);
+      headTopLocalY = Math.max(0.32, headUnion.max.y - pivots.head.y);
+      headOrbitRadius = Math.max(
+        0.58,
+        Math.min(1.05, Math.max(headUnion.max.x - headUnion.min.x, headUnion.max.z - headUnion.min.z) * 0.65),
+      );
+    } else if (hasBody) {
+      headTopLocalY = Math.max(0.45, bodyUnion.max.y - pivots.body.y);
+      headOrbitRadius = Math.max(0.58, Math.min(1.05, (bodyUnion.max.x - bodyUnion.min.x) * 0.65));
     }
 
     for (const armMount of ['leftArm', 'rightArm'] as const) {
@@ -368,6 +385,25 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
       }
     });
     this.mounts = mounts;
+    const headParent = byMount.head.length > 0 ? mounts.head : mounts.body;
+    const headTopMount = new THREE.Group();
+    headTopMount.name = 'plaza_proc_head_top_mount';
+    headTopMount.position.set(0, headTopLocalY - 0.41, 0);
+    headParent.add(headTopMount);
+    const faceMount = new THREE.Group();
+    faceMount.name = 'plaza_proc_face_mount';
+    faceMount.position.set(0, Math.max(0.12, headTopLocalY * 0.45), 0);
+    headParent.add(faceMount);
+    this.accessoryFit = {
+      headTopMount,
+      faceMount,
+      allowedSlots: ['headTop', 'face'],
+    };
+    this.auraFit = {
+      parent: headParent,
+      crownTopY: headTopLocalY + 0.14,
+      orbitRadius: headOrbitRadius,
+    };
 
     let bestTipZ = -Infinity;
     let bestTipY = Infinity;
@@ -402,6 +438,14 @@ export class PlazaProcedural3DAdapter implements Character3DAdapter {
 
   public isReady(): boolean {
     return !this.disposed;
+  }
+
+  public getAccessoryFit(): Character3DAccessoryFit | null {
+    return this.accessoryFit;
+  }
+
+  public getAuraFit(): Character3DAuraFit | null {
+    return this.auraFit;
   }
 
   public setVisible(visible: boolean): void {
@@ -657,6 +701,8 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
   private ready = false;
   private visible = false;
   private disposed = false;
+  private accessoryFit: Character3DAccessoryFit | null = null;
+  private auraFit: Character3DAuraFit | null = null;
 
   // Strictly phase-accumulated clocks
   private breathPhase = 0;
@@ -745,6 +791,26 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
       this.loadedScene = scene;
       this.modelHolder.add(scene);
 
+      const normMaxY = size.y * normScale + this.baseOffsetY;
+      const headTopMount = new THREE.Group();
+      headTopMount.name = 'plaza_glb_head_top_mount';
+      headTopMount.position.set(0, Math.max(0.42, normMaxY - 0.41), 0);
+      this.modelHolder.add(headTopMount);
+      const faceMount = new THREE.Group();
+      faceMount.name = 'plaza_glb_face_mount';
+      faceMount.position.set(0, Math.max(0.55, normMaxY * 0.72), 0);
+      this.modelHolder.add(faceMount);
+      this.accessoryFit = {
+        headTopMount,
+        faceMount,
+        allowedSlots: ['headTop', 'face'],
+      };
+      this.auraFit = {
+        parent: this.modelHolder,
+        crownTopY: normMaxY + 0.12,
+        orbitRadius: Math.max(0.6, Math.min(1.08, Math.max(size.x, size.z) * normScale * 0.58)),
+      };
+
       if (rig.bones.head || rig.viewerLeftArm || rig.viewerRightArm) {
         this.humanoidRig = rig;
       }
@@ -766,6 +832,14 @@ export class PlazaGlb3DAdapter implements Character3DAdapter {
 
   public isReady(): boolean {
     return this.ready && !this.disposed;
+  }
+
+  public getAccessoryFit(): Character3DAccessoryFit | null {
+    return this.accessoryFit;
+  }
+
+  public getAuraFit(): Character3DAuraFit | null {
+    return this.auraFit;
   }
 
   public setVisible(visible: boolean): void {

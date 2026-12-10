@@ -1681,7 +1681,9 @@ fn run_linux_x11_native_drag(app: &AppHandle) -> bool {
                 let ms = mon.size();
                 (mp.x, mp.y, ms.width as i32, ms.height as i32)
             };
-            let detected_edge = if state.fishing_active.load(Ordering::Relaxed) {
+            let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
+                || state.overlay_capture.load(Ordering::Relaxed)
+            {
                 "none"
             } else {
                 detect_linux_edge_peek_after_drag(
@@ -1840,7 +1842,9 @@ fn wait_linux_drag_end(app: &AppHandle) -> bool {
                         work.size.height as i32,
                     );
                     let ins = bubble_headroom::insets_phys(app);
-                    let detected_edge = if state.fishing_active.load(Ordering::Relaxed) {
+                    let detected_edge = if state.fishing_active.load(Ordering::Relaxed)
+                        || state.overlay_capture.load(Ordering::Relaxed)
+                    {
                         "none"
                     } else {
                         detect_linux_edge_peek_after_drag(
@@ -1909,7 +1913,9 @@ fn finalize_peek_edge_for_app(app: &AppHandle) -> String {
         .unwrap_or_else(|_| "none".to_string());
     let _ = app.emit("kuro-peek-preview", "none");
 
-    if state.fishing_active.load(Ordering::Relaxed) {
+    if state.fishing_active.load(Ordering::Relaxed)
+        || state.overlay_capture.load(Ordering::Relaxed)
+    {
         if let Ok(mut g) = state.peek_edge.lock() {
             *g = "none".to_string();
         }
@@ -3720,6 +3726,19 @@ pub fn dispatch_ipc_command(app: &AppHandle, label: &str, cmd: &str, args: Value
             }
             let snap = guard.clone();
             IpcReply::Json(serde_json::to_string(&snap).unwrap_or_else(|_| "null".into()))
+        }
+        "pachinko_command_from_menu" => {
+            let cmd_val = args.get("cmd").cloned().unwrap_or(Value::Null);
+            let action = cmd_val.get("action").and_then(|v| v.as_str());
+            if matches!(action, Some("start" | "toggle")) {
+                close_context_menu(app);
+                if !state.paused_guard.load(Ordering::Relaxed) {
+                    set_pet_visible(app, true);
+                }
+                handover_stage::cancel(app);
+            }
+            let _ = app.emit("kuro-pachinko-cmd", cmd_val);
+            json_ok(Value::Null)
         }
         "fishing_command_from_menu" => {
             let cmd_val = args.get("cmd").cloned().unwrap_or(Value::Null);

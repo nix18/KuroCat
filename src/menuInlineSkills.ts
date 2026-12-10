@@ -43,6 +43,7 @@ export interface InlineSkillsHost {
   getCafeTodayCups?: () => number;
   onToggleCafeDesktop?: () => void;
   onStopCafeDesktop?: () => void;
+  onDrawerOpened?: () => void;
 }
 
 let host: InlineSkillsHost | null = null;
@@ -369,6 +370,9 @@ function renderSkillsList(): void {
         markSkillWorkflowActive();
         pendingDeleteSkillId = null;
         openDrawerSkillId = openDrawerSkillId === skill.id ? null : skill.id;
+        if (openDrawerSkillId) {
+          host?.onDrawerOpened?.();
+        }
         renderSkillsList();
       });
 
@@ -386,6 +390,13 @@ function renderSkillsList(): void {
   }
 
   host?.onLayoutChanged?.();
+}
+
+export function closeInlineSkillDrawer(): void {
+  if (!openDrawerSkillId) return;
+  openDrawerSkillId = null;
+  pendingDeleteSkillId = null;
+  renderSkillsList();
 }
 
 export async function refreshInlineSkills(): Promise<void> {

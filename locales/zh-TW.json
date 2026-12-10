@@ -315,7 +315,9 @@
     "skill_install_failed": "技能下載失敗，請檢查技能碼或網路",
     "skill_open_btn": "開啟查看",
     "tile_pachinko_title": "星軌彈珠工坊",
-    "section_pachinko_settings": "🔮 星軌彈珠設定"
+    "section_pachinko_settings": "🔮 星軌彈珠設定",
+    "tile_pachinko_active": "退出彈珠工坊",
+    "star_orbit_label": "🪐 星軌光環"
   },
   "privacy": {
     "keys_hidden": "🔒 密碼輸入中 · 已隱藏按鍵",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 極光清台!",
     "fx_twin_link": "✨ 雙星連爆!",
     "fx_gate_boost": "👑 金門 ×2!",
-    "fx_midas_burst": "⭐ 點金爆發"
+    "fx_midas_burst": "⭐ 點金爆發",
+    "play_mode_label": "互動方式",
+    "play_companion": "✨ 伴隨",
+    "play_manual": "🎯 手動",
+    "play_mode_switch_tip": "切換伴隨打字模式（桌面穿透）與手動瞄準模式",
+    "companion_hint": "正常打字即可彈珠 · 左右鍵翻彈板 · Enter/空白鍵甩尾抽射",
+    "star_orbit_toggle_tip": "切換常駐星軌光環 Lv.{tier}（退出彈珠依然環繞角色）",
+    "fx_typing_fever": "⌨️ 打字心流 ×2!",
+    "fx_tail_whip": "🐾 尾鞭暴擊 ×2!",
+    "fx_flipper_save": "⚡ 爪拍救球!",
+    "fx_chest_crack": "🎁 星晶寶箱!",
+    "fx_orbit_unlock": "🪐 星軌光環 Lv.{tier}!",
+    "loot_treat_earned": "{icon} 獲贈{flavor}貓條 ×1",
+    "loot_candy_clear": "{icon} 極光清台星糖 ×1",
+    "loot_candy_chest": "{icon} 星晶寶箱星糖 ×1",
+    "loot_feed_now": "立刻餵 TA",
+    "loot_celebrate_now": "餵星糖 ✨"
   }
 }

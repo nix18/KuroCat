@@ -315,7 +315,9 @@
     "skill_install_failed": "스킬 설치 실패. 코드나 네트워크를 확인하세요",
     "skill_open_btn": "패널 열기",
     "tile_pachinko_title": "별빛 파칭코 공방",
-    "section_pachinko_settings": "🔮 파칭코 설정"
+    "section_pachinko_settings": "🔮 파칭코 설정",
+    "tile_pachinko_active": "파칭코 종료",
+    "star_orbit_label": "🪐 별궤도 오라"
   },
   "privacy": {
     "keys_hidden": "🔒 비밀번호 입력 중 · 키 숨김",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 오로라 클리어!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "플레이 방식",
+    "play_companion": "✨ 동반",
+    "play_manual": "🎯 수동",
+    "play_mode_switch_tip": "클릭 통과 타이핑 연동 모드와 수동 조준 모드 전환",
+    "companion_hint": "타이핑으로 자동 발사 · 좌우 키 플리퍼 · Enter/Space 꼬리 강타!",
+    "star_orbit_toggle_tip": "상시 별궤도 오라 Lv.{tier} 전환 (종료 후에도 유지)",
+    "fx_typing_fever": "⌨️ 타이핑 피버 ×2!",
+    "fx_tail_whip": "🐾 꼬리 치명타 ×2!",
+    "fx_flipper_save": "⚡ 플리퍼 세이브!",
+    "fx_chest_crack": "🎁 별수정 상자!",
+    "fx_orbit_unlock": "🪐 별궤도 Lv.{tier}!",
+    "loot_treat_earned": "{icon} {flavor} 간식 ×1 획득",
+    "loot_candy_clear": "{icon} 오로라 별사탕 ×1",
+    "loot_candy_chest": "{icon} 상자 별사탕 ×1",
+    "loot_feed_now": "바로 주기",
+    "loot_celebrate_now": "축하하기 ✨"
   }
 }

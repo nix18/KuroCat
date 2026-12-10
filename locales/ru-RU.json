@@ -315,7 +315,9 @@
     "skill_install_failed": "Ошибка установки. Проверьте код или сеть.",
     "skill_open_btn": "Открыть",
     "tile_pachinko_title": "Звёздный Патинко",
-    "section_pachinko_settings": "🔮 Настройки Патинко"
+    "section_pachinko_settings": "🔮 Настройки Патинко",
+    "tile_pachinko_active": "Выйти из Патинко",
+    "star_orbit_label": "🪐 Звёздная орбита"
   },
   "privacy": {
     "keys_hidden": "🔒 Ввод пароля · клавиши скрыты",
@@ -599,7 +601,7 @@
     "rule_label": "Play Mode",
     "board_label": "Board",
     "theme_label": "Marble Theme",
-    "mode_casual": "☕ Свободный",
+    "mode_casual": "☕ Легко",
     "mode_focus": "⌨️ Печать",
     "restart_run": "Restart run",
     "draft_title": "✨ Pick 1 Starlight Relic (Keys 1/2/3)",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 AURORA CLEAR!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "Режим игры",
+    "play_companion": "✨ Авто",
+    "play_manual": "🎯 Ручной",
+    "play_mode_switch_tip": "Переключить прозрачный режим набора текста и ручной прицел",
+    "companion_hint": "Печатайте для запуска · Лево/Право флипперы · Enter/Space удар хвостом",
+    "star_orbit_toggle_tip": "Переключить постоянную Звёздную орбиту ур.{tier}",
+    "fx_typing_fever": "⌨️ ДРАЙВ НАБОРА ×2!",
+    "fx_tail_whip": "🐾 УДАР ХВОСТОМ ×2!",
+    "fx_flipper_save": "⚡ СЕЙВ!",
+    "fx_chest_crack": "🎁 ЗВЁЗДНЫЙ СУНДУК!",
+    "fx_orbit_unlock": "🪐 ОРБИТА УР.{tier}!",
+    "loot_treat_earned": "{icon} +1 лакомство ({flavor})",
+    "loot_candy_clear": "{icon} +1 звёздная конфета",
+    "loot_candy_chest": "{icon} +1 конфета из сундука",
+    "loot_feed_now": "Покормить",
+    "loot_celebrate_now": "Отметить ✨"
   }
 }

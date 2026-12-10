@@ -53,6 +53,8 @@ import {
   type KnittingSnapshot,
 } from './knittingState';
 import { KnittingProps3D, WearableSantaHat3D } from './knitting3d';
+import type { StarOrbit3D } from './pachinkoAura3d';
+import type { PachinkoPetAction } from './pachinkoTypes';
 
 export type CollarColorId = 'none' | 'red' | 'blue' | 'pink' | 'green';
 
@@ -1904,6 +1906,18 @@ export class KuroCatEngine3D {
   private crownGroup: THREE.Group | null = null;
   private crownLoading = false;
   private crownVisible = false;
+  private starOrbit3d: StarOrbit3D | null = null;
+  private starOrbitLoading = false;
+  private starOrbitVisible = false;
+  private starOrbitTier: 1 | 2 | 3 | 4 = 1;
+  private starOrbitPrimary = '#7dd3fc';
+  private starOrbitSecondary = '#c4b5fd';
+  private starOrbitGlow = '#38bdf8';
+  private starOrbitPhase = 0;
+  private starOrbitPulse = 0;
+  private externalGaze: { nx: number; ny: number; until: number } | null = null;
+  private pachinkoFeverUntil = 0;
+  private pachinkoFeverPhase = 0;
   // Lazy-built 3D knitting props & wearable handmade Santa Hat (v5.2.0)
   private knittingProps3d: KnittingProps3D | null = null;
   private santaHat3d: WearableSantaHat3D | null = null;
@@ -4226,6 +4240,11 @@ export class KuroCatEngine3D {
       this.santaHat3d.root.removeFromParent();
       this.santaHat3d.dispose();
       this.santaHat3d = null;
+    }
+    if (this.starOrbit3d) {
+      this.starOrbit3d.group.removeFromParent();
+      this.starOrbit3d.dispose();
+      this.starOrbit3d = null;
     }
     if (this.crownGroup) {
       this.crownGroup.removeFromParent();
@@ -6854,6 +6873,7 @@ export class KuroCatEngine3D {
   }
 
   private syncCrownMount(): void {
+    this.syncStarOrbitMount();
     if (!this.crownGroup) return;
     const adapter = this.activeCustomAdapter;
     if (adapter && adapter.isReady?.() !== false) {
@@ -6901,6 +6921,163 @@ export class KuroCatEngine3D {
     }
     this.syncCrownMount();
     this.wakeRendering();
+  }
+
+  private syncStarOrbitMount(): void {
+    if (!this.starOrbit3d) return;
+    const orbit = this.starOrbit3d;
+    const headwearLift =
+      (this.crownVisible ||
+      (this.knittingPersisted.santaHatUnlocked && this.knittingPersisted.wearSantaHat) ||
+      this.headsetOn)
+        ? 0.16
+        : 0;
+    const adapter = this.activeCustomAdapter;
+    if (adapter && adapter.isReady?.() !== false) {
+      const auraFit = adapter.getAuraFit?.() ?? null;
+      if (auraFit) {
+        if (orbit.group.parent !== auraFit.parent) {
+          auraFit.parent.add(orbit.group);
+        }
+        const ox = auraFit.offset?.[0] ?? 0;
+        const oy = (auraFit.offset?.[1] ?? 0) + auraFit.crownTopY + headwearLift;
+        const oz = auraFit.offset?.[2] ?? 0;
+        orbit.group.position.set(ox, oy, oz);
+        orbit.setOrbitRadius(auraFit.orbitRadius);
+        orbit.group.visible = this.starOrbitVisible && !this.privacyMode && !this.treatActive;
+        return;
+      }
+      const accFit = adapter.getAccessoryFit?.() ?? null;
+      if (accFit) {
+        if (orbit.group.parent !== accFit.headTopMount) {
+          accFit.headTopMount.add(orbit.group);
+        }
+        orbit.group.position.set(0, 0.56 + headwearLift, 0);
+        orbit.setOrbitRadius(0.68);
+        orbit.group.visible = this.starOrbitVisible && !this.privacyMode && !this.treatActive;
+        return;
+      }
+      orbit.group.visible = false;
+      return;
+    }
+    if (orbit.group.parent !== this.headMount) {
+      this.headMount.add(orbit.group);
+    }
+    // Float cleanly above ear tips when bare-headed (0.86), and gracefully encircle crown/hat when worn
+    const baseY = headwearLift > 0 ? 0.54 + headwearLift : 0.86;
+    orbit.group.position.set(0, baseY, 0);
+    orbit.setOrbitRadius(0.68);
+    orbit.group.visible =
+      this.starOrbitVisible && !this.privacyMode && !this.treatActive && !isNonCatBreedId(this.currentSkin?.id);
+  }
+
+  public setStarOrbitVisible(
+    visible: boolean,
+    style?: { tier?: 1 | 2 | 3 | 4; primary?: string; secondary?: string; glow?: string },
+  ): void {
+    this.starOrbitVisible = Boolean(visible);
+    if (style) {
+      if (style.tier) this.starOrbitTier = style.tier;
+      if (style.primary) this.starOrbitPrimary = style.primary;
+      if (style.secondary) this.starOrbitSecondary = style.secondary;
+      if (style.glow) this.starOrbitGlow = style.glow;
+    }
+    if (this.starOrbit3d) {
+      this.starOrbit3d.setStyle({
+        tier: this.starOrbitTier,
+        primary: this.starOrbitPrimary,
+        secondary: this.starOrbitSecondary,
+        glow: this.starOrbitGlow,
+      });
+    } else if (this.starOrbitVisible && !this.starOrbitLoading) {
+      this.starOrbitLoading = true;
+      void import('./pachinkoAura3d')
+        .then(({ StarOrbit3D }) => {
+          this.starOrbitLoading = false;
+          if (this.disposed || this.starOrbit3d || !this.starOrbitVisible) return;
+          const orbit = new StarOrbit3D();
+          orbit.setStyle({
+            tier: this.starOrbitTier,
+            primary: this.starOrbitPrimary,
+            secondary: this.starOrbitSecondary,
+            glow: this.starOrbitGlow,
+          });
+          this.headMount.add(orbit.group);
+          this.starOrbit3d = orbit;
+          this.syncStarOrbitMount();
+          this.wakeRendering();
+        })
+        .catch(() => {
+          this.starOrbitLoading = false;
+        });
+    }
+    this.syncStarOrbitMount();
+    this.wakeRendering();
+  }
+
+  public pulseStarOrbit(strength = 0.7): void {
+    if (!this.starOrbitVisible) return;
+    this.starOrbitPulse = Math.min(1, Math.max(this.starOrbitPulse, strength));
+  }
+
+  public setExternalGaze(nx: number | null, ny = 0.5, ttlMs = 450): void {
+    if (nx === null || !Number.isFinite(nx) || !Number.isFinite(ny)) {
+      this.externalGaze = null;
+      return;
+    }
+    this.externalGaze = {
+      nx: clamp(nx, 0, 1),
+      ny: clamp(ny, 0, 1),
+      until: this.elapsed + Math.max(0.12, ttlMs / 1000),
+    };
+  }
+
+  public triggerPachinkoReaction(
+    action: PachinkoPetAction,
+    opts?: { side?: -1 | 1; intensity?: number; durationMs?: number },
+  ): void {
+    if (this.privacyMode) return;
+    const k = clamp(opts?.intensity ?? 1, 0.4, 1.5);
+    const side = opts?.side ?? 1;
+    const durSec = Math.max(0.4, (opts?.durationMs ?? 1400) / 1000);
+
+    if (action === 'charge') {
+      this.wake('gentle');
+      this.sHunch.kick(0.42 * k);
+      this.sSquash.kick(0.22 * k);
+      this.sEars.kick(1.4 * k);
+      this.curiousUntil = Math.max(this.curiousUntil, this.elapsed + Math.min(0.8, durSec));
+      this.wakeRendering();
+    } else if (action === 'bat') {
+      this.wake('gentle');
+      this.triggerTailPatDemo();
+      this.sSquash.kick(-0.34 * k);
+      this.sRoll.kick(side * 0.24 * k);
+      if (this.activeCustomAdapter?.isReady?.() !== false) {
+        this.activeCustomAdapter?.onKeyDown?.(new THREE.Vector3(side * 0.45, 0.22, 0.9), side, true);
+      }
+      this.pulseStarOrbit(0.95);
+      this.wakeRendering();
+    } else if (action === 'combo_happy') {
+      this.triggerHappyDemo(Math.max(0.9, durSec));
+      this.sDeskHop.kick(0.28 * k);
+      this.sSquash.kick(-0.42 * k);
+      this.activeCustomAdapter?.onTapZone?.('head');
+      this.pulseStarOrbit(1);
+      this.wakeRendering();
+    } else if (action === 'fever_dance') {
+      this.wake('gentle');
+      this.pachinkoFeverUntil = Math.max(this.pachinkoFeverUntil, this.elapsed + Math.max(1.4, durSec));
+      this.petting = true;
+      this.petUntil = Math.max(this.petUntil, this.elapsed + Math.max(1.4, durSec));
+      this.pulseStarOrbit(1);
+      this.wakeRendering();
+    } else if (action === 'miss_pout') {
+      this.triggerCrossDemo();
+      this.sRoll.kick(side * 0.22);
+    } else if (action === 'dizzy') {
+      this.triggerDizzyDemo(Math.max(1.6, durSec));
+    }
   }
 
   // ---- Rest-Time Knitting & Wearable Handmade Santa Hat Public API (v5.2.0) ----
@@ -8663,6 +8840,14 @@ export class KuroCatEngine3D {
       targetYaw = this.petX * 0.16;
       targetPitch = -0.10;
       targetRoll = Math.sin(this.rub) * 0.14;
+    } else if (this.externalGaze && t < this.externalGaze.until && !this.privacyMode) {
+      const ex = clamp((this.externalGaze.nx - 0.5) * 2.1, -1, 1);
+      const ey = clamp((0.38 - this.externalGaze.ny) * 2.1, -1, 1);
+      targetYaw = ex * 0.34;
+      targetPitch = clamp(-0.04 - ey * 0.24, -0.32, 0.24);
+      targetRoll = ex * 0.14;
+      targetGazeX = ex;
+      targetGazeY = ey;
     } else if (gamepadHolding && (this.gpInputLive || t - this.lastGamepadInput < 2.2)) {
       targetYaw = clamp(this.gpStickX * 0.16, -0.20, 0.20);
       targetPitch = 0.05 - this.gpStickY * 0.06;
@@ -8767,6 +8952,12 @@ export class KuroCatEngine3D {
         : 0;
 
     this.headRot.pitch = this.sPitch.step(targetPitch, dt);
+    if (t < this.pachinkoFeverUntil && !this.privacyMode && !this.asleep) {
+      this.pachinkoFeverPhase = (this.pachinkoFeverPhase + dt * 6.8) % (Math.PI * 2);
+      targetRoll += Math.sin(this.pachinkoFeverPhase) * 0.14;
+      targetPitch += Math.cos(this.pachinkoFeverPhase * 2) * 0.05;
+    }
+
     this.headRot.yaw = this.sYaw.step(targetYaw, dt);
     this.headRot.roll = this.sRoll.step(targetRoll, dt) + wakeShake + this.boopShake + dizzyRecoveryShake;
 
@@ -8797,6 +8988,24 @@ export class KuroCatEngine3D {
         renderStyle: this.renderStyle,
         customMount: customHeadTopReady,
       });
+    }
+    if (this.starOrbit3d) {
+      const showOrbit =
+        this.starOrbitVisible &&
+        !this.privacyMode &&
+        !this.treatActive &&
+        !this.externalRenderHook &&
+        this.sleepAmt < 0.92 &&
+        (Boolean(this.activeCustomAdapter) || !isNonCatBreedId(this.currentSkin?.id));
+      this.starOrbit3d.group.visible = showOrbit;
+      if (showOrbit) {
+        const orbitSpeed = 1.25 + this.starOrbitPulse * 2.1 + (t < this.pachinkoFeverUntil ? 1.4 : 0);
+        this.starOrbitPhase = (this.starOrbitPhase + dt * orbitSpeed) % (Math.PI * 2);
+        if (this.starOrbitPulse > 0) {
+          this.starOrbitPulse = Math.max(0, this.starOrbitPulse - dt * 2.4);
+        }
+        this.starOrbit3d.update(this.starOrbitPhase, this.starOrbitPulse);
+      }
     }
     if (!this.externalRenderHook || this.privacyMode || this.treatActive) {
       this.updateNameTag3D(dt);

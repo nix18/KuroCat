@@ -315,7 +315,9 @@
     "skill_install_failed": "Skill install failed. Check code or network.",
     "skill_open_btn": "Open Panel",
     "tile_pachinko_title": "Starlight Pachinko",
-    "section_pachinko_settings": "🔮 Starlight Pachinko"
+    "section_pachinko_settings": "🔮 Starlight Pachinko",
+    "tile_pachinko_active": "Exit Pachinko",
+    "star_orbit_label": "🪐 Starlight Orbit"
   },
   "privacy": {
     "keys_hidden": "🔒 Password entry · keys hidden",
@@ -600,7 +602,7 @@
     "board_label": "Board",
     "theme_label": "Marble Theme",
     "mode_casual": "☕ Casual",
-    "mode_focus": "⌨️ Typing",
+    "mode_focus": "⌨️ Focus",
     "restart_run": "Restart run",
     "draft_title": "✨ Pick 1 Starlight Relic (Keys 1/2/3)",
     "round_over_title": "🎉 Run Complete",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 AURORA CLEAR!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "Play Style",
+    "play_companion": "✨ Auto",
+    "play_manual": "🎯 Manual",
+    "play_mode_switch_tip": "Toggle click-through Typing Companion vs Manual Aim mode",
+    "companion_hint": "Type anywhere to launch · Left/Right keys flip · Enter/Space tail-whips!",
+    "star_orbit_toggle_tip": "Toggle persistent Starlight Orbit Lv.{tier} (stays on pet outside Pachinko)",
+    "fx_typing_fever": "⌨️ FLOW FEVER ×2!",
+    "fx_tail_whip": "🐾 TAIL CRIT ×2!",
+    "fx_flipper_save": "⚡ PAW SAVE!",
+    "fx_chest_crack": "🎁 STAR CHEST!",
+    "fx_orbit_unlock": "🪐 ORBIT LV.{tier}!",
+    "loot_treat_earned": "{icon} +1 {flavor} Treat",
+    "loot_candy_clear": "{icon} +1 Aurora Star Candy",
+    "loot_candy_chest": "{icon} +1 Chest Star Candy",
+    "loot_feed_now": "Feed Now",
+    "loot_celebrate_now": "Celebrate ✨"
   }
 }

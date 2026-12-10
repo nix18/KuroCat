@@ -1,4 +1,5 @@
 export type PachinkoRuleMode = 'casual' | 'focus';
+export type PachinkoPlayMode = 'companion' | 'manual';
 export type PachinkoBoardId = 'archway' | 'constellation' | 'cascade' | 'crown_vault';
 export type PachinkoThemeId = 'skin_sync' | 'starlight' | 'sakura' | 'cyber' | 'koi' | 'prism';
 export type PachinkoRelicId =
@@ -12,11 +13,31 @@ export type PachinkoRelicId =
   | 'prism_echo';
 
 export type PachinkoHeadwearTier = 'none' | 'crown' | 'hat' | 'tall';
+export type PachinkoStarOrbitTier = 0 | 1 | 2 | 3 | 4;
+export type PachinkoTreatFlavor = 'chicken' | 'salmon' | 'lobster';
+
+export type PachinkoPetAction =
+  | 'charge'
+  | 'bat'
+  | 'combo_happy'
+  | 'fever_dance'
+  | 'miss_pout'
+  | 'dizzy';
+
+export interface PachinkoGlobalKeyInput {
+  vk: number;
+  /** Normalized keyboard X coordinate in [0.12, 0.88]. */
+  keyNormX: number;
+  isLeftHalf: boolean;
+  isTailKey: boolean;
+  isEnterOrSpace: boolean;
+}
 
 export const PACHINKO_STORAGE_KEY = 'kurocat_pachinko_v1';
 export const PACHINKO_CHANNEL_NAME = 'kurocat-pachinko-v1';
 export const KEYS_PER_PACHINKO_MARBLE = 150;
 export const KEYS_PER_GOLD_CHARGE = 120;
+export const KEYS_PER_COMPANION_LAUNCH = 12;
 export const INITIAL_FOCUS_MARBLES = 5;
 export const MAX_CHARGED_GOLD_MARBLES = 5;
 export const MARBLES_PER_RUN = 5;
@@ -61,6 +82,7 @@ export interface PachinkoBoardSpec {
 
 export interface PachinkoFloatingLabels {
   fever: string;
+  typingFever: string;
   headBonk: string;
   split: string;
   freeBall: string;
@@ -70,10 +92,15 @@ export interface PachinkoFloatingLabels {
   twinLink: string;
   gateBoost: string;
   midasBurst: string;
+  tailWhip: string;
+  flipperSave: string;
+  chestCrack: string;
+  orbitLevelUp: string;
 }
 
 export const DEFAULT_FLOATING_LABELS: PachinkoFloatingLabels = {
   fever: '🔥 FEVER ×2!',
+  typingFever: '⌨️ FLOW FEVER ×2!',
   headBonk: '⚡ CRIT',
   split: '🌈 SPLIT!',
   freeBall: '✨ +1 BALL!',
@@ -83,6 +110,10 @@ export const DEFAULT_FLOATING_LABELS: PachinkoFloatingLabels = {
   twinLink: '✨ LINK!',
   gateBoost: '👑 ×2 GATE!',
   midasBurst: '⭐ MIDAS!',
+  tailWhip: '🐾 TAIL CRIT ×2!',
+  flipperSave: '⚡ SAVE!',
+  chestCrack: '🎁 CHEST!',
+  orbitLevelUp: '✨ ORBIT LV.{tier}!',
 };
 
 export const PACHINKO_RELICS: readonly PachinkoRelicSpec[] = [
@@ -114,6 +145,7 @@ export const PACHINKO_THEMES: readonly PachinkoThemeSpec[] = [
 
 export interface PachinkoPersistedState {
   ruleMode: PachinkoRuleMode;
+  playMode: PachinkoPlayMode;
   boardId: PachinkoBoardId;
   themeId: PachinkoThemeId;
   highScore: number;
@@ -123,11 +155,16 @@ export interface PachinkoPersistedState {
   totalPegsHit: number;
   runsPlayed: number;
   boardsCleared: number;
+  chestsCracked: number;
+  treatsEarned: number;
+  typingLaunches: number;
   typingProgress: number;
   typingTotalKeys: number;
   goldChargeProgress: number;
   focusMarbles: number;
   chargedGoldMarbles: number;
+  starOrbitTier: PachinkoStarOrbitTier;
+  wearStarOrbit: boolean;
   discoveredRelics: PachinkoRelicId[];
   unlockedThemes: PachinkoThemeId[];
 }
@@ -138,6 +175,7 @@ export interface PachinkoSnapshot extends PachinkoPersistedState {
   currentCombo: number;
   marblesLeft: number;
   feverActive: boolean;
+  typingCps: number;
 }
 
 export type PachinkoMenuCommand =
@@ -145,8 +183,10 @@ export type PachinkoMenuCommand =
   | { action: 'start' }
   | { action: 'stop' }
   | { action: 'set-rule-mode'; mode: PachinkoRuleMode }
+  | { action: 'set-play-mode'; mode: PachinkoPlayMode }
   | { action: 'set-board'; boardId: PachinkoBoardId }
-  | { action: 'set-theme'; themeId: PachinkoThemeId };
+  | { action: 'set-theme'; themeId: PachinkoThemeId }
+  | { action: 'set-wear-star-orbit'; wear: boolean };
 
 export interface PachinkoCallbacks {
   onSnapshotChange(snapshot: PachinkoSnapshot): void;
@@ -154,6 +194,19 @@ export interface PachinkoCallbacks {
   onDragWindowRequested?: () => void;
   onContextMenuRequested?: (clientX: number, clientY: number) => void;
   onTriggerPetReaction(kind: 'boop' | 'happy' | 'curious', intensity?: number): void;
+  onPetAction?: (
+    action: PachinkoPetAction,
+    opts?: { side?: -1 | 1; intensity?: number; durationMs?: number },
+  ) => void;
+  onGazeTarget?: (nx: number | null, ny?: number) => void;
+  onPlayModeChange?: (mode: PachinkoPlayMode) => void;
+  onModalStateChange?: (open: boolean) => void;
+  onWearStarOrbitChange?: (wear: boolean, tier: PachinkoStarOrbitTier) => void;
+  onGrantTreatReward?: (flavor: PachinkoTreatFlavor, luckyCasts: number, source: 'chest' | 'clear') => void;
+  onQuickFeedTreat?: (flavor: PachinkoTreatFlavor) => void;
+  canFeedCatTreat?: () => boolean;
+  getFpsCap?: () => number;
+  isGpuEco?: () => boolean;
   getCharacterTheme(): PachinkoCharacterTheme;
   isSoundMuted(): boolean;
   getSoundVolume(): number;
@@ -161,6 +214,7 @@ export interface PachinkoCallbacks {
 
 export const DEFAULT_PACHINKO_PERSISTED: PachinkoPersistedState = {
   ruleMode: 'casual',
+  playMode: 'companion',
   boardId: 'archway',
   themeId: 'skin_sync',
   highScore: 0,
@@ -170,11 +224,16 @@ export const DEFAULT_PACHINKO_PERSISTED: PachinkoPersistedState = {
   totalPegsHit: 0,
   runsPlayed: 0,
   boardsCleared: 0,
+  chestsCracked: 0,
+  treatsEarned: 0,
+  typingLaunches: 0,
   typingProgress: 0,
   typingTotalKeys: 0,
   goldChargeProgress: 0,
   focusMarbles: INITIAL_FOCUS_MARBLES,
   chargedGoldMarbles: 1,
+  starOrbitTier: 0,
+  wearStarOrbit: false,
   discoveredRelics: [],
   unlockedThemes: ['skin_sync', 'starlight'],
 };
@@ -199,6 +258,27 @@ function nonNegInt(raw: unknown, fallback = 0, max = 999_999_999): number {
 }
 
 /**
+ * Computes the wearable Starlight Orbit evolution tier (0 = locked, 1..4 = unlocked & evolving).
+ * Milestones are deliberately rewarding so players visibly transform their pet early and keep evolving!
+ */
+export function computeStarOrbitTier(
+  totalScore: number,
+  boardsCleared: number,
+  bestCombo: number,
+  discoveredRelicsCount: number,
+  existingTier: PachinkoStarOrbitTier = 0,
+): PachinkoStarOrbitTier {
+  let tier: PachinkoStarOrbitTier = existingTier;
+  if (totalScore >= 800 || boardsCleared >= 1) tier = Math.max(tier, 1) as PachinkoStarOrbitTier;
+  if (totalScore >= 3000 || boardsCleared >= 3) tier = Math.max(tier, 2) as PachinkoStarOrbitTier;
+  if (totalScore >= 9000 || bestCombo >= 8) tier = Math.max(tier, 3) as PachinkoStarOrbitTier;
+  if (totalScore >= 20000 || boardsCleared >= 10 || discoveredRelicsCount >= PACHINKO_RELICS.length) {
+    tier = Math.max(tier, 4) as PachinkoStarOrbitTier;
+  }
+  return tier;
+}
+
+/**
  * Ensures any Skin Plaza or built-in hex color becomes a luminous, jewel-like peg/glow tone
  * (clamping HSL lightness >= 0.64 and saturation >= 0.52 so dark coats/eyes never look muddy).
  */
@@ -215,7 +295,7 @@ export function ensureLuminousHex(rawHex: unknown, fallback: string): string {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const d = max - min;
-  if (d < 0.04 && max < 0.28) return fallback; // Near-black neutral coat -> luminous fallback
+  if (d < 0.04 && max < 0.28) return fallback;
 
   let h = 0;
   let l = (max + min) * 0.5;
@@ -271,12 +351,14 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
   }
   const obj = raw as Record<string, unknown>;
   const ruleMode: PachinkoRuleMode = obj.ruleMode === 'focus' ? 'focus' : 'casual';
+  const playMode: PachinkoPlayMode = obj.playMode === 'manual' ? 'manual' : 'companion';
   const boardId: PachinkoBoardId =
     typeof obj.boardId === 'string' && VALID_BOARDS.indexOf(obj.boardId as PachinkoBoardId) >= 0
       ? (obj.boardId as PachinkoBoardId)
       : 'archway';
   const totalScore = nonNegInt(obj.totalScore, 0);
   const bestCombo = nonNegInt(obj.bestCombo, 0, 9999);
+  const boardsCleared = nonNegInt(obj.boardsCleared, 0);
   const rawThemes = Array.isArray(obj.unlockedThemes)
     ? obj.unlockedThemes.filter((x): x is PachinkoThemeId => typeof x === 'string' && VALID_THEMES.indexOf(x as PachinkoThemeId) >= 0)
     : [];
@@ -292,9 +374,19 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
         ),
       )
     : [];
+  const rawOrbitTier = Math.min(4, nonNegInt(obj.starOrbitTier, 0, 4)) as PachinkoStarOrbitTier;
+  const starOrbitTier = computeStarOrbitTier(
+    totalScore,
+    boardsCleared,
+    bestCombo,
+    discoveredRelics.length,
+    rawOrbitTier,
+  );
+  const wearStarOrbit = starOrbitTier > 0 && Boolean(obj.wearStarOrbit);
 
   return {
     ruleMode,
+    playMode,
     boardId,
     themeId,
     highScore: nonNegInt(obj.highScore, 0),
@@ -303,12 +395,17 @@ export function normalizePachinkoPersisted(raw: unknown): PachinkoPersistedState
     totalScore,
     totalPegsHit: nonNegInt(obj.totalPegsHit, 0),
     runsPlayed: nonNegInt(obj.runsPlayed, 0),
-    boardsCleared: nonNegInt(obj.boardsCleared, 0),
+    boardsCleared,
+    chestsCracked: nonNegInt(obj.chestsCracked, 0),
+    treatsEarned: nonNegInt(obj.treatsEarned, 0),
+    typingLaunches: nonNegInt(obj.typingLaunches, 0),
     typingProgress: nonNegInt(obj.typingProgress, 0, KEYS_PER_PACHINKO_MARBLE - 1),
     typingTotalKeys: nonNegInt(obj.typingTotalKeys, 0),
     goldChargeProgress: nonNegInt(obj.goldChargeProgress, 0, KEYS_PER_GOLD_CHARGE - 1),
     focusMarbles: nonNegInt(obj.focusMarbles, INITIAL_FOCUS_MARBLES, 999),
     chargedGoldMarbles: nonNegInt(obj.chargedGoldMarbles, 1, MAX_CHARGED_GOLD_MARBLES),
+    starOrbitTier,
+    wearStarOrbit,
     discoveredRelics,
     unlockedThemes,
   };
@@ -362,6 +459,7 @@ export function buildPachinkoSnapshot(
     currentCombo?: number;
     marblesLeft?: number;
     feverActive?: boolean;
+    typingCps?: number;
   } = {},
 ): PachinkoSnapshot {
   return {
@@ -371,6 +469,7 @@ export function buildPachinkoSnapshot(
     currentCombo: nonNegInt(runtime.currentCombo, 0, 9999),
     marblesLeft: nonNegInt(runtime.marblesLeft, MARBLES_PER_RUN, 999),
     feverActive: Boolean(runtime.feverActive),
+    typingCps: typeof runtime.typingCps === 'number' && Number.isFinite(runtime.typingCps) ? Math.max(0, runtime.typingCps) : 0,
   };
 }
 
@@ -398,14 +497,15 @@ export function savePachinkoPersisted(
 
 export function resolvePaletteForTheme(
   themeId: PachinkoThemeId,
-  charTheme: PachinkoCharacterTheme,
+  characterTheme: PachinkoCharacterTheme,
 ): { primary: string; secondary: string; glow: string } {
   if (themeId === 'skin_sync') {
-    const primary = ensureLuminousHex(charTheme.primary, '#7dd3fc');
-    const secondary = ensureLuminousHex(charTheme.secondary, '#c4b5fd');
-    const glow = ensureLuminousHex(charTheme.glow, primary);
-    return { primary, secondary, glow };
+    return {
+      primary: ensureLuminousHex(characterTheme.primary, '#7dd3fc'),
+      secondary: ensureLuminousHex(characterTheme.secondary, '#c4b5fd'),
+      glow: ensureLuminousHex(characterTheme.glow, '#38bdf8'),
+    };
   }
-  const found = PACHINKO_THEMES.find((t) => t.id === themeId) ?? PACHINKO_THEMES[1];
-  return { primary: found.primary, secondary: found.secondary, glow: found.glow };
+  const spec = PACHINKO_THEMES.find((x) => x.id === themeId) ?? PACHINKO_THEMES[1];
+  return { primary: spec.primary, secondary: spec.secondary, glow: spec.glow };
 }

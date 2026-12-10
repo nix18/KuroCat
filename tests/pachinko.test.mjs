@@ -142,9 +142,74 @@ test('Skin Plaza HSL brightness guard, silent typing charge, theme unlocks & 9-l
   assert.equal(files.length, 9);
   const enData = JSON.parse(fs.readFileSync(path.join(localesDir, 'en-US.json'), 'utf8'));
   const expectedKeys = Object.keys(enData.pachinko).sort();
-  assert.ok(expectedKeys.length >= 60, `Expected >=60 pachinko i18n keys, got ${expectedKeys.length}`);
+  assert.ok(expectedKeys.length >= 75, `Expected >=75 pachinko i18n keys, got ${expectedKeys.length}`);
   for (const f of files) {
     const data = JSON.parse(fs.readFileSync(path.join(localesDir, f), 'utf8'));
     assert.deepEqual(Object.keys(data.pachinko || {}).sort(), expectedKeys, `${f} pachinko key mismatch`);
   }
+});
+
+test('V3 typing-linked pinball: keycap launch, paw flippers, tail whip, crystal chest, live gaze, 0-FPS sleep & Starlight Orbit tiers', async () => {
+  const phys = await loadTsModule('src/pachinkoPhysics.ts');
+  const types = await loadTsModule('src/pachinkoTypes.ts');
+
+  const sim = new phys.PachinkoSimulation(() => 0.42);
+  sim.setPlayMode('companion');
+  sim.startNewRun('archway', 5, false);
+  assert.equal(sim.isVisuallyIdle(), true, 'Fresh companion board with 0 marbles must be visually idle for 0-FPS sleep');
+  assert.equal(sim.getFocusMarbleNormalized(), null);
+
+  // 1. Keycap upward launch + live gaze tracking
+  assert.equal(sim.launchFromKeycap(0.28, false, false), true);
+  assert.equal(sim.marbles.length, 1);
+  assert.equal(sim.isVisuallyIdle(), false);
+  const gaze = sim.getFocusMarbleNormalized();
+  assert.ok(gaze && gaze.nx > 0 && gaze.nx < 1 && gaze.ny > 0 && gaze.ny < 1, 'Expected valid normalized marble gaze');
+
+  // 2. Left Paw Flipper saves a falling marble on the left flank
+  sim.marbles[0].x = sim.leftFlipperX + 22;
+  sim.marbles[0].y = sim.flipperY - 4;
+  sim.marbles[0].vy = 220;
+  const flipEvs = sim.applyTypingImpulse(1.0, 0.25, true, '#7dd3fc');
+  assert.ok(flipEvs.some((e) => e.type === 'flipper_save'), 'Left-half keystroke must trigger Left Paw Flipper save');
+  assert.ok(sim.marbles[0].vy < -300, 'Flipper save must launch marble sharply upward');
+
+  // 3. Sustained fast typing (>=5 CPS) triggers Typing Flow FEVER x2
+  let sawTypingFever = false;
+  for (let i = 0; i < 18; i++) {
+    const evs = sim.applyTypingImpulse(2.0 + i * 0.12, 0.2 + (i % 5) * 0.14, i % 2 === 0, '#7dd3fc');
+    if (evs.some((e) => e.type === 'typing_fever')) sawTypingFever = true;
+  }
+  assert.equal(sawTypingFever, true, 'Sustained >=5 CPS typing must trigger Typing Flow FEVER');
+  assert.ok(sim.feverTimer > 0);
+
+  // 4. Third-Hand Tail-Whip supercharges low marble into Tail-Crit Orb
+  sim.marbles[0].y = sim.height * 0.65;
+  sim.marbles[0].tailCrit = false;
+  const tailEvs = sim.triggerTailWhip(0.75);
+  assert.ok(tailEvs.some((e) => e.type === 'tail_whip'));
+  assert.equal(sim.marbles[0].tailCrit, true, 'Tail-Whip must supercharge low marble into Tail-Crit');
+
+  // 5. Starlight Crystal Chest cracks after taking 3 damage (Tail-Crit deals 2 dmg!)
+  sim.chest.hp = 2;
+  sim.chest.cracked = false;
+  sim.chest.hitCooldown = 0;
+  sim.marbles[0].x = sim.chest.x;
+  sim.marbles[0].y = sim.chest.y + sim.chest.r + sim.marbles[0].r - 2;
+  sim.marbles[0].vx = 0;
+  sim.marbles[0].vy = -260;
+  const chestEvs = sim.step(1 / 60);
+  assert.ok(chestEvs.some((e) => e.type === 'chest_cracked'), 'Tail-Crit hit on 2-HP Crystal Chest must crack it');
+  assert.equal(sim.chest.cracked, true);
+
+  // 6. Wearable Starlight Orbit tier progression (0 -> 1 -> 2 -> 3 -> 4) & persistence normalization
+  assert.equal(types.computeStarOrbitTier(0, 0, 0, 0), 0);
+  assert.equal(types.computeStarOrbitTier(800, 0, 2, 0), 1);
+  assert.equal(types.computeStarOrbitTier(3000, 1, 4, 1), 2);
+  assert.equal(types.computeStarOrbitTier(9000, 2, 8, 3), 3);
+  assert.equal(types.computeStarOrbitTier(20000, 5, 10, 5), 4);
+  const norm = types.normalizePachinkoPersisted({ totalScore: 3200, wearStarOrbit: true, playMode: 'companion' });
+  assert.equal(norm.starOrbitTier, 2);
+  assert.equal(norm.wearStarOrbit, true);
+  assert.equal(norm.playMode, 'companion');
 });

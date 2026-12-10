@@ -121,6 +121,17 @@ export interface Character3DAccessoryFit {
   allowedSlots: ReadonlyArray<'headTop' | 'face' | 'neck' | 'headset'>;
 }
 
+export interface Character3DAuraFit {
+  /** Parent Object3D in character-aligned local space (+X right, +Y up, +Z forward). */
+  parent: THREE.Object3D;
+  /** Local Y clearance strictly above the character's head/ears/hat. */
+  crownTopY: number;
+  /** Horizontal orbit radius strictly outside the character's face/cheeks. */
+  orbitRadius: number;
+  /** Optional [x, y, z] fine center adjustment in parent space. */
+  offset?: [number, number, number];
+}
+
 export interface Character3DAdapter {
   readonly id: string;
   readonly root: THREE.Group;
@@ -135,6 +146,7 @@ export interface Character3DAdapter {
   syncDeskTransform?(deskHopY: number, peek: number): boolean;
   updateFishingPose?(fishing: Character3DFishingState): void;
   getAccessoryFit?(): Character3DAccessoryFit | null;
+  getAuraFit?(): Character3DAuraFit | null;
   setSkin?(skin: CatSkinConfig): void;
   dispose(): void;
 }

@@ -315,7 +315,9 @@
     "skill_install_failed": "Falha na instalação. Verifique o código ou a rede.",
     "skill_open_btn": "Abrir painel",
     "tile_pachinko_title": "Pachinko Estelar",
-    "section_pachinko_settings": "🔮 Ajustes do Pachinko"
+    "section_pachinko_settings": "🔮 Ajustes do Pachinko",
+    "tile_pachinko_active": "Sair do Pachinko",
+    "star_orbit_label": "🪐 Órbita Estelar"
   },
   "privacy": {
     "keys_hidden": "🔒 Senha · teclas ocultas",
@@ -600,7 +602,7 @@
     "board_label": "Board",
     "theme_label": "Marble Theme",
     "mode_casual": "☕ Casual",
-    "mode_focus": "⌨️ Digitação",
+    "mode_focus": "⌨️ Foco",
     "restart_run": "Restart run",
     "draft_title": "✨ Pick 1 Starlight Relic (Keys 1/2/3)",
     "round_over_title": "🎉 Run Complete",
@@ -656,6 +658,22 @@
     "fx_board_clear": "🌟 AURORA CLEAR!",
     "fx_twin_link": "✨ TWIN LINK!",
     "fx_gate_boost": "👑 ×2 GATE!",
-    "fx_midas_burst": "⭐ MIDAS GOLD"
+    "fx_midas_burst": "⭐ MIDAS GOLD",
+    "play_mode_label": "Estilo",
+    "play_companion": "✨ Auto",
+    "play_manual": "🎯 Manual",
+    "play_mode_switch_tip": "Alternar entre modo companheiro de digitação e mira manual",
+    "companion_hint": "Digite para lançar · Esq/Dir ativam flippers · Enter/Espaço rabo crítico",
+    "star_orbit_toggle_tip": "Alternar Órbita Estelar permanente Nv.{tier}",
+    "fx_typing_fever": "⌨️ FEBRE DE DIGITAÇÃO ×2!",
+    "fx_tail_whip": "🐾 RABO CRÍTICO ×2!",
+    "fx_flipper_save": "⚡ DEFESA!",
+    "fx_chest_crack": "🎁 BAÚ ESTELAR!",
+    "fx_orbit_unlock": "🪐 ÓRBITA NV.{tier}!",
+    "loot_treat_earned": "{icon} +1 petisco de {flavor}",
+    "loot_candy_clear": "{icon} +1 doce aurora",
+    "loot_candy_chest": "{icon} +1 doce do baú",
+    "loot_feed_now": "Dar agora",
+    "loot_celebrate_now": "Celebrar ✨"
   }
 }

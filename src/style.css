@@ -3560,10 +3560,11 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
 }
 
 .pachinko-theme-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  width: 100%;
+  gap: 3px;
+  padding: 3px;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -3571,9 +3572,9 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
 
 .pachinko-theme-row .seg-btn {
   position: relative;
-  min-width: 24px;
+  min-width: 0;
   height: 24px;
-  padding: 0 4px;
+  padding: 0 2px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
@@ -3598,6 +3599,7 @@ html.win7-ulw-mode .scheme-a-menu #render-mode-row {
 
 .pachinko-card-meta {
   margin-top: 6px;
+  padding-bottom: 4px;
   font-size: 10.5px;
   color: rgba(203, 213, 225, 0.8);
   line-height: 1.4;
@@ -3949,8 +3951,8 @@ html.win7-ulw-mode .interact-mode-tile {
   background: linear-gradient(
     180deg,
     rgba(20, 22, 27, 0) 0%,
-    rgba(20, 22, 27, 0.94) 22%,
-    rgba(20, 22, 27, 0.99) 100%
+    rgba(20, 22, 27, 0.98) 14%,
+    #14161b 100%
   );
 }
 
