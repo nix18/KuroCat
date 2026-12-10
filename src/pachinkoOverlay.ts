@@ -496,28 +496,13 @@ export class PachinkoOverlayController {
       : t(source === 'clear' ? 'pachinko.loot_candy_clear' : 'pachinko.loot_candy_chest', { icon });
     el.appendChild(labelSpan);
 
-    const actionBtn = document.createElement('button');
-    actionBtn.type = 'button';
-    actionBtn.className = 'pachinko-loot-btn';
-    actionBtn.textContent = canFeed ? t('pachinko.loot_feed_now') : t('pachinko.loot_celebrate_now');
-    actionBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      actionBtn.blur();
-      this.hideLootPill();
-      if (canFeed) {
-        this.callbacks.onQuickFeedTreat?.(flavor);
-      } else {
-        this.audio.playCelebration();
-        this.callbacks.onPetAction?.('combo_happy', { intensity: 1.4, durationMs: 2400 });
-      }
-    });
-    el.appendChild(actionBtn);
-
+    // Keep the mid-game loot banner purely informational & click-through so it never
+    // interrupts Starlight Pachinko gameplay or steals focus with an in-game feed button.
     el.classList.remove('hidden');
     if (this.lootPillTimer !== null) window.clearTimeout(this.lootPillTimer);
     this.lootPillTimer = window.setTimeout(() => {
       this.hideLootPill();
-    }, 6800);
+    }, 3800);
   }
 
   private hideLootPill(): void {

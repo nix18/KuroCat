@@ -5106,7 +5106,7 @@ async function bootstrap(): Promise<void> {
       const isInsideOverlayUi = (target: EventTarget | null): boolean =>
         Boolean(
           target instanceof HTMLElement &&
-            target.closest('#update-toast, #pachinko-hud-canvas, #pachinko-top-bar, #pachinko-modal, #cafe-top-bar'),
+            target.closest('#update-toast, #pachinko-hud-canvas, #pachinko-top-bar, #pachinko-modal, #pachinko-loot-pill, #cafe-top-bar'),
         );
       window.addEventListener('pointermove', (e) => {
         if (!engine3d || cafeModeActive || isInsideOverlayUi(e.target)) return;
@@ -6328,8 +6328,7 @@ async function bootstrap(): Promise<void> {
           };
           nextCompanionUiHover =
             hitEl(pachinkoTopBarEl) ||
-            hitEl(pachinkoModalEl) ||
-            hitEl(pachinkoController?.getLootPillElement() ?? null);
+            hitEl(pachinkoModalEl);
         }
         if (treatModeActive && performance.now() - lastTreatDomMoveAt > 60) {
           lastTreatClientX = cx;

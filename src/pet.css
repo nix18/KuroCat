@@ -1859,8 +1859,8 @@ html.win7-ulw-mode .santa-hat-bubble::after {
   z-index: 19;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 6px 4px 10px;
+  gap: 6px;
+  padding: 4px 12px;
   border-radius: 999px;
   background: rgba(15, 21, 34, 0.92);
   border: 1px solid rgba(253, 224, 71, 0.55);
@@ -1870,7 +1870,7 @@ html.win7-ulw-mode .santa-hat-bubble::after {
   font-weight: 600;
   white-space: nowrap;
   max-width: calc(100% - 20px);
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .pachinko-loot-text {
