@@ -29,6 +29,7 @@ export interface PachinkoPeg {
   flash: number;
   pulsePhase: number;
   echoTimer: number;
+  echoOwnerId?: number;
   pairId?: number;
   waveAmp?: number;
   waveSpeed?: number;
@@ -1160,6 +1161,7 @@ export class PachinkoSimulation {
     events: PachinkoSimEvent[],
     bonusFactor = 1,
     allowTwinChain = true,
+    allowChainBolt = true,
   ): void {
     peg.flash = 1;
     if (peg.kind !== 'bumper' && !peg.hit) {
@@ -1167,7 +1169,10 @@ export class PachinkoSimulation {
       peg.hitAge = 0;
       this.pegsHitInRun += 1;
       const echoLv = this.getRelicLevel('prism_echo');
-      if (echoLv > 0) peg.echoTimer = 0.25;
+      if (echoLv > 0) {
+        peg.echoTimer = 0.25;
+        peg.echoOwnerId = marble?.id;
+      }
     }
 
     this.combo += 1;
@@ -1224,14 +1229,14 @@ export class PachinkoSimulation {
           maxLife: 0.3,
         });
         this.addFloatingText(twin.x, twin.y - 16, this.labels.twinLink, '#fde047', 1.0);
-        this.scorePegHit(twin, marble, events, 1.25, false);
+        this.scorePegHit(twin, marble, events, 1.25, false, false);
         events.push({ type: 'lightning', combo: this.combo, x: twin.x, y: twin.y });
       }
     }
 
     // Chain Bolt relic: every 3rd hit zaps nearby unhit pegs!
     const boltLv = this.getRelicLevel('chain_bolt');
-    if (boltLv > 0 && marble && marble.hitCount > 0 && marble.hitCount % 3 === 0) {
+    if (allowChainBolt && boltLv > 0 && marble && marble.hitCount > 0 && marble.hitCount % 3 === 0) {
       const targets = this.pegs
         .filter((p) => p.id !== peg.id && p.kind !== 'bumper' && !p.hit)
         .sort((a, b) => Math.hypot(a.x - peg.x, a.y - peg.y) - Math.hypot(b.x - peg.x, b.y - peg.y))
@@ -1247,7 +1252,7 @@ export class PachinkoSimulation {
           life: 0.24,
           maxLife: 0.24,
         });
-        this.scorePegHit(t, null, events, 1.35, false);
+        this.scorePegHit(t, marble, events, 1.35, false, false);
       }
       if (targets.length > 0) {
         events.push({ type: 'lightning', combo: this.combo, x: peg.x, y: peg.y });
@@ -1347,7 +1352,12 @@ export class PachinkoSimulation {
         peg.echoTimer -= dt;
         if (peg.echoTimer <= 0) {
           const echoLv = this.getRelicLevel('prism_echo');
-          const pts = this.addRunScore(25 * echoLv * this.getComboMultiplier());
+          const owner =
+            peg.echoOwnerId !== undefined
+              ? this.marbles.find((m) => m.id === peg.echoOwnerId) ?? null
+              : null;
+          peg.echoOwnerId = undefined;
+          const pts = this.addRunScore(25 * echoLv * this.getComboMultiplier(), owner);
           this.combo += 1;
           if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
           this.addFloatingText(peg.x, peg.y - 12, `💎 +${formatPachinkoScore(pts, this.locale)}`, '#93c5fd', 0.9);
@@ -1563,7 +1573,7 @@ export class PachinkoSimulation {
               for (let i = 0; i < this.pegs.length; i++) {
                 const p = this.pegs[i];
                 if (!p.hit && p.kind !== 'bumper' && Math.hypot(p.x - this.headBumperX, p.y - this.headHaloTopY) <= reach) {
-                  this.scorePegHit(p, m, events, 1.2);
+                  this.scorePegHit(p, m, events, 1.2, true, false);
                 }
               }
             }

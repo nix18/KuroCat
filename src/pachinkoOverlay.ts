@@ -248,7 +248,7 @@ export class PachinkoOverlayController {
 
   stop(): void {
     if (!this.active) return;
-    if (this.persisted.playMode === 'companion') {
+    if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
       this.flushCompanionProgress();
     }
     this.active = false;
@@ -312,7 +312,7 @@ export class PachinkoOverlayController {
 
   setPlayMode(mode: PachinkoPlayMode): void {
     if (this.persisted.playMode === mode) return;
-    if (this.persisted.playMode === 'companion') {
+    if (this.persisted.playMode === 'companion' || this.sim.phase !== 'round_over') {
       this.flushCompanionProgress();
     }
     this.persisted.playMode = mode;
@@ -486,9 +486,21 @@ export class PachinkoOverlayController {
   private tryLaunch(): void {
     if (!this.active || this.persisted.playMode !== 'manual' || this.sim.phase !== 'aiming') return;
     if (this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles <= 0) {
+      const hadRunActivity =
+        this.sim.ballsFiredInRun > 0 ||
+        this.sim.score > 0 ||
+        this.sim.pegsHitInRun > 0 ||
+        this.sim.boardsClearedInRun > 0;
       this.sim.marblesLeft = 0;
+      this.sim.combo = 0;
+      this.sim.feverTimer = 0;
+      if (hadRunActivity) {
+        this.commitRunStats();
+        this.audio.playCelebration();
+      }
       this.sim.phase = 'round_over';
       this.syncModalUI();
+      this.renderToolbar();
       this.emitSnapshot();
       return;
     }
@@ -602,7 +614,13 @@ export class PachinkoOverlayController {
     const deltaScore = Math.max(0, this.sim.score - this.committedCompanionScore);
     const deltaPegs = Math.max(0, this.sim.pegsHitInRun - this.committedCompanionPegs);
     const deltaClears = Math.max(0, this.sim.boardsClearedInRun - this.committedCompanionClears);
-    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0) return false;
+    let hasNewRelic = false;
+    this.sim.activeRelics.forEach((_lv, relicId) => {
+      if (this.persisted.discoveredRelics.indexOf(relicId) < 0) {
+        hasNewRelic = true;
+      }
+    });
+    if (deltaScore === 0 && deltaPegs === 0 && deltaClears === 0 && !hasNewRelic) return false;
 
     this.committedCompanionScore = this.sim.score;
     this.committedCompanionPegs = this.sim.pegsHitInRun;
@@ -670,6 +688,9 @@ export class PachinkoOverlayController {
       } else if (ev.type === 'board_clear') {
         this.audio.playCelebration();
         this.persisted.treatsEarned += 1;
+        if (this.persisted.ruleMode === 'focus') {
+          this.persisted.focusMarbles = Math.min(999, this.persisted.focusMarbles + 1);
+        }
         const flavor = this.rollTreatFlavor('clear');
         this.callbacks.onGrantTreatReward?.(flavor, 1, 'clear');
         this.callbacks.onPetAction?.('combo_happy', { intensity: 1.35, durationMs: 2400 });

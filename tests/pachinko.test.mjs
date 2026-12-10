@@ -366,6 +366,7 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     getBoundingClientRect: () => ({ width: 420, height: 440, left: 0, top: 0 }),
     addEventListener: () => {},
     removeEventListener: () => {},
+    setAttribute: () => {},
     appendChild: () => {},
     remove: () => {},
     getContext: () =>
@@ -474,6 +475,78 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     const charged = types.applySilentTypingCharge(hostPersisted, 1).next;
     ctrl.applyPersistedState(charged);
     assert.ok(ctrl.getSnapshot().totalScore >= 820, 'Post-idle key must NOT wipe flushed companion score');
+
+    // 3. Companion auto_relic discovered with zero remaining score/peg/clear deltas must STILL persist discoveredRelics
+    ctrl.sim.activeRelics.set('prism_echo', 1);
+    ctrl.handleEvents([{ type: 'auto_relic', relicId: 'prism_echo', relicLevel: 1 }]);
+    assert.ok(
+      hostPersisted.discoveredRelics.includes('prism_echo'),
+      'Zero-delta auto_relic must still persist newly discovered relic into discoveredRelics',
+    );
+
+    // 4. Manual Focus mode: board_clear replenishes focusMarbles, and Focus exhaustion on tryLaunch commits run stats!
+    const focusHost = types.normalizePachinkoPersisted({
+      playMode: 'manual',
+      ruleMode: 'focus',
+      focusMarbles: 0,
+      totalScore: 0,
+      highScore: 0,
+    });
+    let focusLatest = focusHost;
+    const focusCtrl = new overlayMod.PachinkoOverlayController(makeEl(), makeEl(), makeEl(), focusHost, {
+      onSnapshotChange(snap) {
+        focusLatest = types.normalizePachinkoPersisted(snap);
+      },
+      onExitRequested() {},
+      onTriggerPetReaction() {},
+      getCharacterTheme: () => ({
+        id: 'black', name: 'Black', isPlaza: false, is3d: false,
+        primary: '#7dd3fc', secondary: '#c4b5fd', glow: '#38bdf8', headwearTier: 'none',
+      }),
+      isSoundMuted: () => true,
+      getSoundVolume: () => 0,
+    });
+    focusCtrl.start();
+    // Board clear in Focus mode must grant +1 focusMarble to match sim.marblesLeft += 1
+    focusCtrl.handleEvents([{ type: 'board_clear', points: 500 }]);
+    assert.equal(focusLatest.focusMarbles, 1, 'board_clear in Focus mode must replenish +1 focusMarble');
+    // Force Focus balance to 0 while run has uncommitted 860 pts and attempt to launch -> must commit run stats!
+    focusCtrl.persisted.focusMarbles = 0;
+    focusCtrl.sim.phase = 'aiming';
+    focusCtrl.sim.marblesLeft = 1;
+    focusCtrl.sim.ballsFiredInRun = 2;
+    focusCtrl.sim.score = 860;
+    focusCtrl.sim.boardsClearedInRun = 1;
+    focusCtrl.tryLaunch();
+    assert.equal(focusCtrl.sim.phase, 'round_over');
+    assert.equal(focusLatest.totalScore, 860, 'Focus exhaustion must commit run score instead of dropping it');
+    assert.equal(focusLatest.highScore, 860);
+    assert.equal(focusLatest.boardsCleared, 1);
+    focusCtrl.dispose();
+
+    // 5. Chain Bolt secondary hits must attribute points to the originating marble's flightScore (without recursing)
+    const boltSim = new phys.PachinkoSimulation(() => 0.42);
+    boltSim.setPlayMode('companion');
+    boltSim.startNewRun('archway', 5, false);
+    boltSim.activeRelics.set('chain_bolt', 1);
+    assert.equal(boltSim.launchFromKeycap(0.3, false, false), true);
+    const targetPeg = boltSim.pegs.find((p) => p.kind === 'normal' && !p.hit);
+    assert.ok(targetPeg);
+    const boltMarble = boltSim.marbles[0];
+    boltMarble.hitCount = 2; // next peg hit will be hitCount === 3 -> triggers Chain Bolt!
+    boltMarble.x = targetPeg.x;
+    boltMarble.y = targetPeg.y + targetPeg.r + boltMarble.r - 1;
+    boltMarble.vx = 0;
+    boltMarble.vy = -120;
+    const boltEvs = boltSim.step(1 / 60);
+    assert.ok(boltEvs.some((e) => e.type === 'lightning'), '3rd peg hit with chain_bolt must trigger lightning');
+    assert.equal(
+      boltMarble.flightScore,
+      boltSim.score,
+      'Chain Bolt secondary hit points must be attributed to originating marble flightScore',
+    );
+    assert.equal(boltSim.bestRunBallScore, boltSim.score);
+
     ctrl.dispose();
   } finally {
     globalThis.window = prevWindow;
