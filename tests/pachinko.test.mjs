@@ -294,7 +294,7 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
   sim.marbles = [{
     id: 99, x: 100, y: sim.height + 30, vx: 0, vy: 200, r: 8,
     isGold: false, gateBoosted: false, tailCrit: false, fromTyping: false,
-    isSplit: false, portalUsed: true, hitCount: 2, stallTime: 0, trail: [],
+    isSplit: false, portalUses: 99, hitCount: 2, stallTime: 0, flightScore: 0, trail: [],
   }];
   const drainEvs = sim.step(1 / 60);
   assert.equal(drainEvs.some((e) => e.type === 'draft_ready'), false);
@@ -319,7 +319,7 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
   compSim.marbles[0].x = compSim.width * 0.1;
   compSim.marbles[0].y = compSim.height + 24;
   compSim.marbles[0].vy = 220;
-  compSim.marbles[0].portalUsed = true;
+  compSim.marbles[0].portalUses = 99;
   const cornerEvs = compSim.step(1 / 60);
   const bucketEv = cornerEvs.find((e) => e.type === 'bucket_bonus');
   assert.ok(bucketEv, 'Expected corner pocket bonus event');
@@ -873,4 +873,97 @@ test('Regression guards: eligible-only relic drafts, companion idle-sleep snapsh
     globalThis.cancelAnimationFrame = prevCaf;
     globalThis.performance = prevPerf;
   }
+});
+
+test('Codex sync guards: centralized fever trigger, Lv.1-3 portal_loop, companion drain pause & mode-switch finalize', async () => {
+  const phys = await loadTsModule('src/pachinkoPhysics.ts');
+
+  // 1. Non-peg hit (head bonk) crossing combo threshold 7 activates Fever immediately instead of skipping === check
+  const feverSim = new phys.PachinkoSimulation(() => 0.42);
+  feverSim.startNewRun('archway', 5, false);
+  feverSim.phase = 'playing';
+  feverSim.combo = 6;
+  feverSim.marbles = [{
+    id: 10,
+    x: feverSim.headBumperX,
+    y: feverSim.headBumperY - feverSim.headBumperR - 2,
+    vx: 20,
+    vy: 180,
+    r: 7,
+    isGold: false,
+    gateBoosted: false,
+    tailCrit: false,
+    fromTyping: false,
+    isSplit: false,
+    portalUses: 0,
+    hitCount: 6,
+    stallTime: 0,
+    flightScore: 0,
+    trail: [],
+  }];
+  const bonkEvs = feverSim.step(1 / 60);
+  assert.equal(feverSim.combo, 7, 'Head bonk should advance combo from 6 to 7');
+  assert.ok(feverSim.feverTimer > 0, 'Crossing combo threshold via head bonk must trigger Fever');
+  assert.ok(bonkEvs.some((e) => e.type === 'fever_start'), 'Must emit fever_start event');
+
+  // 2. portal_loop scales returns across Lv.1-Lv.3 (Lv.2 permits exactly 2 returns, 3rd drain exits)
+  const portalSim = new phys.PachinkoSimulation(() => 0.5);
+  portalSim.startNewRun('archway', 5, false);
+  portalSim.activeRelics.set('portal_loop', 2);
+  portalSim.phase = 'playing';
+  portalSim.marbles = [{
+    id: 20,
+    x: portalSim.width * 0.5,
+    y: portalSim.height + 24,
+    vx: 0,
+    vy: 200,
+    r: 7,
+    isGold: false,
+    gateBoosted: false,
+    tailCrit: false,
+    fromTyping: false,
+    isSplit: false,
+    portalUses: 0,
+    hitCount: 1,
+    stallTime: 0,
+    flightScore: 0,
+    trail: [],
+  }];
+  const p1 = portalSim.step(1 / 60);
+  assert.ok(p1.some((e) => e.type === 'portal' && e.points > 0), 'Lv.2 portal_loop 1st drain should warp with bonus');
+  assert.equal(portalSim.marbles.length, 1);
+  assert.equal(portalSim.marbles[0].portalUses, 1);
+  portalSim.marbles[0].y = portalSim.height + 24;
+  const p2 = portalSim.step(1 / 60);
+  assert.ok(p2.some((e) => e.type === 'portal' && e.points > 0), 'Lv.2 portal_loop 2nd drain should also warp');
+  assert.equal(portalSim.marbles.length, 1);
+  assert.equal(portalSim.marbles[0].portalUses, 2);
+  portalSim.marbles[0].y = portalSim.height + 24;
+  portalSim.step(1 / 60);
+  assert.equal(portalSim.marbles.length, 0, 'Lv.2 portal_loop 3rd drain must exit marble');
+
+  // 3. Companion pauses replacement launches & portal returns while pendingBoardClear drains
+  const drainSim = new phys.PachinkoSimulation(() => 0.42);
+  drainSim.setPlayMode('companion');
+  drainSim.startNewRun('archway', 5, false);
+  drainSim.activeRelics.set('portal_loop', 3);
+  assert.equal(drainSim.launchFromKeycap(0.5, false, false), true);
+  drainSim.pendingBoardClear = true;
+  assert.equal(drainSim.launchFromKeycap(0.4, false, false), false, 'Must pause replacement launches while cleared board drains');
+  drainSim.marbles[0].y = drainSim.height + 24;
+  drainSim.step(1 / 60);
+  assert.equal(drainSim.marbles.length, 0, 'Portal must not warp draining marble back onto an already-cleared board');
+  assert.equal(drainSim.pendingBoardClear, false, 'Drained board must finish clearing and rebuild');
+  assert.equal(drainSim.launchFromKeycap(0.5, false, false), true, 'Launches must resume cleanly after board rebuild');
+
+  // 4. Switching from Manual draft (with pendingBoardClear=true) to Companion finalizes clear & remains launchable
+  const switchSim = new phys.PachinkoSimulation(() => 0.42);
+  switchSim.startNewRun('archway', 5, false);
+  switchSim.pendingBoardClear = true;
+  switchSim.phase = 'draft';
+  switchSim.draftOptions = [];
+  switchSim.setPlayMode('companion');
+  assert.equal(switchSim.pendingBoardClear, false, 'Switching from draft to Companion must finalize pendingBoardClear');
+  assert.equal(switchSim.phase, 'aiming');
+  assert.equal(switchSim.launchFromKeycap(0.5, false, false), true, 'Companion must immediately accept launches after mode switch');
 });

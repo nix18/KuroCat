@@ -49,7 +49,7 @@ export interface PachinkoMarble {
   tailCrit: boolean;
   fromTyping: boolean;
   isSplit: boolean;
-  portalUsed: boolean;
+  portalUses: number;
   hitCount: number;
   stallTime: number;
   flightScore: number;
@@ -287,6 +287,7 @@ export class PachinkoSimulation {
   score = 0;
   ballScore = 0;
   combo = 0;
+  private feverTriggeredInChain = false;
   bestRunCombo = 0;
   bestRunBallScore = 0;
   pegsHitInRun = 0;
@@ -438,7 +439,7 @@ export class PachinkoSimulation {
     this.flightScores.clear();
     this.score = 0;
     this.ballScore = 0;
-    this.combo = 0;
+    this.resetCombo();
     this.bestRunCombo = 0;
     this.bestRunBallScore = 0;
     this.pegsHitInRun = 0;
@@ -466,15 +467,18 @@ export class PachinkoSimulation {
     this.rebuildBoard(boardId);
   }
 
-  setPlayMode(mode: PachinkoPlayMode): void {
+  setPlayMode(mode: PachinkoPlayMode): PachinkoSimEvent[] {
     this.playMode = mode;
+    const events: PachinkoSimEvent[] = [];
     if (mode === 'companion' && (this.phase === 'draft' || this.phase === 'round_over')) {
       if (this.phase === 'draft' && this.draftOptions.length > 0) {
         this.chooseDraftRelic(this.draftOptions[0].spec.id);
-      } else {
-        this.phase = this.marbles.length > 0 || this.hasPendingPrismEcho() ? 'playing' : 'aiming';
       }
+      const transEvs = this.finalizePendingBoardTransition();
+      for (let i = 0; i < transEvs.length; i++) events.push(transEvs[i]);
+      this.phase = this.marbles.length > 0 || this.hasPendingPrismEcho() ? 'playing' : 'aiming';
     }
+    return events;
   }
 
   private resetChest(): void {
@@ -494,11 +498,37 @@ export class PachinkoSimulation {
   setBoard(boardId: PachinkoBoardId): void {
     if (this.marbles.length === 0 && !this.hasPendingPrismEcho()) {
       this.pendingBoardId = null;
+      this.pendingBoardClear = false;
       this.rebuildBoard(boardId);
     } else {
       // Mid-flight or pending-echo board switch applies cleanly the moment current flight & echoes settle!
       this.pendingBoardId = boardId;
     }
+  }
+
+  /** Finalizes any pending board clear or switch when the arena is empty and echoes have settled. */
+  finalizePendingBoardTransition(): PachinkoSimEvent[] {
+    const events: PachinkoSimEvent[] = [];
+    if (this.marbles.length > 0 || this.hasPendingPrismEcho()) return events;
+    const hadPendingClear = this.pendingBoardClear;
+    const needsRebuild =
+      Boolean(this.pendingBoardId) ||
+      hadPendingClear ||
+      (this.goldTotalInBoard > 0 && this.countRemainingGoldPegs() === 0);
+    if (!needsRebuild) return events;
+    const targetBoard = this.pendingBoardId ?? this.boardId;
+    this.pendingBoardId = null;
+    this.pendingBoardClear = false;
+    this.draftOptions = [];
+    this.rebuildBoard(targetBoard);
+    if (this.playMode === 'companion' && hadPendingClear) {
+      const picked = this.autoPickCompanionRelic();
+      if (picked) {
+        events.push({ type: 'auto_relic', relicId: picked.id, relicLevel: picked.level });
+      }
+    }
+    this.resetCombo();
+    return events;
   }
 
   rebuildBoard(boardId: PachinkoBoardId): void {
@@ -717,7 +747,7 @@ export class PachinkoSimulation {
     this.marblesLeft -= 1;
     this.ballsFiredInRun += 1;
     this.ballScore = 0;
-    this.combo = 0;
+    this.resetCombo();
     this.pendingBoardClear = false;
     this.phase = 'playing';
 
@@ -733,7 +763,7 @@ export class PachinkoSimulation {
       tailCrit: false,
       fromTyping: false,
       isSplit: false,
-      portalUsed: false,
+      portalUses: 0,
       hitCount: 0,
       stallTime: 0,
       flightScore: 0,
@@ -746,7 +776,14 @@ export class PachinkoSimulation {
    * Companion / Typing-linked launch: pops a luminous Starball UPWARD right off the pressed keycap!
    */
   launchFromKeycap(keyNormX: number, isGold = false, tailCrit = false): boolean {
-    if (this.marbles.length >= 5) return false;
+    if (
+      this.marbles.length === 0 &&
+      !this.hasPendingPrismEcho() &&
+      (this.pendingBoardClear || this.pendingBoardId)
+    ) {
+      this.finalizePendingBoardTransition();
+    }
+    if (this.marbles.length >= 5 || this.pendingBoardClear || this.pendingBoardId) return false;
     if (this.marbles.length === 0) {
       this.ballScore = 0;
     }
@@ -770,7 +807,7 @@ export class PachinkoSimulation {
       tailCrit,
       fromTyping: true,
       isSplit: false,
-      portalUsed: false,
+      portalUses: 0,
       hitCount: 0,
       stallTime: 0,
       flightScore: 0,
@@ -828,7 +865,9 @@ export class PachinkoSimulation {
     for (let i = 0; i < flipEv.length; i++) events.push(flipEv[i]);
 
     // Keycap updraft nudge on nearby low-flying marbles not already saved by flipper
-    if (!savedByFlipper) {
+    const drainingCompanion =
+      this.playMode === 'companion' && (this.pendingBoardClear || Boolean(this.pendingBoardId));
+    if (!savedByFlipper && !drainingCompanion) {
       for (let i = 0; i < this.marbles.length; i++) {
         const m = this.marbles[i];
         if (m.y > this.height * 0.58 && m.y < this.height - 46 && Math.abs(m.x - kx) < 62 && m.vy > -80) {
@@ -859,27 +898,30 @@ export class PachinkoSimulation {
     const minX = Math.min(baseX, tipX) - 18;
     const maxX = Math.max(baseX, tipX) + 18;
     let saved = false;
+    const drainingCompanion =
+      this.playMode === 'companion' && (this.pendingBoardClear || Boolean(this.pendingBoardId));
 
-    for (let i = 0; i < this.marbles.length; i++) {
-      const m = this.marbles[i];
-      if (m.x >= minX && m.x <= maxX && Math.abs(m.y - this.flipperY) <= 34 && m.vy > -120) {
-        m.vy = -(425 + this.rng() * 55);
-        m.vx = (side === 'left' ? 1 : -1) * (155 + this.rng() * 85);
-        m.y = Math.min(m.y, this.flipperY - 12);
-        this.combo += 1;
-        if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
-        const pts = this.addRunScore(45 * this.getComboMultiplier(), m);
-        this.spawnParticles(m.x, this.flipperY, '#38bdf8', 8);
-        this.addShockwave(m.x, this.flipperY, 30, '#38bdf8');
-        this.addFloatingText(
-          m.x,
-          this.flipperY - 16,
-          `${this.labels.flipperSave} +${formatPachinkoScore(pts, this.locale)}`,
-          '#7dd3fc',
-          0.96,
-        );
-        events.push({ type: 'flipper_save', points: pts, combo: this.combo, x: m.x, y: this.flipperY, side: side === 'left' ? -1 : 1 });
-        saved = true;
+    if (!drainingCompanion) {
+      for (let i = 0; i < this.marbles.length; i++) {
+        const m = this.marbles[i];
+        if (m.x >= minX && m.x <= maxX && Math.abs(m.y - this.flipperY) <= 34 && m.vy > -120) {
+          m.vy = -(425 + this.rng() * 55);
+          m.vx = (side === 'left' ? 1 : -1) * (155 + this.rng() * 85);
+          m.y = Math.min(m.y, this.flipperY - 12);
+          this.advanceCombo(events);
+          const pts = this.addRunScore(45 * this.getComboMultiplier(), m);
+          this.spawnParticles(m.x, this.flipperY, '#38bdf8', 8);
+          this.addShockwave(m.x, this.flipperY, 30, '#38bdf8');
+          this.addFloatingText(
+            m.x,
+            this.flipperY - 16,
+            `${this.labels.flipperSave} +${formatPachinkoScore(pts, this.locale)}`,
+            '#7dd3fc',
+            0.96,
+          );
+          events.push({ type: 'flipper_save', points: pts, combo: this.combo, x: m.x, y: this.flipperY, side: side === 'left' ? -1 : 1 });
+          saved = true;
+        }
       }
     }
     if (saved) {
@@ -916,53 +958,59 @@ export class PachinkoSimulation {
     }
 
     let boostedAny = false;
-    for (let i = 0; i < this.marbles.length; i++) {
-      const m = this.marbles[i];
-      if (m.y > this.height * 0.42) {
-        const dx = targetX - m.x;
-        const dy = targetY - m.y;
+    const drainingCompanion =
+      this.playMode === 'companion' && (this.pendingBoardClear || Boolean(this.pendingBoardId));
+    if (!drainingCompanion) {
+      for (let i = 0; i < this.marbles.length; i++) {
+        const m = this.marbles[i];
+        if (m.y > this.height * 0.42) {
+          const dx = targetX - m.x;
+          const dy = targetY - m.y;
+          const dist = Math.max(20, Math.hypot(dx, dy));
+          const speed = 560;
+          m.vx = (dx / dist) * speed * 0.75 + m.vx * 0.25;
+          m.vy = Math.min(-380, (dy / dist) * speed);
+          m.tailCrit = true;
+          m.r = Math.max(m.r, MARBLE_RADIUS + 0.9);
+          this.spawnParticles(m.x, m.y, '#fde047', 10);
+          this.addShockwave(m.x, m.y, 38, '#fde047');
+          boostedAny = true;
+        }
+      }
+
+      if (!boostedAny && this.playMode === 'companion' && this.marbles.length < 5) {
+        if (this.marbles.length === 0) {
+          this.ballScore = 0;
+        }
+        const startX = (this.tailWhipSide > 0 ? 0.76 : 0.24) * this.width;
+        const startY = this.height * 0.7;
+        const dx = targetX - startX;
+        const dy = targetY - startY;
         const dist = Math.max(20, Math.hypot(dx, dy));
-        const speed = 560;
-        m.vx = (dx / dist) * speed * 0.75 + m.vx * 0.25;
-        m.vy = Math.min(-380, (dy / dist) * speed);
-        m.tailCrit = true;
-        m.r = Math.max(m.r, MARBLE_RADIUS + 0.9);
-        this.spawnParticles(m.x, m.y, '#fde047', 10);
-        this.addShockwave(m.x, m.y, 38, '#fde047');
+        this.phase = 'playing';
+        this.marbles.push({
+          id: this.nextEntityId++,
+          x: startX,
+          y: startY,
+          vx: (dx / dist) * 545,
+          vy: Math.min(-420, (dy / dist) * 565),
+          r: MARBLE_RADIUS + 0.9,
+          isGold: false,
+          gateBoosted: false,
+          tailCrit: true,
+          fromTyping: true,
+          isSplit: false,
+          portalUses: 0,
+          hitCount: 0,
+          stallTime: 0,
+          flightScore: 0,
+          trail: [],
+        });
         boostedAny = true;
       }
     }
 
-    if (!boostedAny && this.playMode === 'companion' && this.marbles.length < 5) {
-      if (this.marbles.length === 0) {
-        this.ballScore = 0;
-      }
-      const startX = (this.tailWhipSide > 0 ? 0.76 : 0.24) * this.width;
-      const startY = this.height * 0.7;
-      const dx = targetX - startX;
-      const dy = targetY - startY;
-      const dist = Math.max(20, Math.hypot(dx, dy));
-      this.phase = 'playing';
-      this.marbles.push({
-        id: this.nextEntityId++,
-        x: startX,
-        y: startY,
-        vx: (dx / dist) * 545,
-        vy: Math.min(-420, (dy / dist) * 565),
-        r: MARBLE_RADIUS + 0.9,
-        isGold: false,
-        gateBoosted: false,
-        tailCrit: true,
-        fromTyping: true,
-        isSplit: false,
-        portalUsed: false,
-        hitCount: 0,
-        stallTime: 0,
-        flightScore: 0,
-        trail: [],
-      });
-      boostedAny = true;
-    }
+    if (drainingCompanion) return events;
 
     const fxX = this.width * (this.tailWhipSide > 0 ? 0.68 : 0.32);
     const fxY = this.height * 0.64;
@@ -1001,7 +1049,7 @@ export class PachinkoSimulation {
     return false;
   }
 
-  private triggerPrismEcho(peg: PachinkoPeg): void {
+  private triggerPrismEcho(peg: PachinkoPeg, events: PachinkoSimEvent[] | null): void {
     peg.echoTimer = 0;
     const echoLv = this.getRelicLevel('prism_echo');
     const ownerId = peg.echoOwnerId;
@@ -1011,9 +1059,8 @@ export class PachinkoSimulation {
         : null;
     peg.echoOwnerId = undefined;
     if (echoLv <= 0) return;
+    this.advanceCombo(events);
     const pts = this.addRunScore(25 * echoLv * this.getComboMultiplier(), owner, ownerId);
-    this.combo += 1;
-    if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
     this.addFloatingText(peg.x, peg.y - 12, `💎 +${formatPachinkoScore(pts, this.locale)}`, '#93c5fd', 0.9);
     this.addShockwave(peg.x, peg.y, 24, '#60a5fa');
   }
@@ -1023,7 +1070,7 @@ export class PachinkoSimulation {
     for (let i = 0; i < this.pegs.length; i++) {
       const peg = this.pegs[i];
       if (peg.echoTimer > 0) {
-        this.triggerPrismEcho(peg);
+        this.triggerPrismEcho(peg, null);
       }
     }
   }
@@ -1161,6 +1208,24 @@ export class PachinkoSimulation {
     return this.feverTimer > 0 ? base * 2 : base;
   }
 
+  public resetCombo(): void {
+    this.combo = 0;
+    this.feverTriggeredInChain = false;
+  }
+
+  private advanceCombo(events: PachinkoSimEvent[] | null): void {
+    this.combo += 1;
+    if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
+    const surgeLv = this.getRelicLevel('combo_surge');
+    const feverThreshold = Math.max(5, FEVER_COMBO_THRESHOLD - surgeLv);
+    if (events && !this.feverTriggeredInChain && this.combo >= feverThreshold) {
+      this.feverTriggeredInChain = true;
+      this.feverTimer = Math.max(this.feverTimer, 5.2 + surgeLv * 1.2);
+      this.addFloatingText(this.width * 0.5, this.headHaloTopY - 6, this.labels.fever, '#fb923c', 1.22);
+      events.push({ type: 'fever_start', combo: this.combo });
+    }
+  }
+
   private spawnParticles(x: number, y: number, color: string, count: number): void {
     const maxTotal = 64;
     for (let i = 0; i < count; i++) {
@@ -1266,16 +1331,7 @@ export class PachinkoSimulation {
       }
     }
 
-    this.combo += 1;
-    if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
-
-    const surgeLv = this.getRelicLevel('combo_surge');
-    const feverThreshold = Math.max(5, FEVER_COMBO_THRESHOLD - surgeLv);
-    if (this.combo === feverThreshold && this.feverTimer <= 0) {
-      this.feverTimer = 5.2 + surgeLv * 1.2;
-      this.addFloatingText(this.width * 0.5, this.headHaloTopY - 6, this.labels.fever, '#fb923c', 1.22);
-      events.push({ type: 'fever_start', combo: this.combo });
-    }
+    this.advanceCombo(events);
 
     const basePts = peg.kind === 'gold' ? 90 : peg.kind === 'bumper' ? 35 : 20;
     const goldBallMult = marble?.isGold ? 2 : 1;
@@ -1442,7 +1498,7 @@ export class PachinkoSimulation {
       if (this.phase !== 'round_over' && peg.echoTimer > 0) {
         peg.echoTimer -= dt;
         if (peg.echoTimer <= 0) {
-          this.triggerPrismEcho(peg);
+          this.triggerPrismEcho(peg, events);
         }
       }
     }
@@ -1560,8 +1616,7 @@ export class PachinkoSimulation {
               this.chest.flash = 1;
               const dmg = m.isGold || m.tailCrit || m.gateBoosted ? 2 : 1;
               this.chest.hp = Math.max(0, this.chest.hp - dmg);
-              this.combo += 1;
-              if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
+              this.advanceCombo(events);
               if (this.chest.hp <= 0) {
                 this.chest.cracked = true;
                 const cPts = this.addRunScore(260 * this.getComboMultiplier(), m);
@@ -1635,9 +1690,8 @@ export class PachinkoSimulation {
             this.hitstopTimer = Math.max(this.hitstopTimer, 0.026);
             this.shakeTimer = 0.14;
             this.shakeAmp = 3.2;
+            this.advanceCombo(events);
             const bonkPts = this.addRunScore(Math.round((hyperLv > 0 ? 115 + hyperLv * 45 : 80) * this.getComboMultiplier()), m);
-            this.combo += 1;
-            if (this.combo > this.bestRunCombo) this.bestRunCombo = this.combo;
             this.spawnParticles(m.x, m.y, '#fde047', 12);
             this.addShockwave(this.headBumperX, this.headHaloTopY + 4, 42, '#fde047');
             this.addFloatingText(
@@ -1659,7 +1713,7 @@ export class PachinkoSimulation {
               }
             }
 
-            if (splitLv > 0 && !m.isSplit && this.marbles.length < 4 + splitLv) {
+            if (splitLv > 0 && !m.isSplit && !this.pendingBoardClear && !this.pendingBoardId && this.marbles.length < 4 + splitLv) {
               m.isSplit = true;
               this.marbles.push({
                 id: this.nextEntityId++,
@@ -1673,7 +1727,7 @@ export class PachinkoSimulation {
                 tailCrit: m.tailCrit,
                 fromTyping: m.fromTyping,
                 isSplit: true,
-                portalUsed: m.portalUsed,
+                portalUses: 0,
                 hitCount: 0,
                 stallTime: 0,
                 flightScore: 0,
@@ -1751,16 +1805,23 @@ export class PachinkoSimulation {
             events.push({ type: 'bucket_bonus', points: bonus, x: m.x, y: this.height - 44 });
           }
 
-          if (portalLv > 0 && !m.portalUsed) {
-            m.portalUsed = true;
+          if (portalLv > 0 && m.portalUses < portalLv && !this.pendingBoardClear && !this.pendingBoardId) {
+            m.portalUses += 1;
             m.y = this.launchOriginY + 12;
             m.x = Math.max(44, Math.min(this.width - 44, this.width - m.x));
             m.vy = 185;
             m.vx = (this.rng() - 0.5) * 165;
             m.trail = [];
+            const portalPts = this.addRunScore(35 * portalLv * this.getComboMultiplier(), m);
             this.addShockwave(m.x, m.y, 32, '#2dd4bf');
-            this.addFloatingText(m.x, m.y + 18, this.labels.portal, '#2dd4bf', 1.0);
-            events.push({ type: 'portal', x: m.x, y: m.y });
+            this.addFloatingText(
+              m.x,
+              m.y + 18,
+              `${this.labels.portal} ${m.portalUses}/${portalLv} +${formatPachinkoScore(portalPts, this.locale)}`,
+              '#2dd4bf',
+              1.0,
+            );
+            events.push({ type: 'portal', points: portalPts, x: m.x, y: m.y });
           } else {
             if (!inCorner && this.playMode === 'manual' && m.hitCount <= 1 && this.marbles.length === 1) {
               events.push({ type: 'gutter_miss', x: m.x, y: this.height - 20 });
@@ -1809,6 +1870,17 @@ export class PachinkoSimulation {
       events.push({ type: 'board_clear', points: clearPts });
     }
 
+    if (this.playMode === 'companion') {
+      const liveMilestone = Math.floor(this.pegsHitInRun / 28);
+      if (liveMilestone > this.companionPegMilestone) {
+        this.companionPegMilestone = liveMilestone;
+        const livePicked = this.autoPickCompanionRelic();
+        if (livePicked) {
+          events.push({ type: 'auto_relic', relicId: livePicked.id, relicLevel: livePicked.level });
+        }
+      }
+    }
+
     if (this.marbles.length === 0) {
       if (this.hasPendingPrismEcho()) {
         return events;
@@ -1837,7 +1909,7 @@ export class PachinkoSimulation {
           this.pendingBoardClear = false;
           this.rebuildBoard(this.boardId);
         }
-        this.combo = 0;
+        this.resetCombo();
         this.phase = 'aiming';
         return events;
       }
@@ -1859,7 +1931,7 @@ export class PachinkoSimulation {
         this.phase = 'aiming';
       } else {
         // Reset stale combo/fever cleanly so Round Over modal sits on a calm frame!
-        this.combo = 0;
+        this.resetCombo();
         this.feverTimer = 0;
         this.phase = 'round_over';
         events.push({ type: 'round_over', points: this.score, combo: this.bestRunCombo });

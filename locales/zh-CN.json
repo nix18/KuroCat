@@ -638,7 +638,7 @@
     "relic_combo_surge": "连击狂潮",
     "relic_combo_surge_desc": "更快触发双倍 Fever 并提倍率上限",
     "relic_portal_loop": "黑洞回环",
-    "relic_portal_loop_desc": "每颗星珠落底后虫洞重投顶部 1 次",
+    "relic_portal_loop_desc": "每颗星珠落底后按等级经星门重投顶部 1–3 次并获加分",
     "relic_prism_echo": "棱镜余震",
     "relic_prism_echo_desc": "撞碎星钉 0.25 秒后触发水晶余震连击",
     "close_title": "退出弹珠工坊 (Esc)",

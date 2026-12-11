@@ -638,7 +638,7 @@
     "relic_combo_surge": "コンボ狂熱",
     "relic_combo_surge_desc": "Faster ×2 Fever & higher cap",
     "relic_portal_loop": "ワームホール",
-    "relic_portal_loop_desc": "Warps each dropped marble back to top once",
+    "relic_portal_loop_desc": "Lvに応じ各球1〜3回下端から上部へワープ＋加点",
     "relic_prism_echo": "プリズム残響",
     "relic_prism_echo_desc": "Hit pegs echo bonus crystal points + combo",
     "close_title": "パチンコ工房を閉じる (Esc)",

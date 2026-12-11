@@ -638,7 +638,7 @@
     "relic_combo_surge": "Combo Surge",
     "relic_combo_surge_desc": "Faster ×2 Fever & higher cap",
     "relic_portal_loop": "Portal Loop",
-    "relic_portal_loop_desc": "Warps each dropped marble back to top once",
+    "relic_portal_loop_desc": "레벨에 따라 각 구슬 1~3회 상단 워프 및 보너스 점수",
     "relic_prism_echo": "Prism Echo",
     "relic_prism_echo_desc": "Hit pegs echo bonus crystal points + combo",
     "close_title": "파칭코 공방 닫기 (Esc)",

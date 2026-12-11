@@ -176,8 +176,10 @@ export class PachinkoOverlayController {
       discoveredRelics: next.discoveredRelics.slice(),
       unlockedThemes: next.unlockedThemes.slice(),
     };
-    this.sim.setPlayMode(this.persisted.playMode);
+    const modeEvs = this.sim.setPlayMode(this.persisted.playMode);
+    this.syncGoldEligibility();
     if (this.active) {
+      if (modeEvs.length > 0) this.handleEvents(modeEvs);
       if (this.sim.boardId !== this.persisted.boardId) {
         this.sim.setBoard(this.persisted.boardId);
       }
@@ -340,10 +342,11 @@ export class PachinkoOverlayController {
       this.flushCompanionProgress();
     }
     this.persisted.playMode = mode;
-    this.sim.setPlayMode(mode);
+    const modeEvs = this.sim.setPlayMode(mode);
     // Emit snapshot before syncing capture so main.ts always sees the new playMode immediately!
     this.emitSnapshot();
     if (this.active) {
+      if (modeEvs.length > 0) this.handleEvents(modeEvs);
       this.syncCanvasInteractionMode();
       if (mode === 'manual' && this.sim.marbles.length === 0) {
         this.beginFreshRun();
@@ -468,11 +471,12 @@ export class PachinkoOverlayController {
   private advanceCompanionLaunch(weight: number, normX: number, isLeftHalf: boolean): void {
     this.companionKeyCounter += Math.max(1, Math.round(weight));
     if (this.companionKeyCounter >= KEYS_PER_COMPANION_LAUNCH) {
-      this.companionKeyCounter = this.companionKeyCounter % KEYS_PER_COMPANION_LAUNCH;
       const useGold = this.persisted.chargedGoldMarbles > 0;
       if (this.sim.launchFromKeycap(normX, useGold, false)) {
+        this.companionKeyCounter = Math.max(0, this.companionKeyCounter - KEYS_PER_COMPANION_LAUNCH);
         if (useGold) {
           this.persisted.chargedGoldMarbles = Math.max(0, this.persisted.chargedGoldMarbles - 1);
+          this.syncGoldEligibility();
         }
         this.persisted.typingLaunches += 1;
         this.audio.playLaunch();
@@ -483,6 +487,17 @@ export class PachinkoOverlayController {
         });
         this.flushCompanionProgress();
         this.emitSnapshot();
+      }
+      this.companionKeyCounter = Math.min(this.companionKeyCounter, KEYS_PER_COMPANION_LAUNCH * 2);
+    }
+  }
+
+  private syncGoldEligibility(): void {
+    const nextGold = this.persisted.chargedGoldMarbles > 0;
+    if (this.sim.nextBallIsGold !== nextGold) {
+      this.sim.nextBallIsGold = nextGold;
+      if (this.active && this.rafId === null) {
+        this.draw();
       }
     }
   }
@@ -521,7 +536,7 @@ export class PachinkoOverlayController {
         this.sim.pegsHitInRun > 0 ||
         this.sim.boardsClearedInRun > 0;
       this.sim.marblesLeft = 0;
-      this.sim.combo = 0;
+      this.sim.resetCombo();
       this.sim.feverTimer = 0;
       if (hadRunActivity) {
         this.commitRunStats();
@@ -533,12 +548,13 @@ export class PachinkoOverlayController {
       this.emitSnapshot();
       return;
     }
-    const useGold = this.sim.nextBallIsGold && this.persisted.chargedGoldMarbles > 0;
+    const useGold = this.persisted.chargedGoldMarbles > 0;
     const ok = this.sim.launchMarble(useGold);
     if (!ok) return;
     if (useGold) {
       this.persisted.chargedGoldMarbles = Math.max(0, this.persisted.chargedGoldMarbles - 1);
     }
+    this.syncGoldEligibility();
     if (this.persisted.ruleMode === 'focus') {
       this.persisted.focusMarbles = Math.max(0, this.persisted.focusMarbles - 1);
     }
@@ -708,6 +724,7 @@ export class PachinkoOverlayController {
           MAX_CHARGED_GOLD_MARBLES,
           this.persisted.chargedGoldMarbles + 1,
         );
+        this.syncGoldEligibility();
         const flavor = this.rollTreatFlavor('chest');
         this.callbacks.onGrantTreatReward?.(flavor, 0, 'chest');
         this.callbacks.onPetAction?.('combo_happy', { intensity: 1.25, durationMs: 2100 });
@@ -1493,6 +1510,7 @@ export class PachinkoOverlayController {
   }
 
   private renderToolbar(): void {
+    this.syncGoldEligibility();
     this.barEl.textContent = '';
 
     const dragBtn = document.createElement('button');
@@ -1822,6 +1840,10 @@ export class PachinkoOverlayController {
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     if (!this.active || this.persisted.playMode !== 'manual') return;
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (activeEl && activeEl !== document.body && typeof activeEl.blur === 'function') {
+      activeEl.blur();
+    }
     if (e.button === 2) return;
     if (e.button === 1 || e.altKey) {
       e.preventDefault();
@@ -1869,6 +1891,17 @@ export class PachinkoOverlayController {
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!this.active || this.persisted.playMode !== 'manual') return;
+    const targetEl =
+      e.target && (e.target as Node).nodeType === 1
+        ? (e.target as Element)
+        : typeof document !== 'undefined'
+          ? document.activeElement
+          : null;
+    const onInteractiveControl = Boolean(
+      targetEl &&
+        typeof targetEl.closest === 'function' &&
+        targetEl.closest('button, a, input, select, textarea, [role="button"]'),
+    );
     if (e.key === 'Escape') {
       e.preventDefault();
       this.callbacks.onExitRequested();
@@ -1882,6 +1915,7 @@ export class PachinkoOverlayController {
         this.sim.nudgeAim(-0.08);
         this.wakeLoop();
       } else if (e.key === ' ' || e.key === 'Enter') {
+        if (onInteractiveControl) return;
         e.preventDefault();
         this.tryLaunch();
       }
@@ -1898,6 +1932,7 @@ export class PachinkoOverlayController {
         }
       }
     } else if (this.sim.phase === 'round_over' && (e.key === ' ' || e.key === 'Enter')) {
+      if (onInteractiveControl) return;
       e.preventDefault();
       const isOutFocus = this.persisted.ruleMode === 'focus' && this.persisted.focusMarbles <= 0;
       if (isOutFocus) {
