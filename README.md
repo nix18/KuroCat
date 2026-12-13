@@ -2,8 +2,8 @@
   <img src="docs/kurocat-icon.png" alt="KuroCat" width="76" height="76" />
   <h1>KuroCat — 多角色扩展衍生版</h1>
   <p>
-    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.2.3</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
-    <sub>Rust + Tauri v2 · 3D/2D 官方猫宠 + 奶蛙 3D + 13 款高清 Q 版大头带尾巴角色 + 开源技能广场 &amp; 星轨弹珠工坊 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
+    <strong>基于 <a href="https://github.com/qianyiai/KuroCat">qianyiai/KuroCat</a>（同步至上游 <code>v5.2.4</code>）的跨平台桌面打字宠物 &amp; AI 编程伴侣衍生版</strong><br />
+    <sub>Rust + Tauri v2 · 3D/2D 音乐厅钢琴 &amp; 4K 音游 · 生态鱼缸 · 温暖陪伴 · 13 款高清 Q 版大头带尾巴角色 · 开源技能广场 &amp; 星轨弹珠工坊 v1.1.0 · Windows / macOS / Linux / 麒麟 V10 · 内置 MCP</sub>
   </p>
 
   <p>
@@ -26,7 +26,7 @@
 
 ## 🎬 实机演示
 
-完整保留上游 `v5.2.3` **开源技能广场（猫猫咖啡厅 3D / 今日打字战绩）+ 6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，内置 **13 款统一高清 Q 版大头 + Live2D 视线追踪 + 专属尾巴「第三只手」拍键**角色（`896×1112` RGBA 高清精灵）：除 **4× AI 超分大肥鱼、铃兰·时光花园（蓝金蕾丝蝴蝶结长飘带尾）、奶龙·疯帽子、奶龙·经典原版**外，新增 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 9 款 AI 拟人角色！
+完整保留上游 `v5.2.4` **3D/2D 音乐厅钢琴（26 首经典曲目 + 4K 节奏大师 + MCP 学新曲）、生态鱼缸、温暖陪伴、贴猫 Skill Dock、头顶战报气泡、技能一键更新、阿拉伯语 RTL 支持、开源技能广场（猫猫咖啡厅 3D / 今日打字战绩 / 星轨弹珠台 `KCS-STARLIGHT-PINBALL` v1.1.0）+ 6 款 3D/2D 官方猫咪 + MCP 参数化自定义猫咪**，内置 **13 款统一高清 Q 版大头 + Live2D 视线追踪 + 专属尾巴「第三只手」拍键**角色（`896×1112` RGBA 高清精灵）：除 **4× AI 超分大肥鱼、铃兰·时光花园（蓝金蕾丝蝴蝶结长飘带尾）、奶龙·疯帽子、奶龙·经典原版**外，新增 **豆包、GPT·白龙娘、Gemini·星光偶像（粉/金异瞳）、咕咕嘎嘎、Grok·哥特双马尾、Qwen·青紫华裳、Kimi·月相少女、GLM·智谱狐娘、MiniMax·海螺娘** 9 款 AI 拟人角色！
 
 <table>
   <tr>
@@ -81,7 +81,7 @@
     <img src="docs/skills-demo.webp" alt="同步上游 v5.2.3 开源技能生态：猫猫咖啡厅 3D 吧台拉花与今日打字战绩" width="660" />
   </a>
   <br />
-  <strong>🧩 同步上游 v5.2.3 开源技能广场：一键技能码安装 ☕ 猫猫咖啡厅（<code>KCS-CAT-CAFE</code>）与 📊 今日打字战绩（<code>KCS-DAILY-STATS</code>），零外网沙箱运行</strong>
+  <strong>🧩 同步上游 v5.2.4 开源技能广场：一键技能码安装 &amp; 一键更新，内置 🔮 星轨弹珠台 2.0（<code>KCS-STARLIGHT-PINBALL</code> v1.1.0，支持贴猫 Skill Dock 与头顶战报气泡）、🎹 猫猫音乐厅钢琴、☕ 猫猫咖啡厅（<code>KCS-CAT-CAFE</code>）与 📊 今日打字战绩（<code>KCS-DAILY-STATS</code>），零外网沙箱运行</strong>
 </div>
 
 <br />
@@ -116,7 +116,7 @@
 
 ## ✨ 衍生版优化与核心特性
 
-在完整继承上游 KuroCat `v5.2.3`（开源技能广场与猫猫咖啡厅 3D / 今日打字战绩、2D/3D/GLB 皮肤广场零断手骨骼修复、Xbox/大肥鱼手柄增强、Wayland 全局输入授权与 MCP 9 语种气泡、帆船钓鱼与 1% 黄金皇冠、3D 奶蛙、圣诞织帽、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、Debian 10 / UOS 20 / 银河麒麟 V10 / LoongArch64 原生包）的基础上，本衍生版重点增强：
+在完整继承上游 KuroCat `v5.2.4`（3D/2D 猫猫音乐厅钢琴与 4K 节奏大师、生态桌面鱼缸、温暖陪伴台灯与互动气泡、贴猫 Skill Dock 与头顶技能气泡、右键技能一键更新、阿拉伯语 `ar-EG` RTL 支持、Win7 可选 3D ULW 渲染、麒麟 V10 WebKitGTK 自动恢复、开源技能广场与猫猫咖啡厅 3D / 今日打字战绩、2D/3D/GLB 皮肤广场零断手骨骼修复、Xbox/大肥鱼手柄增强、Wayland 全局输入授权与 MCP 多语种气泡、帆船钓鱼与黄金/钻石皇冠、3D 奶蛙、圣诞织帽、输密码自动闭眼、OBS 透明源 & Chroma Live 采集、Debian 10 / UOS 20 / 银河麒麟 V10 / LoongArch64 原生包）的基础上，本衍生版重点增强：
 
 - **🔮 星轨打字弹珠 2.0 · 桌宠弹珠工坊（深度打字联动 + 角色强互动 + 跨模式常驻奖励）**：从右键菜单「互动 → 星轨弹珠工坊」一键开启，提供 **✨ 伴随打字（默认桌面穿透、不打断码字）** 与 **🎯 手动瞄准** 双模式无缝切换：
   - **实时打字联动**：全局敲键触发键帽星光波纹、左右半区操控**左右爪星光挡板**救球、每 12 键从对应键帽向上弹出星珠、回车/空格/尾巴键触发专属**「第三只手尾鞭暴击 ×2」**重锤、持续高速打字（≥5 CPS）点燃**码字心流 FEVER ×2**；

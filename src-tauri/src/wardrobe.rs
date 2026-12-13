@@ -68,6 +68,8 @@ pub struct WardrobeImportedSkin {
     pub description: String,
     #[serde(default)]
     pub character_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_type: Option<String>,
     #[serde(default = "default_dims")]
     pub dimensions: Vec<String>,
     #[serde(default = "default_preferred_mode")]
@@ -1361,6 +1363,12 @@ pub fn import_skin_package(
             .map(|s| s.to_string())
     };
 
+    let character_type: Option<String> = obj
+        .get("characterType")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "cat" | "animal" | "anime" | "mascot" | "meme"));
+
     let raw_short_code = obj
         .get("shortCode")
         .and_then(|v| v.as_str())
@@ -1563,6 +1571,7 @@ pub fn import_skin_package(
             .take(160)
             .collect(),
         character_kind,
+        character_type,
         dimensions,
         preferred_mode,
         skin: saved_cat,
@@ -2629,6 +2638,7 @@ mod tests {
             "shortCode": "KC2D-MHBMCA",
             "name": "金链胖奶牛 · 高顶礼帽",
             "characterKind": "sprite_2d",
+            "characterType": "cat",
             "dimensions": ["2d"],
             "preferredMode": "2d",
             "skin": {
@@ -2645,6 +2655,7 @@ mod tests {
         let parsed: WardrobeImportedSkin =
             serde_json::from_value(open_entry).expect("open character json should parse");
         assert_eq!(parsed.character_kind.as_deref(), Some("sprite_2d"));
+        assert_eq!(parsed.character_type.as_deref(), Some("cat"));
         assert!(parsed.has_sprite_2d);
         assert!(!parsed.has_procedural_3d);
         assert!(!parsed.has_glb_3d);
@@ -2653,6 +2664,10 @@ mod tests {
         assert_eq!(
             serialized.get("characterKind").and_then(|v| v.as_str()),
             Some("sprite_2d")
+        );
+        assert_eq!(
+            serialized.get("characterType").and_then(|v| v.as_str()),
+            Some("cat")
         );
         assert_eq!(serialized.get("hasSprite2D").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(serialized.get("hasProcedural3D").and_then(|v| v.as_bool()), Some(false));
@@ -2680,6 +2695,7 @@ mod tests {
             author: "tester".to_string(),
             description: String::new(),
             character_kind: None,
+            character_type: None,
             dimensions: vec![dim.to_string()],
             preferred_mode: dim.to_string(),
             skin: cat,

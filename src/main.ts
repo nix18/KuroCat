@@ -1,4 +1,5 @@
 import './pet.css';
+import { copyTextToClipboard as copyPlainTextToClipboard } from './clipboardText';
 import type { PadPoint } from './trackpad';
 import { syncDeskOptions } from './deskOptions';
 import { invoke } from '@tauri-apps/api/core';
@@ -18,6 +19,16 @@ import {
   type AgentCompanionEvent,
 } from './agentCompanion';
 import { applyPetInteraction, type PetInteractionEvent } from './petInteraction';
+import {
+  OverheadSkillBubbleController,
+  SKILL_HUD_CHANNEL_NAME,
+  normalizeSkillBubbleAccent,
+  type SkillHudBroadcastMessage,
+} from './overheadStack';
+import { SkillDockController } from './skillDock';
+import { STAGE_PRIORITY, StageArbiter } from './core/stageArbiter';
+import { CompanionDirector } from './companion/director';
+import type { CompanionHabitFlags } from './companion/types';
 import {
   DEFAULT_BUILTIN_CATS,
   ROSEWATCH_ID,
@@ -88,6 +99,7 @@ import {
 } from './wardrobeParts2d';
 import {
   createEmptyLoadout,
+  isFelineImportedSkin,
   type AccessoryLoadout,
   type AccessoryPackageSpec,
   type AccessorySlot,
@@ -104,7 +116,13 @@ import type { PlazaCharacter3DInput } from './plazaCharacter3d';
 import type { DesktopFishingController } from './fishingDesktop';
 import type { DesktopFishingController2D } from './fishingDesktop2d';
 import type { DesktopCafeController } from './catCafeDesktop';
+import type {
+  DesktopPianoCallbacks,
+  DesktopPianoController,
+  StoredMcpPianoScore,
+} from './piano/catPianoDesktop';
 import {
+  ALL_FISHING_CATCH_IDS,
   FISHING_STORAGE_KEY,
   cloneFishingSnapshot,
   consumeFishingTreatOnSnapshot,
@@ -124,11 +142,27 @@ import {
   type FishingRuleMode,
   type FishingSnapshot,
   type FishingTreatFlavor,
+  type LiveFishingCatchEvent,
 } from './fishingTypes';
+import {
+  AQUARIUM_CHANNEL_NAME,
+  AQUARIUM_MAX_SLOTS,
+  AQUARIUM_SPECIES_MAP,
+  addCaughtFishToAquarium,
+  calcAquariumTreatYield,
+  loadAquariumState,
+  normalizeAquariumState,
+  saveAquariumState,
+  seedAquariumFromFishingSnapshot,
+  type AquariumCatchEventPayload,
+  type AquariumDockSide,
+  type AquariumState,
+} from './aquariumTypes';
 import type { HandoverStageGeometry, HandoverStageHost } from './handoverStage';
 import { TREAT_FLAVORS, type TreatFlavor, type TreatStatusSnapshot } from './treatTypes';
 import {
   applyDomTranslations,
+  getActiveLocale,
   isMacPlatform,
   isWindowsPlatform,
   localizeBreedName,
@@ -190,6 +224,9 @@ interface AppSettings {
   language?: string;
   treatFlavor?: TreatFlavor;
   treatFedCount?: number;
+  companionMode?: 'quiet' | 'clingy';
+  companionBubbleStyle?: 'text' | 'emoji';
+  companionNightLamp?: boolean;
 }
 
 type InputEvent =
@@ -346,6 +383,9 @@ let settings: AppSettings = {
   language: 'auto',
   treatFlavor: 'tuna',
   treatFedCount: 0,
+  companionMode: 'clingy',
+  companionBubbleStyle: 'text',
+  companionNightLamp: true,
 };
 
 let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
@@ -354,7 +394,7 @@ const canvas = document.getElementById('pet-canvas') as HTMLCanvasElement;
 let canvas3d = document.getElementById('pet-canvas-3d') as HTMLCanvasElement;
 let canvas3dMouseDownListener: ((e: MouseEvent) => void) | null = null;
 let canvas3dMouseMoveListener: ((e: MouseEvent) => void) | null = null;
-let canvas3dMouseLeaveListener: (() => void) | null = null;
+let canvas3dMouseLeaveListener: ((e: MouseEvent) => void) | null = null;
 let canvas3dContextMenuListener: ((e: MouseEvent) => void) | null = null;
 let canvas3dDblClickListener: (() => void) | null = null;
 let canvas3dDirty = false;
@@ -438,7 +478,15 @@ let nameTagComposing = false;
 let nameTagDebounceTimer: number | null = null;
 let lastSyncedTagBreed = '';
 const petStageEl = document.getElementById('pet-stage') as HTMLDivElement | null;
+const skillDockEl = document.getElementById('skill-dock') as HTMLDivElement | null;
+const overheadStackEl = document.getElementById('overhead-stack') as HTMLDivElement | null;
 const agentBubbleEl = document.getElementById('agent-bubble') as HTMLDivElement | null;
+const skillBubbleLaneEl = document.getElementById('skill-bubble-lane') as HTMLDivElement | null;
+const companionBubbleEl = document.getElementById('companion-bubble') as HTMLDivElement | null;
+const companionNightLampEl = document.getElementById('companion-night-lamp') as HTMLDivElement | null;
+const companionGiftChipEl = document.getElementById('companion-gift-chip') as HTMLButtonElement | null;
+const companionLampCloseEl = document.getElementById('companion-lamp-close') as HTMLButtonElement | null;
+const companionWorryBallEl = document.getElementById('companion-worry-ball') as HTMLDivElement | null;
 const santaHatBubbleEl = document.getElementById('santa-hat-bubble') as HTMLDivElement | null;
 const btnSantaHatBubbleCloseEl = document.getElementById(
   'btn-santa-hat-bubble-close',
@@ -454,8 +502,755 @@ let dispose2dTimer: number | null = null;
 const IDLE_2D_DISPOSE_MS = 12000;
 let currentPeekEdge: PeekEdge = 'none';
 let currentPeekPreviewEdge: PeekEdge = 'none';
-let win7AfterRenderHook: (() => void) | null = null;
+let pausedGuardActive = false;
+let win7AfterRenderHook: ((fromAfterRender?: boolean) => void) | null = null;
+let win7ResetFrameCacheFn: (() => void) | null = null;
 const isTauriRuntime = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+const stageArbiter = new StageArbiter();
+const skillDock = new SkillDockController({
+  rootEl: skillDockEl,
+  isTauri: () => isTauriRuntime,
+  onOpenCafe: () => {
+    void startCafeDesktop();
+  },
+  onOpenPiano: () => {
+    void startPianoDesktop();
+  },
+  onVisibilityChange: () => {
+    requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+  },
+});
+const overheadSkillBubbles = new OverheadSkillBubbleController({
+  laneEl: skillBubbleLaneEl,
+  isTauri: () => isTauriRuntime,
+  onLayoutChange: () => {
+    syncStageArbiterState();
+    syncTopInteractiveBannerState();
+    scheduleAgentBubbleLayout();
+    requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+  },
+});
+const skillHudChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(SKILL_HUD_CHANNEL_NAME) : null;
+if (skillHudChannel) {
+  skillHudChannel.onmessage = (ev: MessageEvent<SkillHudBroadcastMessage>) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object' || !msg.skillId) return;
+    if (msg.type === 'bubble-show' && msg.payload) {
+      const p = msg.payload;
+      overheadSkillBubbles.push({
+        id: `skill:${msg.skillId}`,
+        skillId: msg.skillId,
+        icon: typeof p.icon === 'string' ? p.icon : '✨',
+        title: typeof p.title === 'string' ? p.title : '',
+        sub: typeof p.sub === 'string' ? p.sub : '',
+        accent: normalizeSkillBubbleAccent(p.accent),
+        actionLabel: typeof p.actionLabel === 'string' ? p.actionLabel : '',
+        ttlMs: typeof p.ttlMs === 'number' ? p.ttlMs : 12_000,
+      });
+    } else if (msg.type === 'bubble-dismiss') {
+      overheadSkillBubbles.dismissBySkill(msg.skillId);
+    }
+  };
+}
+let companionNightLampActive = false;
+let companionLampHovering = false;
+let companionLampCloseHovering = false;
+let companionLampHideTimer: number | null = null;
+let lastNightLampDismissAt = 0;
+let lastNightLampHitRectKey = 'none';
+let lastCompanionGiftHitRectKey = 'none';
+let exclusiveModeLaunchSeq = 0;
+
+function syncExclusiveSceneActiveToBackend(): void {
+  if (!isTauriRuntime) return;
+  const active = Boolean(fishingSnapshot.active || cafeModeActive || pianoModeActive);
+  void invoke('set_fishing_active', { active }).catch(() => {});
+}
+
+function syncCompanionGiftHitRectToBackend(forceClear = false): void {
+  if (!isTauriRuntime) return;
+  const blocked =
+    forceClear ||
+    !companionGiftChipEl ||
+    companionGiftChipEl.classList.contains('hidden') ||
+    privacyActive ||
+    treatModeActive ||
+    fishingSnapshot.active ||
+    cafeModeActive ||
+    pianoModeActive ||
+    tailPickerOpen ||
+    currentPeekEdge !== 'none';
+  if (blocked || !petStageEl) {
+    if (lastCompanionGiftHitRectKey !== 'none') {
+      lastCompanionGiftHitRectKey = 'none';
+      void invoke('set_companion_gift_hit_rect', { rect: null }).catch(() => {});
+    }
+    return;
+  }
+  const stageRect = petStageEl.getBoundingClientRect();
+  const r = companionGiftChipEl.getBoundingClientRect();
+  if (stageRect.width < 10 || stageRect.height < 10 || r.width < 2 || r.height < 2) {
+    if (lastCompanionGiftHitRectKey !== 'none') {
+      lastCompanionGiftHitRectKey = 'none';
+      void invoke('set_companion_gift_hit_rect', { rect: null }).catch(() => {});
+    }
+    return;
+  }
+  const x0 = Math.max(0, Math.min(1, (r.left - 6 - stageRect.left) / stageRect.width));
+  const y0 = Math.max(0, Math.min(1, (r.top - 6 - stageRect.top) / stageRect.height));
+  const x1 = Math.max(x0, Math.min(1, (r.right + 6 - stageRect.left) / stageRect.width));
+  const y1 = Math.max(y0, Math.min(1, (r.bottom + 6 - stageRect.top) / stageRect.height));
+  const key = `${x0.toFixed(3)},${y0.toFixed(3)},${x1.toFixed(3)},${y1.toFixed(3)}`;
+  if (key === lastCompanionGiftHitRectKey) return;
+  lastCompanionGiftHitRectKey = key;
+  void invoke('set_companion_gift_hit_rect', { rect: [x0, y0, x1, y1] }).catch(() => {});
+}
+
+function syncNightLampHitRectToBackend(forceClear = false): void {
+  if (!isTauriRuntime) return;
+  const blocked =
+    forceClear ||
+    !companionNightLampActive ||
+    privacyActive ||
+    treatModeActive ||
+    fishingSnapshot.active ||
+    cafeModeActive ||
+    pianoModeActive ||
+    tailPickerOpen;
+  if (blocked || !petStageEl) {
+    if (lastNightLampHitRectKey !== 'none') {
+      lastNightLampHitRectKey = 'none';
+      void invoke('set_night_lamp_hit_rect', { rect: null }).catch(() => {});
+    }
+    return;
+  }
+  const stageRect = petStageEl.getBoundingClientRect();
+  if (stageRect.width < 10 || stageRect.height < 10) return;
+
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+
+  const bounds =
+    active3d && engine3d
+      ? engine3d.getNightLampScreenBounds()
+      : engine?.getNightLampScreenBounds() ?? null;
+  if (bounds) {
+    left = Math.min(left, bounds.left - 8);
+    top = Math.min(top, bounds.top - 36); // include the floating × 关灯 pill above the finial
+    right = Math.max(right, bounds.right + 8);
+    bottom = Math.max(bottom, bounds.bottom + 6);
+  } else {
+    const topPt =
+      active3d && engine3d
+        ? engine3d.getNightLampTopClientPoint()
+        : engine?.getNightLampTopClientPoint() ?? null;
+    if (topPt) {
+      left = Math.min(left, topPt.x - 42);
+      top = Math.min(top, topPt.y - 36);
+      right = Math.max(right, topPt.x + 42);
+      bottom = Math.max(bottom, topPt.y + 115);
+    }
+  }
+  if (companionLampCloseEl && !companionLampCloseEl.classList.contains('hidden')) {
+    const r = companionLampCloseEl.getBoundingClientRect();
+    if (r.width > 1 && r.height > 1) {
+      left = Math.min(left, r.left - 8);
+      top = Math.min(top, r.top - 8);
+      right = Math.max(right, r.right + 8);
+      bottom = Math.max(bottom, r.bottom + 14);
+    }
+  }
+
+  if (!Number.isFinite(left) || !Number.isFinite(top)) {
+    // Lamp is locally suppressed (e.g. DaFeiYu, Naiwa standing, Gamepad, Tablet, Open 3D char):
+    // clear any previously sent phantom hit-rect so transparent space stays click-through!
+    if (lastNightLampHitRectKey !== 'none') {
+      lastNightLampHitRectKey = 'none';
+      void invoke('set_night_lamp_hit_rect', { rect: null }).catch(() => {});
+    }
+    return;
+  }
+  const x0 = Math.max(0, Math.min(1, (left - stageRect.left) / stageRect.width));
+  const y0 = Math.max(0, Math.min(1, (top - stageRect.top) / stageRect.height));
+  const x1 = Math.max(x0, Math.min(1, (right - stageRect.left) / stageRect.width));
+  const y1 = Math.max(y0, Math.min(1, (bottom - stageRect.top) / stageRect.height));
+  const key = `${x0.toFixed(3)},${y0.toFixed(3)},${x1.toFixed(3)},${y1.toFixed(3)}`;
+  if (key === lastNightLampHitRectKey) return;
+  lastNightLampHitRectKey = key;
+  void invoke('set_night_lamp_hit_rect', { rect: [x0, y0, x1, y1] }).catch(() => {});
+}
+
+function isPointOverLampClosePill(clientX: number, clientY: number): boolean {
+  if (!companionLampCloseEl || companionLampCloseEl.classList.contains('hidden')) return false;
+  const r = companionLampCloseEl.getBoundingClientRect();
+  return (
+    r.width > 1 &&
+    r.height > 1 &&
+    clientX >= r.left - 8 &&
+    clientX <= r.right + 8 &&
+    clientY >= r.top - 8 &&
+    clientY <= r.bottom + 14
+  );
+}
+
+function hideNightLampClosePillImmediate(): void {
+  if (companionLampHideTimer !== null) {
+    window.clearTimeout(companionLampHideTimer);
+    companionLampHideTimer = null;
+  }
+  companionLampHovering = false;
+  companionLampCloseHovering = false;
+  companionLampCloseEl?.classList.add('hidden');
+  engine3d?.setNightLampHovered(false);
+  engine?.setNightLampHovered(false);
+  syncNightLampHitRectToBackend();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+function positionNightLampClosePill(): boolean {
+  if (!companionLampCloseEl || !petStageEl || !companionNightLampActive) return false;
+  const topPt =
+    active3d && engine3d
+      ? engine3d.getNightLampTopClientPoint()
+      : engine?.getNightLampTopClientPoint() ?? null;
+  if (!topPt) return false;
+  const stageRect = petStageEl.getBoundingClientRect();
+  if (stageRect.width < 10 || stageRect.height < 10) return false;
+  const relX = Math.max(28, Math.min(stageRect.width - 28, topPt.x - stageRect.left));
+  const relY = Math.max(26, Math.min(stageRect.height - 8, topPt.y - stageRect.top - 4));
+  companionLampCloseEl.style.left = `${Math.round(relX)}px`;
+  companionLampCloseEl.style.top = `${Math.round(relY)}px`;
+  return true;
+}
+
+function hitTestNightLampInteractive(clientX: number, clientY: number): boolean {
+  if (
+    !companionNightLampActive ||
+    privacyActive ||
+    treatModeActive ||
+    fishingSnapshot.active ||
+    cafeModeActive ||
+    pianoModeActive ||
+    tailPickerOpen
+  ) {
+    return false;
+  }
+  if (isPointOverLampClosePill(clientX, clientY)) return true;
+  return active3d && engine3d
+    ? engine3d.hitTestNightLampAtClientPoint(clientX, clientY)
+    : engine?.hitTestNightLampAtClientPoint(clientX, clientY) ?? false;
+}
+
+function syncNightLampHoverAt(clientX: number, clientY: number, interactive = true): boolean {
+  if (!interactive || !companionNightLampActive) {
+    if (companionLampHovering || (companionLampCloseEl && !companionLampCloseEl.classList.contains('hidden'))) {
+      hideNightLampClosePillImmediate();
+    }
+    return false;
+  }
+  const overPill = isPointOverLampClosePill(clientX, clientY);
+  const overLamp =
+    !overPill &&
+    !privacyActive &&
+    !treatModeActive &&
+    !fishingSnapshot.active &&
+    !cafeModeActive &&
+    !pianoModeActive &&
+    !tailPickerOpen &&
+    (active3d && engine3d
+      ? engine3d.hitTestNightLampAtClientPoint(clientX, clientY)
+      : engine?.hitTestNightLampAtClientPoint(clientX, clientY) ?? false);
+  const activeHover = overLamp || overPill || companionLampCloseHovering;
+
+  if (activeHover) {
+    if (companionLampHideTimer !== null) {
+      window.clearTimeout(companionLampHideTimer);
+      companionLampHideTimer = null;
+    }
+    companionLampHovering = true;
+    if (active3d && engine3d) engine3d.setNightLampHovered(true);
+    else engine?.setNightLampHovered(true);
+    if (companionLampCloseEl && positionNightLampClosePill()) {
+      const wasHidden = companionLampCloseEl.classList.contains('hidden');
+      companionLampCloseEl.classList.remove('hidden');
+      syncNightLampHitRectToBackend();
+      if (wasHidden) requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+    }
+    return true;
+  }
+
+  if (companionLampHovering) {
+    companionLampHovering = false;
+    engine3d?.setNightLampHovered(false);
+    engine?.setNightLampHovered(false);
+    if (companionLampHideTimer === null && companionLampCloseEl && !companionLampCloseEl.classList.contains('hidden')) {
+      companionLampHideTimer = window.setTimeout(() => {
+        companionLampHideTimer = null;
+        if (!companionLampHovering && !companionLampCloseHovering) {
+          companionLampCloseEl?.classList.add('hidden');
+          syncNightLampHitRectToBackend();
+          requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+        }
+      }, 260);
+    }
+  }
+  return false;
+}
+
+function dismissNightLampInteractive(): boolean {
+  const now = performance.now();
+  if (now - lastNightLampDismissAt < 350) return false;
+  if (!companionNightLampActive) return false;
+  lastNightLampDismissAt = now;
+  hideNightLampClosePillImmediate();
+  syncNightLampHitRectToBackend(true);
+  companionDirector?.dismissNightLampForEvening();
+  return true;
+}
+
+if (companionLampCloseEl) {
+  companionLampCloseEl.addEventListener('mousedown', (ev) => {
+    ev.stopPropagation();
+    if (ev.button === 0) {
+      ev.preventDefault();
+      dismissNightLampInteractive();
+    }
+  });
+  companionLampCloseEl.addEventListener('pointerdown', (ev) => {
+    ev.stopPropagation();
+    if (ev.button === 0) {
+      ev.preventDefault();
+      dismissNightLampInteractive();
+    }
+  });
+  companionLampCloseEl.addEventListener('mouseenter', () => {
+    companionLampCloseHovering = true;
+    if (companionLampHideTimer !== null) {
+      window.clearTimeout(companionLampHideTimer);
+      companionLampHideTimer = null;
+    }
+  });
+  companionLampCloseEl.addEventListener('mouseleave', () => {
+    companionLampCloseHovering = false;
+    if (!companionLampHovering) {
+      companionLampHideTimer = window.setTimeout(() => {
+        companionLampHideTimer = null;
+        if (!companionLampHovering && !companionLampCloseHovering) {
+          companionLampCloseEl?.classList.add('hidden');
+          syncNightLampHitRectToBackend();
+          requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+        }
+      }, 220);
+    }
+  });
+  companionLampCloseEl.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    dismissNightLampInteractive();
+  });
+}
+let latestCompanionHabits: CompanionHabitFlags = { chinAnticipate: false, tailGuard: false };
+let companionDirector: CompanionDirector | null = null;
+
+function syncStageArbiterState(): void {
+  stageArbiter.setClaim('privacy', STAGE_PRIORITY.PRIVACY, Boolean(privacyActive));
+  stageArbiter.setClaim('peek', STAGE_PRIORITY.PHYSICAL, currentPeekEdge !== 'none');
+  stageArbiter.setClaim('fishing', STAGE_PRIORITY.EXCLUSIVE, Boolean(fishingSnapshot.active));
+  stageArbiter.setClaim('cafe', STAGE_PRIORITY.EXCLUSIVE, Boolean(cafeModeActive));
+  stageArbiter.setClaim('piano', STAGE_PRIORITY.EXCLUSIVE, Boolean(pianoModeActive));
+  stageArbiter.setClaim('treat', STAGE_PRIORITY.EXCLUSIVE, Boolean(treatModeActive));
+  stageArbiter.setClaim('tail-picker', STAGE_PRIORITY.EXCLUSIVE, Boolean(tailPickerOpen));
+  stageArbiter.setClaim('game', STAGE_PRIORITY.EXCLUSIVE, Boolean(gameActive));
+  stageArbiter.setClaim('paused', STAGE_PRIORITY.EXCLUSIVE, Boolean(pausedGuardActive));
+  stageArbiter.setClaim(
+    'ai-bubble',
+    STAGE_PRIORITY.AI_BUBBLE,
+    Boolean(agentCompanion && agentCompanion.getActiveSessionCount() > 0),
+  );
+  stageArbiter.setClaim('skill-bubble', STAGE_PRIORITY.COMPANION, overheadSkillBubbles.isVisible());
+}
+
+function syncSkillDockState(): void {
+  syncStageArbiterState();
+  skillDock.setSuppressed({
+    fishing: Boolean(fishingSnapshot.active),
+    cafe: Boolean(cafeModeActive),
+    piano: Boolean(pianoModeActive),
+    treat: Boolean(treatModeActive),
+    tailPicker: Boolean(tailPickerOpen),
+    peek: currentPeekEdge !== 'none',
+    privacy: Boolean(privacyActive),
+    paused: Boolean(pausedGuardActive),
+  });
+  overheadSkillBubbles.setSuppressed(
+    Boolean(
+      privacyActive ||
+        currentPeekEdge !== 'none' ||
+        fishingSnapshot.active ||
+        cafeModeActive ||
+        pianoModeActive ||
+        treatModeActive ||
+        tailPickerOpen ||
+        pausedGuardActive,
+    ),
+  );
+}
+
+let dualTrackDemoActive = false;
+
+function createDualTrackDevTools() {
+  const pushSampleSkill = (preset: 'workday' | 'hydrate' | 'pomodoro' = 'workday') => {
+    const snap = skillDock.getSnapshot();
+    const keys = Math.max(snap.totalKeys, 2611).toLocaleString();
+    if (preset === 'workday') {
+      overheadSkillBubbles.push({
+        id: 'dev-sample:workday',
+        skillId: 'daily-typing-report',
+        icon: '🌆',
+        title: `18:30 下班啦！今日狂敲 ${keys} 键`,
+        sub: 'KCS-DAILY-STATS · 点击打开今日打字战绩卡',
+        accent: 'violet',
+        actionLabel: '打开战绩',
+        ttlMs: 18_000,
+      });
+    } else if (preset === 'hydrate') {
+      overheadSkillBubbles.push({
+        id: 'dev-sample:hydrate',
+        icon: '💧',
+        title: '连续敲键 50 分钟啦，喝口温水歇会儿？',
+        sub: 'KCS-HYDRATE · 头顶统一防撞栈 L2 提醒',
+        accent: 'sky',
+        actionLabel: '+1 杯',
+        ttlMs: 16_000,
+        onAction: () => {
+          if (active3d && engine3d) engine3d.triggerHappyDemo(2.0);
+          else engine?.triggerHappyDemo(2000);
+        },
+      });
+    } else {
+      overheadSkillBubbles.push({
+        id: 'dev-sample:pomodoro',
+        icon: '🍅',
+        title: '25 分钟专注达成！起身活动 5 分钟',
+        sub: 'KCS-POMODORO · 脚下倒计时联动提醒',
+        accent: 'amber',
+        actionLabel: '开始休息',
+        ttlMs: 16_000,
+      });
+    }
+  };
+
+  const stress = () => {
+    dualTrackDemoActive = true;
+    skillDock.enableDemoPreview({
+      totalKeys: Math.max(skillDock.getSnapshot().totalKeys, 2611),
+      totalClicks: Math.max(skillDock.getSnapshot().totalClicks, 989),
+      extraChips: [
+        {
+          id: 'salary-report',
+          accent: 'lime',
+          valueText: '¥148.62',
+          tooltip: '今日摸鱼赚薪 · 双轨压测示例槽位',
+        },
+      ],
+    });
+    agentCompanion.handleEvent({
+      kind: 'status',
+      source: 'Claude',
+      session: 'Claude',
+      status: 'working',
+      text: '正在重构统一防撞栈并运行测试…',
+      cost: 0.04,
+      inputTokens: 12400,
+      outputTokens: 1800,
+      cacheReadTokens: 10200,
+      autoType: false,
+      ttlMs: 120_000,
+    });
+    agentCompanion.handleEvent({
+      kind: 'status',
+      source: 'Codex',
+      session: 'Codex',
+      status: 'thinking',
+      text: '正在核验窄窗 Headroom 扩容边界…',
+      autoType: false,
+      ttlMs: 120_000,
+    });
+    pushSampleSkill('hydrate');
+    pushSampleSkill('workday');
+    syncSkillDockState();
+    scheduleAgentBubbleLayout(true);
+  };
+
+  const clear = () => {
+    dualTrackDemoActive = false;
+    skillDock.disableDemoPreview();
+    overheadSkillBubbles.clear();
+    agentCompanion.handleEvent({ kind: 'status', session: 'Claude', status: 'idle' });
+    agentCompanion.handleEvent({ kind: 'status', session: 'Codex', status: 'idle' });
+    syncSkillDockState();
+    scheduleAgentBubbleLayout(true);
+  };
+
+  const toggleStress = () => {
+    if (dualTrackDemoActive) clear();
+    else stress();
+  };
+
+  const audit = () => {
+    const els: HTMLElement[] = [];
+    document
+      .querySelectorAll<HTMLElement>(
+        '#agent-bubble > .agent-bubble, #skill-bubble-lane > *, #companion-bubble:not(.hidden), #santa-hat-bubble:not(.hidden), #update-toast:not(.hidden), #skill-dock:not(.hidden) .skill-dock-tray',
+      )
+      .forEach((el) => {
+        if (el.offsetParent !== null && el.offsetWidth > 0 && el.offsetHeight > 0) {
+          els.push(el);
+        }
+      });
+    let overlapPairs = 0;
+    let overlapAreaPx = 0;
+    const rects = els.map((e) => e.getBoundingClientRect());
+    for (let i = 0; i < rects.length; i += 1) {
+      for (let j = i + 1; j < rects.length; j += 1) {
+        const iw = Math.min(rects[i].right, rects[j].right) - Math.max(rects[i].left, rects[j].left);
+        const ih = Math.min(rects[i].bottom, rects[j].bottom) - Math.max(rects[i].top, rects[j].top);
+        if (iw > 1.5 && ih > 1.5) {
+          overlapPairs += 1;
+          overlapAreaPx += Math.round(iw * ih);
+        }
+      }
+    }
+    return {
+      visibleCount: els.length,
+      overlapPairs,
+      overlapAreaPx,
+      headroomTopLog: appliedBubbleHeadroomLog,
+      apronHorizLog: appliedBubbleLeftLog + appliedBubbleRightLog,
+      dockVisible: skillDock.getSnapshot().visible,
+    };
+  };
+
+  return { stress, clear, toggleStress, pushSampleSkill, audit };
+}
+
+function mountCompanionLocalhostBar(dualTrack: ReturnType<typeof createDualTrackDevTools>): void {
+  if (document.getElementById('companion-localhost-bar')) return;
+
+  // Give browser localhost preview a realistic desktop pet stage + dark desk backdrop + bottom single-row trigger bar
+  // so every bubble lane (AI L1 / Skill L2 / Companion L3) above the cat's head is 100% unobstructed!
+  const styleTag = document.createElement('style');
+  styleTag.id = 'companion-localhost-demo-style';
+  styleTag.textContent = `
+    html, body {
+      background: radial-gradient(circle at 50% 56%, rgba(255, 198, 112, 0.08), transparent 52%), #0b0f17 !important;
+      overflow: hidden !important;
+    }
+    #pet-stage {
+      width: 440px !important;
+      height: 450px !important;
+      left: 50% !important;
+      bottom: 84px !important;
+      transform: translateX(-50%) !important;
+    }
+    #overhead-stack {
+      left: 50% !important;
+      width: 424px !important;
+      max-width: calc(100vw - 24px) !important;
+      bottom: 456px !important;
+      transform: translateX(-50%) !important;
+    }
+    #companion-localhost-bar {
+      position: fixed;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 99999;
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 5px;
+      max-width: calc(100vw - 20px);
+      overflow-x: auto;
+      padding: 7px 10px;
+      border-radius: 13px;
+      background: rgba(16, 20, 29, 0.94);
+      border: 1px solid rgba(255, 204, 128, 0.30);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.52);
+      backdrop-filter: blur(12px);
+      pointer-events: auto;
+      font-family: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    }
+    #companion-localhost-bar::-webkit-scrollbar {
+      height: 4px;
+    }
+    #companion-localhost-bar button:hover {
+      filter: brightness(1.16);
+      transform: translateY(-1px);
+    }
+  `;
+  document.head.appendChild(styleTag);
+  requestAnimationFrame(() => {
+    engine3d?.resize();
+    engine?.resize();
+  });
+
+  // Ensure habits are unlocked in localhost preview so hovering chin/tail works immediately
+  latestCompanionHabits = { chinAnticipate: true, tailGuard: true };
+  engine3d?.setCompanionHabits(latestCompanionHabits);
+  engine?.setCompanionHabits(latestCompanionHabits);
+
+  const bar = document.createElement('div');
+  bar.id = 'companion-localhost-bar';
+
+  const stop = (ev: Event) => ev.stopPropagation();
+  bar.addEventListener('mousedown', stop);
+  bar.addEventListener('pointerdown', stop);
+
+  const statusBadge = document.createElement('span');
+  statusBadge.id = 'companion-localhost-audit';
+  statusBadge.style.cssText = [
+    'position:fixed',
+    'top:12px',
+    'right:16px',
+    'z-index:99999',
+    'font-size:11px',
+    'font-family:ui-monospace,Consolas,monospace',
+    'color:#d4f044',
+    'padding:4px 9px',
+    'border-radius:999px',
+    'background:rgba(16,20,29,0.9)',
+    'border:1px solid rgba(212,240,68,0.34)',
+    'box-shadow:0 4px 14px rgba(0,0,0,0.35)',
+    'white-space:nowrap',
+  ].join(';');
+  statusBadge.textContent = '✓ 0 px² 重叠';
+
+  const refreshAudit = () => {
+    window.setTimeout(() => {
+      scheduleAgentBubbleLayout(true);
+      const a = dualTrack.audit();
+      statusBadge.textContent =
+        a.overlapPairs === 0
+          ? `✓ 0 px² 重叠 · 同屏 ${a.visibleCount} 项`
+          : `⚠ 重叠 ${a.overlapPairs} 对 (${a.overlapAreaPx} px²)`;
+      statusBadge.style.color = a.overlapPairs === 0 ? '#d4f044' : '#fb7185';
+    }, 120);
+  };
+
+  let skillCycleIdx = 0;
+  let anniversaryCycleIdx = 0;
+  let aiBubbleOn = false;
+  const skillPresets: Array<'workday' | 'hydrate' | 'pomodoro'> = ['workday', 'hydrate', 'pomodoro'];
+  const anniversaryPresets = [7, 30, 52, 60, 90, 100, 180, 365, 520, 521, 730, 1000];
+
+  const makeBtn = (label: string, onClick: (btn: HTMLButtonElement) => void, tone: 'warm' | 'cyan' | 'muted' = 'warm') => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    const borderCol =
+      tone === 'cyan'
+        ? 'rgba(88,199,255,0.38)'
+        : tone === 'muted'
+          ? 'rgba(255,255,255,0.14)'
+          : 'rgba(255,204,128,0.3)';
+    const bgCol =
+      tone === 'cyan'
+        ? 'rgba(88,199,255,0.12)'
+        : tone === 'muted'
+          ? 'rgba(255,255,255,0.06)'
+          : 'rgba(255,198,112,0.12)';
+    const fgCol = tone === 'cyan' ? '#dff4ff' : tone === 'muted' ? '#d4dce9' : '#ffe9c6';
+    b.style.cssText = [
+      `border:1px solid ${borderCol}`,
+      `background:${bgCol}`,
+      `color:${fgCol}`,
+      'border-radius:8px',
+      'padding:4px 8px',
+      'font-size:11px',
+      'font-weight:600',
+      'line-height:1.25',
+      'cursor:pointer',
+      'white-space:nowrap',
+      'transition:filter 0.12s ease, transform 0.1s ease',
+    ].join(';');
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      onClick(b);
+      refreshAudit();
+    });
+    bar.appendChild(b);
+    return b;
+  };
+
+  makeBtn('☕ 负荷暴涨', () => companionDirector?.previewScene('load_surge'));
+  makeBtn('🏆 破纪录', () => companionDirector?.previewScene('new_record'));
+  makeBtn('🌙 深夜陪熬', () => {
+    companionDirector?.setNightLampPreview(true);
+    companionDirector?.previewScene('late_night');
+  });
+  makeBtn('☀️ 次日哈欠', () => companionDirector?.previewScene('morning_after_late'));
+  makeBtn('💧 专注50分', () => companionDirector?.previewScene('focus_break'));
+  makeBtn('💛 久别重逢', () => companionDirector?.previewScene('reunion'));
+  makeBtn('🎂 纪念日循环', (btn) => {
+    const d = anniversaryPresets[anniversaryCycleIdx % anniversaryPresets.length];
+    anniversaryCycleIdx += 1;
+    const tag = d >= 365 && d % 365 === 0 ? `${d / 365}周年` : d === 52 ? '52.1天' : `${d}天`;
+    btn.textContent = `🎂 ${tag}`;
+    companionDirector?.previewScene('anniversary', d);
+  });
+  makeBtn('🗞️ 拍飞烦恼', () => companionDirector?.previewScene('worry_toss'));
+  makeBtn('🎁 桌角礼物', () => companionDirector?.previewScene('gift_drop'));
+  makeBtn('💡 拉线夜灯', () => companionDirector?.previewScene('night_lamp'), 'warm');
+  makeBtn(
+    '⚡ 叠Skill提醒',
+    () => {
+      const preset = skillPresets[skillCycleIdx % skillPresets.length];
+      skillCycleIdx += 1;
+      dualTrack.pushSampleSkill(preset);
+    },
+    'cyan',
+  );
+  makeBtn(
+    '🤖 叠AI气泡',
+    () => {
+      aiBubbleOn = !aiBubbleOn;
+      agentCompanion.handleEvent({
+        kind: 'status',
+        session: 'Claude',
+        source: 'Claude',
+        status: aiBubbleOn ? 'working' : 'idle',
+        text: aiBubbleOn ? '正在运行单元测试…' : '',
+        autoType: false,
+        ttlMs: 120_000,
+      });
+    },
+    'cyan',
+  );
+  makeBtn(
+    '🧹 清空',
+    () => {
+      aiBubbleOn = false;
+      dualTrack.clear();
+      companionDirector?.hideBubble();
+      companionDirector?.setNightLampPreview(false);
+    },
+    'muted',
+  );
+
+  document.body.appendChild(bar);
+  document.body.appendChild(statusBadge);
+
+  // Open immediately with Companion bubble + Skill reminder stacked together and the cat pulling the vintage lamp ON!
+  window.setTimeout(() => {
+    dualTrack.pushSampleSkill('hydrate');
+    companionDirector?.previewScene('load_surge');
+    companionDirector?.setNightLampPreview(true);
+    refreshAudit();
+  }, 650);
+}
 const stageHost: HandoverStageHost | undefined = isTauriRuntime
   ? {
       begin: async (stageId) => {
@@ -633,13 +1428,28 @@ function persistKnittingState(force = false): void {
 }
 
 function syncTopInteractiveBannerState(): void {
-  const toastOpen = Boolean(updateToastEl && !updateToastEl.classList.contains('hidden'));
+  syncNightLampHitRectToBackend();
+  syncCompanionGiftHitRectToBackend();
+  const toastOpen = Boolean(
+    !privacyActive && updateToastEl && !updateToastEl.classList.contains('hidden'),
+  );
   const santaBubbleOpen = Boolean(
-    santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+    !privacyActive && santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+  );
+  const companionBubbleOpen = Boolean(
+    !privacyActive && companionBubbleEl && !companionBubbleEl.classList.contains('hidden'),
+  );
+  const skillBubbleOpen = Boolean(!privacyActive && overheadSkillBubbles.isVisible());
+  const pianoRhythmHeaderOpen = Boolean(
+    !privacyActive &&
+      pianoModeActive &&
+      document.documentElement.classList.contains('piano-rhythm-active'),
   );
   if (toastOpen) {
     requestAnimationFrame(() => {
-      const stillOpen = Boolean(updateToastEl && !updateToastEl.classList.contains('hidden'));
+      const stillOpen = Boolean(
+        !privacyActive && updateToastEl && !updateToastEl.classList.contains('hidden'),
+      );
       if (!stillOpen) {
         void invoke('set_update_banner_open', { open: false, heightLog: 54 }).catch(() => {});
         return;
@@ -652,7 +1462,14 @@ function syncTopInteractiveBannerState(): void {
   } else {
     void invoke('set_update_banner_open', { open: false, heightLog: 54 }).catch(() => {});
   }
-  void invoke('set_headroom_banner_open', { open: santaBubbleOpen }).catch(() => {});
+  void invoke('set_headroom_banner_open', {
+    open:
+      santaBubbleOpen ||
+      companionBubbleOpen ||
+      skillBubbleOpen ||
+      toastOpen ||
+      pianoRhythmHeaderOpen,
+  }).catch(() => {});
 }
 
 function shouldShowSantaHatBubble(): boolean {
@@ -664,11 +1481,13 @@ function shouldShowSantaHatBubble(): boolean {
       !fishingSnapshot.active &&
       !pachinkoSnapshot.active &&
       !cafeModeActive &&
+      !pianoModeActive &&
       !tailPickerOpen,
   );
 }
 
 function syncSantaHatBubbleUI(): void {
+  syncSkillDockState();
   if (!santaHatBubbleEl) return;
   const show = shouldShowSantaHatBubble();
   const wasHidden = santaHatBubbleEl.classList.contains('hidden');
@@ -717,10 +1536,14 @@ function applyExternalKnittingState(nextRaw: unknown, forceReplace = false): voi
   const prevUnlocked = knittingPersisted.santaHatUnlocked;
   knittingPersisted = next;
 
-  if (next.wearSantaHat && next.santaHatUnlocked && fishingSnapshot.wearCrown) {
+  if (
+    next.wearSantaHat &&
+    next.santaHatUnlocked &&
+    (fishingSnapshot.wearCrown || fishingSnapshot.wearDiamondCrown)
+  ) {
     fishingSnapshot.wearCrown = false;
-    engine3d?.setCrownVisible(false);
-    engine?.setCrownVisible(false);
+    fishingSnapshot.wearDiamondCrown = false;
+    syncCrownOnRenderEngines();
     fishingController?.applySnapshotFromStore(fishingSnapshot);
     syncFishingSnapshotToBackend(true);
   }
@@ -807,8 +1630,24 @@ if (typeof window !== 'undefined') {
   }
 }
 
+function getActiveCrownVariant(): 'gold' | 'diamond' {
+  return fishingSnapshot.diamondCrownUnlocked && fishingSnapshot.wearDiamondCrown
+    ? 'diamond'
+    : 'gold';
+}
+
 function isGoldenCrownActive(): boolean {
-  return Boolean(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  return Boolean(
+    (fishingSnapshot.diamondCrownUnlocked && fishingSnapshot.wearDiamondCrown) ||
+      (fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown),
+  );
+}
+
+function syncCrownOnRenderEngines(): void {
+  const visible = isGoldenCrownActive();
+  const variant = getActiveCrownVariant();
+  engine3d?.setCrownVisible(visible, variant);
+  engine?.setCrownVisible(visible, variant);
 }
 
 function isSantaHatActive(): boolean {
@@ -820,31 +1659,56 @@ function isSantaHatActive(): boolean {
 }
 
 function getRenderWardrobeLoadout(): AccessoryLoadout {
-  const lo = getEffectiveWardrobeLoadout();
+  let lo = getEffectiveWardrobeLoadout();
   if (
-    !isPlazaAccessorySlotSupportedForBreed(settings.catBreed, 'headTop') ||
-    (!isGoldenCrownActive() && !isSantaHatActive()) ||
-    !hasPlazaHeadTop(lo)
+    isPlazaAccessorySlotSupportedForBreed(settings.catBreed, 'headTop') &&
+    (isGoldenCrownActive() || isSantaHatActive()) &&
+    hasPlazaHeadTop(lo)
   ) {
-    return lo;
+    const next: AccessoryLoadout = { ...lo, headTop: null };
+    if (lo.customSlotAccessories?.headTop) {
+      const restSlots = { ...lo.customSlotAccessories };
+      delete restSlots.headTop;
+      next.customSlotAccessories = restSlots;
+    }
+    if (lo.communitySlotAccessories?.headTop) {
+      const restCommunity = { ...lo.communitySlotAccessories };
+      delete restCommunity.headTop;
+      next.communitySlotAccessories = restCommunity;
+    }
+    if (lo.communitySlotMeta?.headTop) {
+      const restMeta = { ...lo.communitySlotMeta };
+      delete restMeta.headTop;
+      next.communitySlotMeta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
+    }
+    lo = next;
   }
-  const next: AccessoryLoadout = { ...lo, headTop: null };
-  if (lo.customSlotAccessories?.headTop) {
-    const restSlots = { ...lo.customSlotAccessories };
-    delete restSlots.headTop;
-    next.customSlotAccessories = restSlots;
+  // Piano Mode wears a formal bowtie / cravat by default -> temporarily remove Plaza neck accessories
+  if (isPianoNeckSuppressedNow()) {
+    const next: AccessoryLoadout = { ...lo, neck: null };
+    if (lo.customSlotAccessories?.neck) {
+      const restSlots = { ...lo.customSlotAccessories };
+      delete restSlots.neck;
+      next.customSlotAccessories = restSlots;
+    }
+    if (lo.customSlotMeta?.neck) {
+      const restCustomMeta = { ...lo.customSlotMeta };
+      delete restCustomMeta.neck;
+      next.customSlotMeta = Object.keys(restCustomMeta).length > 0 ? restCustomMeta : undefined;
+    }
+    if (lo.communitySlotAccessories?.neck) {
+      const restCommunity = { ...lo.communitySlotAccessories };
+      delete restCommunity.neck;
+      next.communitySlotAccessories = restCommunity;
+    }
+    if (lo.communitySlotMeta?.neck) {
+      const restMeta = { ...lo.communitySlotMeta };
+      delete restMeta.neck;
+      next.communitySlotMeta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
+    }
+    lo = next;
   }
-  if (lo.communitySlotAccessories?.headTop) {
-    const restCommunity = { ...lo.communitySlotAccessories };
-    delete restCommunity.headTop;
-    next.communitySlotAccessories = restCommunity;
-  }
-  if (lo.communitySlotMeta?.headTop) {
-    const restMeta = { ...lo.communitySlotMeta };
-    delete restMeta.headTop;
-    next.communitySlotMeta = Object.keys(restMeta).length > 0 ? restMeta : undefined;
-  }
-  return next;
+  return lo;
 }
 
 function filterWardrobeLoadoutForBreed(
@@ -965,6 +1829,14 @@ function isActiveOpenCharacter(id?: string): boolean {
       entry.characterKind === 'procedural_3d' ||
       entry.characterKind === 'glb_3d',
   );
+}
+
+function isPurrMutedCharacter(id?: string): boolean {
+  const targetId = id || settings.catBreed || 'black';
+  if (isNonCatBreedId(targetId)) return true;
+  const entry = wardrobeState.importedSkins.find((s) => s.id === targetId);
+  if (!entry) return false;
+  return !isFelineImportedSkin(entry);
 }
 
 function getActivePlazaSprite2D(): Sprite2DSpec | null {
@@ -1202,7 +2074,13 @@ function attachEngine2DAfterRender(target: KuroCatEngine): void {
         });
       }
     }
-    win7AfterRenderHook?.();
+    win7AfterRenderHook?.(true);
+  };
+}
+
+function attachEngine3DAfterRender(target: KuroCatEngine3D): void {
+  target.onAfterRender = () => {
+    win7AfterRenderHook?.(true);
   };
 }
 
@@ -1210,6 +2088,7 @@ function setAllPeekEdge(edge: PeekEdge): void {
   currentPeekEdge = edge;
   engine?.setPeekEdge(edge);
   engine3d?.setPeekEdge(edge);
+  syncSkillDockState();
 }
 
 function setAllPeekPreview(edge: PeekEdge): void {
@@ -1223,9 +2102,18 @@ let lastDragVelSyncAt = 0;
 function syncPetInteractionToLive(ev: PetInteractionEvent): void {
   const now = performance.now();
   if (ev.kind === 'pet') {
+    companionDirector?.recordPetInteraction(ev.zone === 'chin' ? 'chin' : 'head');
     if (now - lastPetSyncAt < 140) return;
     lastPetSyncAt = now;
+  } else if (ev.kind === 'tap') {
+    if (ev.zone === 'tail') companionDirector?.recordPetInteraction('tail');
+    else if (ev.zone === 'nose') companionDirector?.recordPetInteraction('nose');
+    else if (ev.zone === 'chin') companionDirector?.recordPetInteraction('chin');
+    else if (ev.zone === 'head') companionDirector?.recordPetInteraction('head');
   } else if (ev.kind === 'drag' && (typeof ev.vx === 'number' || typeof ev.vy === 'number')) {
+    if (Math.hypot(ev.vx ?? 0, ev.vy ?? 0) > 1.8) {
+      companionDirector?.recordPetInteraction('scruff');
+    }
     if (now - lastDragVelSyncAt < 45) return;
     lastDragVelSyncAt = now;
   }
@@ -1317,12 +2205,14 @@ function handleTreatEngineUpdate(source: '2d' | '3d', st: TreatStatusSnapshot): 
     lastTreatFedCount2d = st.fedCount;
     if (!st.autoDemo) {
       void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      companionDirector?.recordPetInteraction('treat', st.flavor);
       onDesktopTreatFinished(st.flavor);
     }
   } else if (source === '3d' && st.fedCount > lastTreatFedCount3d) {
     lastTreatFedCount3d = st.fedCount;
     if (!st.autoDemo) {
       void invoke('record_treat_fed', { flavor: st.flavor }).catch(() => {});
+      companionDirector?.recordPetInteraction('treat', st.flavor);
       onDesktopTreatFinished(st.flavor);
     }
   }
@@ -1359,6 +2249,7 @@ function startTreatModeDesktop(flavor?: string): void {
   if (isFishingActiveOrStarting()) stopFishingDesktop();
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (isCafeActiveOrStarting()) stopCafeDesktop();
+  if (pianoModeActive) stopPianoDesktop();
   if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
     setAllPeekEdge('none');
     scheduleAgentBubbleLayout();
@@ -1367,6 +2258,7 @@ function startTreatModeDesktop(flavor?: string): void {
 
   treatActiveFlavor = resolved;
   treatModeActive = true;
+  syncSkillDockState();
   treatPointerDown = false;
   lastTreatDomMoveAt = 0;
   canvas.classList.add('treat-mode');
@@ -1756,6 +2648,7 @@ async function startPachinkoDesktop(): Promise<void> {
   if (treatModeActive) cleanupTreatModeDesktop(true);
   if (isFishingActiveOrStarting()) stopFishingDesktop();
   if (isCafeActiveOrStarting()) stopCafeDesktop();
+  if (pianoModeActive) stopPianoDesktop();
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -1778,6 +2671,7 @@ async function startPachinkoDesktop(): Promise<void> {
     treatModeActive ||
     isFishingActiveOrStarting() ||
     isCafeActiveOrStarting() ||
+    pianoModeActive ||
     tailPickerOpen ||
     tailPickerLoading
   ) {
@@ -1952,8 +2846,254 @@ if (typeof window !== 'undefined') {
 const fishingHudCanvasEl = document.getElementById('fishing-hud-canvas') as HTMLCanvasElement | null;
 const fishingTopBarEl = document.getElementById('fishing-top-bar') as HTMLElement | null;
 const fishingCrownChoiceEl = document.getElementById('fishing-crown-choice') as HTMLElement | null;
+const fishingCatchFusionEl = document.getElementById('fishing-catch-fusion-card') as HTMLElement | null;
+const fcfImgEl = document.getElementById('fcf-img') as HTMLImageElement | null;
+const fcfNameEl = document.getElementById('fcf-name') as HTMLElement | null;
+const fcfBadgeEl = document.getElementById('fcf-badge') as HTMLElement | null;
+const fcfMetaEl = document.getElementById('fcf-meta') as HTMLElement | null;
+const fcfBtnTankEl = document.getElementById('fcf-btn-tank') as HTMLButtonElement | null;
+const fcfBtnTreatEl = document.getElementById('fcf-btn-treat') as HTMLButtonElement | null;
+const fcfTimerFillEl = document.getElementById('fcf-timer-fill') as HTMLElement | null;
 
 let fishingSnapshot: FishingSnapshot = loadFishingSnapshot();
+let aquariumState: AquariumState = loadAquariumState();
+let aquariumHydrated = false;
+const aquariumBroadcastChannel =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(AQUARIUM_CHANNEL_NAME) : null;
+
+const CATCH_DECISION_MS = 3500;
+let pendingCatchEvent: LiveFishingCatchEvent | null = null;
+let pendingCatchRemainingMs = 0;
+let pendingCatchHovered = false;
+let pendingCatchLastTickMs = 0;
+let pendingCatchRafId: number | null = null;
+
+function isEnglishLocale(): boolean {
+  const loc = getActiveLocale();
+  return !loc.toLowerCase().startsWith('zh');
+}
+
+function getAquariumPillSnapshot() {
+  const dupCount = aquariumState.tankFish.reduce((sum, f) => sum + Math.max(0, f.extraCount || 0), 0);
+  return {
+    enabled: aquariumState.enabled,
+    count: aquariumState.tankFish.length,
+    maxSlots: aquariumState.maxSlots || AQUARIUM_MAX_SLOTS,
+    duplicateCount: dupCount,
+  };
+}
+
+function syncAquariumStateToBackend(broadcast = true): void {
+  aquariumState = normalizeAquariumState(aquariumState);
+  saveAquariumState(aquariumState);
+  fishingController?.refreshAquariumBadge?.();
+  if (broadcast) {
+    aquariumBroadcastChannel?.postMessage({ type: 'state', state: aquariumState });
+    if (isTauriRuntime && aquariumHydrated) {
+      void invoke('aquarium_sync_state', { snapshot: aquariumState }).catch(() => {});
+    }
+  }
+}
+
+async function syncAquariumWindowForFishingState(): Promise<void> {
+  if (!isTauriRuntime) return;
+  const shouldShow = Boolean(fishingSnapshot.active && aquariumState.enabled);
+  if (shouldShow) {
+    try {
+      const dock = await invoke<{ docked: boolean; dockSide: AquariumDockSide }>('open_aquarium_window');
+      if (dock) {
+        aquariumState.docked = Boolean(dock.docked);
+        aquariumState.dockSide = dock.dockSide === 'left' ? 'left' : 'right';
+        saveAquariumState(aquariumState);
+      }
+    } catch {
+      // ignore if window not yet ready
+    }
+  } else {
+    void invoke('close_aquarium_window').catch(() => {});
+  }
+}
+
+async function setAquariumEnabled(enabled: boolean): Promise<void> {
+  aquariumState.enabled = enabled;
+  syncAquariumStateToBackend(true);
+  await syncAquariumWindowForFishingState();
+}
+
+function closeCatchFusionCard(): void {
+  pendingCatchEvent = null;
+  pendingCatchRemainingMs = 0;
+  pendingCatchHovered = false;
+  if (pendingCatchRafId !== null) {
+    window.cancelAnimationFrame(pendingCatchRafId);
+    pendingCatchRafId = null;
+  }
+  fishingCatchFusionEl?.classList.add('hidden');
+  syncWin7OverlayFn?.(false);
+}
+
+function resolveCatchToTreat(ev: LiveFishingCatchEvent): void {
+  const yieldInfo = calcAquariumTreatYield(ev.speciesId, ev.quality);
+  fishingSnapshot.treatBag[yieldInfo.flavor] =
+    (fishingSnapshot.treatBag[yieldInfo.flavor] ?? 0) + yieldInfo.count;
+  fishingController?.applySnapshotFromStore(fishingSnapshot);
+  syncFishingSnapshotToBackend(true);
+}
+
+function resolveCatchToAquarium(ev: LiveFishingCatchEvent): void {
+  const result = addCaughtFishToAquarium(aquariumState, {
+    speciesId: ev.speciesId,
+    cm: ev.cm,
+    quality: ev.quality,
+  });
+  if (result.tankFullRejected) {
+    resolveCatchToTreat(ev);
+    return;
+  }
+  aquariumState = result.nextState;
+  syncAquariumStateToBackend(true);
+  if (aquariumState.enabled) {
+    const payload: AquariumCatchEventPayload = {
+      speciesId: ev.speciesId,
+      cm: ev.cm,
+      quality: ev.quality,
+      isNew: ev.isNew,
+      fromSide: aquariumState.dockSide,
+      justUpgraded: result.upgradedRecord,
+      isDuplicate: result.wasDuplicate,
+    };
+    if (isTauriRuntime) {
+      void invoke('aquarium_emit_catch', { payload }).catch(() => {});
+    } else {
+      aquariumBroadcastChannel?.postMessage({ type: 'catch', payload });
+    }
+  }
+}
+
+function flushPendingCatchDefault(): void {
+  if (!pendingCatchEvent) return;
+  const ev = pendingCatchEvent;
+  closeCatchFusionCard();
+  resolveCatchToAquarium(ev);
+}
+
+function startCatchFusionCountdown(): void {
+  if (pendingCatchRafId !== null) window.cancelAnimationFrame(pendingCatchRafId);
+  pendingCatchLastTickMs = performance.now();
+  const step = (now: number) => {
+    if (!pendingCatchEvent) {
+      pendingCatchRafId = null;
+      return;
+    }
+    const dtMs = Math.min(100, Math.max(0, now - pendingCatchLastTickMs));
+    pendingCatchLastTickMs = now;
+    if (!pendingCatchHovered) {
+      pendingCatchRemainingMs = Math.max(0, pendingCatchRemainingMs - dtMs);
+    }
+    if (fcfTimerFillEl) {
+      const pct = Math.max(0, Math.min(1, pendingCatchRemainingMs / CATCH_DECISION_MS));
+      fcfTimerFillEl.style.transform = `scaleX(${pct.toFixed(4)})`;
+    }
+    if (pendingCatchRemainingMs <= 0) {
+      flushPendingCatchDefault();
+      return;
+    }
+    pendingCatchRafId = window.requestAnimationFrame(step);
+  };
+  pendingCatchRafId = window.requestAnimationFrame(step);
+}
+
+function handleLiveFishCaught(ev: LiveFishingCatchEvent): void {
+  // Resolve any earlier pending catch cleanly to aquarium first so no catch is ever lost
+  if (pendingCatchEvent) {
+    flushPendingCatchDefault();
+  }
+
+  const alreadyInTank = aquariumState.tankFish.some((f) => f.speciesId === ev.speciesId);
+  if (alreadyInTank && aquariumState.autoExchangeDuplicates) {
+    resolveCatchToTreat(ev);
+    return;
+  }
+
+  if (!fishingCatchFusionEl) {
+    resolveCatchToAquarium(ev);
+    return;
+  }
+
+  const spec = AQUARIUM_SPECIES_MAP[ev.speciesId];
+  const yieldInfo = calcAquariumTreatYield(ev.speciesId, ev.quality);
+  const en = isEnglishLocale();
+  const flavorIcon =
+    yieldInfo.flavor === 'salmon' ? '🍣' : yieldInfo.flavor === 'lobster' ? '🦞' : '🍗';
+  const qualityNames = en ? ['Normal', 'Silver', 'Gold', 'Prismatic'] : ['普通', '银星', '金星', '幻彩'];
+
+  pendingCatchEvent = ev;
+  pendingCatchRemainingMs = CATCH_DECISION_MS;
+  pendingCatchHovered = false;
+
+  if (fcfImgEl) {
+    fcfImgEl.src = spec.spriteUrl;
+    fcfImgEl.alt = en ? spec.nameEn : spec.nameZh;
+  }
+  if (fcfNameEl) {
+    fcfNameEl.textContent = en ? spec.nameEn : spec.nameZh;
+  }
+  if (fcfBadgeEl) {
+    if (ev.isNew) {
+      fcfBadgeEl.textContent = 'NEW';
+      fcfBadgeEl.classList.remove('hidden');
+    } else if (alreadyInTank) {
+      fcfBadgeEl.textContent = en ? 'DUP +1' : '重复 +1';
+      fcfBadgeEl.classList.remove('hidden');
+    } else {
+      fcfBadgeEl.classList.add('hidden');
+    }
+  }
+  if (fcfMetaEl) {
+    const rName = en ? spec.rarityLabelEn : spec.rarityLabelZh;
+    fcfMetaEl.textContent = `${rName} · ${qualityNames[ev.quality]} · ${ev.cm}cm`;
+  }
+  if (fcfBtnTankEl) {
+    fcfBtnTankEl.textContent = en
+      ? alreadyInTank
+        ? '🐠 +1 Tank'
+        : '🐠 Into Tank'
+      : alreadyInTank
+        ? '🐠 重复进缸'
+        : '🐠 噗通进缸';
+  }
+  if (fcfBtnTreatEl) {
+    fcfBtnTreatEl.textContent = en
+      ? `🍖 ${flavorIcon}×${yieldInfo.count}`
+      : `🍖 换 ${flavorIcon}×${yieldInfo.count}`;
+  }
+  if (fcfTimerFillEl) {
+    fcfTimerFillEl.style.transform = 'scaleX(1)';
+  }
+
+  fishingCatchFusionEl.classList.remove('hidden');
+  syncWin7OverlayFn?.(false);
+  startCatchFusionCountdown();
+}
+
+fishingCatchFusionEl?.addEventListener('mouseenter', () => {
+  pendingCatchHovered = true;
+});
+fishingCatchFusionEl?.addEventListener('mouseleave', () => {
+  pendingCatchHovered = false;
+  pendingCatchLastTickMs = performance.now();
+});
+fcfBtnTankEl?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  flushPendingCatchDefault();
+});
+fcfBtnTreatEl?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!pendingCatchEvent) return;
+  const ev = pendingCatchEvent;
+  closeCatchFusionCard();
+  resolveCatchToTreat(ev);
+});
 let fishingController: DesktopFishingLike | null = null;
 let fishingControllerKind: '3d' | '2d' | null = null;
 let fishingControllerEngine: KuroCatEngine3D | KuroCatEngine | null = null;
@@ -1991,19 +3131,50 @@ function buildFishingCallbacks(): DesktopFishingCallbacks {
     onWearCrownChange(wear) {
       const visible = fishingSnapshot.crownUnlocked && wear;
       fishingSnapshot.wearCrown = visible;
+      if (visible) {
+        fishingSnapshot.wearDiamondCrown = false;
+      }
       if (visible && knittingPersisted.wearSantaHat) {
         knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
         persistKnittingState(true);
       }
-      engine3d?.setCrownVisible(visible);
-      engine?.setCrownVisible(visible);
+      syncCrownOnRenderEngines();
       engine?.setSantaHatVisible(isSantaHatActive());
-      if (active3d && engine3d) syncEngine3DState();
-      else if (engine) syncEngine2DState();
+      if (!fishingSnapshot.active) {
+        if (active3d && engine3d) syncEngine3DState();
+        else if (engine) syncEngine2DState();
+      }
+      syncFishingSnapshotToBackend(true);
+    },
+    onWearDiamondCrownChange(wear) {
+      const visible = fishingSnapshot.diamondCrownUnlocked && wear;
+      fishingSnapshot.wearDiamondCrown = visible;
+      if (visible) {
+        fishingSnapshot.wearCrown = false;
+      }
+      if (visible && knittingPersisted.wearSantaHat) {
+        knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
+        persistKnittingState(true);
+      }
+      syncCrownOnRenderEngines();
+      engine?.setSantaHatVisible(isSantaHatActive());
+      if (!fishingSnapshot.active) {
+        if (active3d && engine3d) syncEngine3DState();
+        else if (engine) syncEngine2DState();
+      }
       syncFishingSnapshotToBackend(true);
     },
     onDragWindowRequested() {
       requestFishingWindowDrag?.();
+    },
+    onLiveFishCaught(ev) {
+      handleLiveFishCaught(ev);
+    },
+    onToggleAquariumRequested() {
+      void setAquariumEnabled(!aquariumState.enabled);
+    },
+    getAquariumPillState() {
+      return getAquariumPillSnapshot();
     },
     hasCustomHeadAccessory() {
       if (!isPlazaAccessorySlotSupportedForBreed(settings.catBreed, 'headTop')) return false;
@@ -2052,20 +3223,23 @@ function scheduleFishingIdleDispose(): void {
 
 function syncFishingSnapshotToBackend(immediate = false): void {
   if (isTauriRuntime && !progressHydrated) return;
-  const payload = cloneFishingSnapshot(fishingSnapshot);
-  if (isTauriRuntime) {
-    void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
-  }
+  const flush = () => {
+    if (isTauriRuntime) {
+      const payload = cloneFishingSnapshot(fishingSnapshot);
+      void invoke('sync_fishing_state', { snapshot: payload }).catch(() => {});
+    }
+    saveFishingSnapshot(fishingSnapshot);
+  };
   if (immediate) {
     if (fishingPersistTimer !== null) {
       window.clearTimeout(fishingPersistTimer);
       fishingPersistTimer = null;
     }
-    saveFishingSnapshot(fishingSnapshot);
+    flush();
   } else if (fishingPersistTimer === null) {
     fishingPersistTimer = window.setTimeout(() => {
       fishingPersistTimer = null;
-      saveFishingSnapshot(fishingSnapshot);
+      flush();
     }, 300);
   }
 }
@@ -2091,7 +3265,9 @@ function onDesktopTreatFinished(flavor?: string): void {
 }
 
 function disposeFishingController(): void {
+  flushPendingCatchDefault();
   cancelPendingFishingDispose();
+  exclusiveModeLaunchSeq += 1;
   const prevKind = fishingControllerKind;
   if (fishingController) {
     try {
@@ -2104,50 +3280,53 @@ function disposeFishingController(): void {
     fishingControllerEngine = null;
   }
   if (prevKind === '3d' || prevKind === null) {
-    engine3d?.setExternalRenderHook(null);
-    if (prevKind === '3d') {
-      engine3d?.onExternalResourcesDisposed();
+    if (!cafeModeActive && !pianoModeActive) {
+      engine3d?.setExternalRenderHook(null);
+      if (prevKind === '3d') {
+        engine3d?.onExternalResourcesDisposed();
+      }
     }
     canvas3d.classList.remove('fishing-mode');
   }
   if (prevKind === '2d' || prevKind === null) {
-    engine?.setFishing2DHook(null);
+    if (!cafeModeActive && !pianoModeActive) {
+      engine?.setFishing2DHook(null);
+    }
     canvas.classList.remove('fishing-mode');
   }
   fishingPendingStart = false;
   fishingPendingTestCatch = null;
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
-    if (isTauriRuntime) {
-      void invoke('set_fishing_active', { active: false }).catch(() => {});
-    }
     syncFishingSnapshotToBackend(true);
   }
+  syncExclusiveSceneActiveToBackend();
   agentCompanion.syncExternalActivityState();
+  syncSkillDockState();
 }
 
 function stopFishingDesktop(): void {
-  const wasActive = fishingSnapshot.active || Boolean(fishingController?.isActive());
+  flushPendingCatchDefault();
   fishingStartSeq += 1;
   fishingStartPending = false;
+  exclusiveModeLaunchSeq += 1;
   fishingPendingStart = false;
   fishingPendingTestCatch = null;
   if (fishingController?.isActive()) {
     fishingController.stop();
   }
-  engine3d?.setExternalRenderHook(null);
-  engine?.setFishing2DHook(null);
+  if (!cafeModeActive && !pianoModeActive) {
+    engine3d?.setExternalRenderHook(null);
+    engine?.setFishing2DHook(null);
+  }
   canvas3d.classList.remove('fishing-mode');
   canvas.classList.remove('fishing-mode');
   if (fishingSnapshot.active) {
     fishingSnapshot.active = false;
   }
-  if (wasActive) {
-    if (isTauriRuntime) {
-      void invoke('set_fishing_active', { active: false }).catch(() => {});
-    }
-    syncFishingSnapshotToBackend(true);
-  }
+  syncExclusiveSceneActiveToBackend();
+  void syncAquariumWindowForFishingState();
+  syncFishingSnapshotToBackend(true);
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
   scheduleFishingIdleDispose();
@@ -2238,7 +3417,7 @@ async function ensureFishingController2D(): Promise<DesktopFishingController2D |
 async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> {
   cancelPendingFishingDispose();
   if (privacyActive) {
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    syncExclusiveSceneActiveToBackend();
     return;
   }
   const startSeq = ++fishingStartSeq;
@@ -2249,6 +3428,8 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   if (treatModeActive) cleanupTreatModeDesktop(true);
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
   if (isCafeActiveOrStarting()) stopCafeDesktop();
+  if (pianoModeActive) stopPianoDesktop();
+  const launchSeq = ++exclusiveModeLaunchSeq;
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -2261,10 +3442,12 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
 
   const isStaleStart = () =>
     startSeq !== fishingStartSeq ||
+    launchSeq !== exclusiveModeLaunchSeq ||
     privacyActive ||
     treatModeActive ||
     isPachinkoActiveOrStarting() ||
     isCafeActiveOrStarting() ||
+    pianoModeActive ||
     tailPickerOpen ||
     tailPickerLoading;
 
@@ -2279,17 +3462,14 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     }
     const ctrl = await ensureFishingController3D();
     if (startSeq === fishingStartSeq) fishingStartPending = false;
-    if (isStaleStart()) {
+    if (isStaleStart() || !ctrl || !engine3d || !active3d) {
       if (!fishingSnapshot.active) scheduleFishingIdleDispose();
-      return;
-    }
-    if (!ctrl || !engine3d || !active3d) {
-      void invoke('set_fishing_active', { active: false }).catch(() => {});
+      syncExclusiveSceneActiveToBackend();
       return;
     }
     ctrl.applySnapshotFromStore(fishingSnapshot);
-    engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
-  syncStarOrbitToEngines();
+    syncCrownOnRenderEngines();
+    syncStarOrbitToEngines();
     engine3d.setExternalRenderHook((dt) => {
       ctrl.stepFrame(dt);
     });
@@ -2303,9 +3483,7 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
       const qCatch = q.get('catch') as FishingCatchId | null;
       if (qPhase === 'reeling' || qPhase === 'caught') {
         const catchId: FishingCatchId =
-          qCatch === 'drumstick' || qCatch === 'salmon' || qCatch === 'lobster' || qCatch === 'crown'
-            ? qCatch
-            : 'salmon';
+          qCatch && ALL_FISHING_CATCH_IDS.includes(qCatch) ? qCatch : 'salmon';
         ctrl.debugForcePhase(qPhase, catchId);
       }
     }
@@ -2313,10 +3491,9 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
     fishingSnapshot.active = true;
     agentCompanion.syncExternalActivityState();
     syncSantaHatBubbleUI();
-    if (isTauriRuntime) {
-      void invoke('set_fishing_active', { active: true }).catch(() => {});
-    }
+    syncExclusiveSceneActiveToBackend();
     syncFishingSnapshotToBackend(true);
+    void syncAquariumWindowForFishingState();
     return;
   }
 
@@ -2324,14 +3501,10 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   if (active3d || !engine) {
     activateRenderEngine();
     const loaded = await ensureEngine2D();
-    if (isStaleStart()) {
+    if (isStaleStart() || !loaded || wants3DNow()) {
       if (startSeq === fishingStartSeq) fishingStartPending = false;
       if (!fishingSnapshot.active) scheduleFishingIdleDispose();
-      return;
-    }
-    if (!loaded || wants3DNow()) {
-      if (startSeq === fishingStartSeq) fishingStartPending = false;
-      void invoke('set_fishing_active', { active: false }).catch(() => {});
+      syncExclusiveSceneActiveToBackend();
       return;
     }
     canvas3d.classList.add('hidden');
@@ -2341,16 +3514,13 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   }
   const ctrl2d = await ensureFishingController2D();
   if (startSeq === fishingStartSeq) fishingStartPending = false;
-  if (isStaleStart()) {
+  if (isStaleStart() || !ctrl2d || !engine || active3d) {
     if (!fishingSnapshot.active) scheduleFishingIdleDispose();
-    return;
-  }
-  if (!ctrl2d || !engine || active3d) {
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    syncExclusiveSceneActiveToBackend();
     return;
   }
   ctrl2d.applySnapshotFromStore(fishingSnapshot);
-  engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  syncCrownOnRenderEngines();
   syncStarOrbitToEngines();
   canvas.classList.add('fishing-mode');
   ctrl2d.start();
@@ -2361,10 +3531,9 @@ async function startFishingDesktop(testCatchId?: FishingCatchId): Promise<void> 
   fishingSnapshot.active = true;
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
-  if (isTauriRuntime) {
-    void invoke('set_fishing_active', { active: true }).catch(() => {});
-  }
+  syncExclusiveSceneActiveToBackend();
   syncFishingSnapshotToBackend(true);
+  void syncAquariumWindowForFishingState();
 }
 
 function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
@@ -2445,15 +3614,36 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
       if (!fishingSnapshot.crownUnlocked) return;
       const nextWear = typeof cmd.wear === 'boolean' ? cmd.wear : !fishingSnapshot.wearCrown;
       fishingSnapshot.wearCrown = nextWear;
+      if (nextWear) fishingSnapshot.wearDiamondCrown = false;
       if (nextWear && knittingPersisted.wearSantaHat) {
         knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
         persistKnittingState(true);
       }
-      engine3d?.setCrownVisible(nextWear);
-      engine?.setCrownVisible(nextWear);
+      syncCrownOnRenderEngines();
       engine?.setSantaHatVisible(isSantaHatActive());
       if (fishingController) {
         fishingController.setWearCrown(nextWear);
+      } else {
+        if (active3d && engine3d) syncEngine3DState();
+        else if (engine) syncEngine2DState();
+        syncFishingSnapshotToBackend(true);
+      }
+      break;
+    }
+    case 'toggle-diamond-crown': {
+      if (!fishingSnapshot.diamondCrownUnlocked) return;
+      const nextWear =
+        typeof cmd.wear === 'boolean' ? cmd.wear : !fishingSnapshot.wearDiamondCrown;
+      fishingSnapshot.wearDiamondCrown = nextWear;
+      if (nextWear) fishingSnapshot.wearCrown = false;
+      if (nextWear && knittingPersisted.wearSantaHat) {
+        knittingPersisted = { ...knittingPersisted, wearSantaHat: false };
+        persistKnittingState(true);
+      }
+      syncCrownOnRenderEngines();
+      engine?.setSantaHatVisible(isSantaHatActive());
+      if (fishingController?.setWearDiamondCrown) {
+        fishingController.setWearDiamondCrown(nextWear);
       } else {
         if (active3d && engine3d) syncEngine3DState();
         else if (engine) syncEngine2DState();
@@ -2465,8 +3655,23 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
       if (!fishingSnapshot.goldRodUnlocked) return;
       const nextUse = typeof cmd.use === 'boolean' ? cmd.use : !fishingSnapshot.useGoldRod;
       fishingSnapshot.useGoldRod = nextUse;
+      if (nextUse) fishingSnapshot.useDiamondRod = false;
       fishingController?.setUseGoldRod(nextUse);
       syncFishingSnapshotToBackend(true);
+      break;
+    }
+    case 'toggle-diamond-rod': {
+      if (!fishingSnapshot.diamondRodUnlocked) return;
+      const nextUse = typeof cmd.use === 'boolean' ? cmd.use : !fishingSnapshot.useDiamondRod;
+      fishingSnapshot.useDiamondRod = nextUse;
+      if (nextUse) fishingSnapshot.useGoldRod = false;
+      fishingController?.setUseDiamondRod?.(nextUse);
+      syncFishingSnapshotToBackend(true);
+      break;
+    }
+    case 'toggle-aquarium': {
+      const nextEnabled = typeof cmd.enabled === 'boolean' ? cmd.enabled : !aquariumState.enabled;
+      void setAquariumEnabled(nextEnabled);
       break;
     }
     case 'summon-test':
@@ -2481,6 +3686,16 @@ function handleFishingMenuCommand(cmd: FishingMenuCommand): void {
     case 'cafe-toggle':
       if (cafeModeActive) stopCafeDesktop();
       else void startCafeDesktop();
+      break;
+    case 'piano-start':
+      void startPianoDesktop();
+      break;
+    case 'piano-stop':
+      stopPianoDesktop();
+      break;
+    case 'piano-toggle':
+      if (pianoModeActive) stopPianoDesktop();
+      else void startPianoDesktop();
       break;
   }
 }
@@ -2513,14 +3728,18 @@ function broadcastCafeState(): void {
   } catch {
     // ignore storage errors
   }
+  const todayCups = cafeController?.getSnapshot().todayCups ?? 0;
+  if (todayCups > 0) {
+    skillDock.notifyCafeCups(todayCups);
+  }
   if (isTauriRuntime) {
-    const todayCups = cafeController?.getSnapshot().todayCups ?? 0;
     void emit('kuro-cafe-state', { active: cafeModeActive, todayCups }).catch(() => {});
   }
 }
 
 function disposeCafeController(): void {
   const wasActive = cafeModeActive;
+  exclusiveModeLaunchSeq += 1;
   if (cafeController) {
     try {
       cafeController.dispose();
@@ -2532,12 +3751,14 @@ function disposeCafeController(): void {
   }
   cafeModeActive = false;
   cafePendingStart = false;
-  if (wasActive && !fishingSnapshot.active && isTauriRuntime) {
-    void invoke('set_fishing_active', { active: false }).catch(() => {});
+  if (!fishingSnapshot.active && !pianoModeActive) {
+    engine3d?.setExternalRenderHook(null);
   }
+  syncExclusiveSceneActiveToBackend();
   if (wasActive) {
     broadcastCafeState();
     agentCompanion.syncExternalActivityState();
+    syncSkillDockState();
   }
 }
 
@@ -2545,20 +3766,20 @@ function stopCafeDesktop(): void {
   const wasActive = cafeModeActive || Boolean(cafeController?.isActive());
   cafeStartSeq += 1;
   cafeStartPending = false;
+  exclusiveModeLaunchSeq += 1;
   cafePendingStart = false;
   if (cafeController?.isActive()) {
     cafeController.stop();
   }
   cafeModeActive = false;
-  if (!fishingSnapshot.active) {
+  if (!fishingSnapshot.active && !pianoModeActive) {
     engine3d?.setExternalRenderHook(null);
-    if (wasActive && isTauriRuntime) {
-      void invoke('set_fishing_active', { active: false }).catch(() => {});
-    }
   }
+  syncExclusiveSceneActiveToBackend();
   broadcastCafeState();
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
   if (wasActive && settings.renderMode === '2d' && active3d) {
     activateRenderEngine();
   }
@@ -2604,14 +3825,17 @@ async function ensureCafeController(): Promise<DesktopCafeController | null> {
   return await cafeLoadingPromise;
 }
 
+function isCafeUnsupportedBreedNow(): boolean {
+  return isIllustratedBreed(settings.catBreed) || isActiveOpenCharacter(settings.catBreed);
+}
+
 async function startCafeDesktop(): Promise<void> {
   if (
     privacyActive ||
-    isNonCatBreedId(settings.catBreed) ||
-    isActiveOpenCharacter(settings.catBreed) ||
-    isWin7Ulw ||
+    isCafeUnsupportedBreedNow() ||
     webgl3dUnavailable
   ) {
+    syncExclusiveSceneActiveToBackend();
     return;
   }
   const startSeq = ++cafeStartSeq;
@@ -2622,6 +3846,8 @@ async function startCafeDesktop(): Promise<void> {
   if (treatModeActive) cleanupTreatModeDesktop(true);
   if (isFishingActiveOrStarting()) stopFishingDesktop();
   if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
+  if (pianoModeActive) stopPianoDesktop();
+  const launchSeq = ++exclusiveModeLaunchSeq;
   if (
     currentPeekEdge !== 'none' ||
     (engine?.getPeekEdge() ?? 'none') !== 'none' ||
@@ -2643,18 +3869,21 @@ async function startCafeDesktop(): Promise<void> {
   if (startSeq === cafeStartSeq) cafeStartPending = false;
   if (
     startSeq !== cafeStartSeq ||
+    launchSeq !== exclusiveModeLaunchSeq ||
     privacyActive ||
+    isCafeUnsupportedBreedNow() ||
     treatModeActive ||
     isFishingActiveOrStarting() ||
     isPachinkoActiveOrStarting() ||
+    pianoModeActive ||
     tailPickerOpen ||
-    tailPickerLoading
+    tailPickerLoading ||
+    !ctrl ||
+    !engine3d ||
+    !active3d
   ) {
     cafePendingStart = false;
-    return;
-  }
-  if (!ctrl || !engine3d || !active3d) {
-    cafePendingStart = false;
+    syncExclusiveSceneActiveToBackend();
     return;
   }
 
@@ -2662,12 +3891,486 @@ async function startCafeDesktop(): Promise<void> {
   cafeModeActive = true;
   if (isTauriRuntime) {
     void getCurrentWindow().show().catch(() => {});
-    void invoke('set_fishing_active', { active: true }).catch(() => {});
   }
+  syncExclusiveSceneActiveToBackend();
   ctrl.start();
   broadcastCafeState();
   agentCompanion.syncExternalActivityState();
   syncSantaHatBubbleUI();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+// ---- Desktop 3D Concert Grand Piano Skill (`cat-piano` / `KCS-CAT-PIANO`) ----
+const pianoRhythmCanvasEl = document.getElementById('piano-rhythm-canvas') as HTMLCanvasElement | null;
+const pianoTopBarEl = document.getElementById('piano-top-bar') as HTMLElement | null;
+const PIANO_ACTIVE_STORAGE_KEY = 'kurocat_piano_active_v1';
+try {
+  localStorage.setItem(PIANO_ACTIVE_STORAGE_KEY, '0');
+} catch {
+  // ignore storage errors
+}
+
+let pianoModeActive = false;
+let pianoController: DesktopPianoController | null = null;
+let pianoControllerKind: '3d' | '2d' | null = null;
+let pianoControllerEngine: KuroCatEngine3D | KuroCatEngine | null = null;
+let pianoLoading3dPromise: Promise<DesktopPianoController | null> | null = null;
+let pianoLoading2dPromise: Promise<DesktopPianoController | null> | null = null;
+let pianoPendingStart = false;
+let pianoPendingPieceKey: string | undefined = undefined;
+let latestMcpPianoScores: StoredMcpPianoScore[] = [];
+let lastHandledMcpPianoNonce = 0;
+let appliedPianoTopBarPushY = 0;
+let appliedPianoRhythmLiftY = 0;
+
+function setPianoTopBarPushY(px: number): void {
+  const next = Math.max(0, Math.round(px));
+  if (next === appliedPianoTopBarPushY) return;
+  appliedPianoTopBarPushY = next;
+  if (next > 0) {
+    document.documentElement.style.setProperty('--piano-topbar-push-y', `${next}px`);
+  } else {
+    document.documentElement.style.removeProperty('--piano-topbar-push-y');
+  }
+  pianoController?.syncLayoutMetrics();
+}
+
+function setPianoRhythmLiftY(px: number): void {
+  const next = Math.max(0, Math.round(px));
+  if (next === appliedPianoRhythmLiftY) return;
+  appliedPianoRhythmLiftY = next;
+  if (next > 0) {
+    document.documentElement.style.setProperty('--piano-rhythm-lift-y', `${next}px`);
+  } else {
+    document.documentElement.style.removeProperty('--piano-rhythm-lift-y');
+  }
+  pianoController?.syncLayoutMetrics();
+}
+
+interface BackendPianoScoreStore {
+  scores?: StoredMcpPianoScore[];
+  playRequestId?: string | null;
+  playRequestNonce?: number;
+}
+
+function handleBackendPianoScoreStore(store: BackendPianoScoreStore | null | undefined, allowAutoPlay: boolean): void {
+  if (!store || typeof store !== 'object') return;
+  const list = Array.isArray(store.scores) ? store.scores : [];
+  latestMcpPianoScores = list;
+  pianoController?.applyStoredMcpScores(list);
+
+  const nonce = typeof store.playRequestNonce === 'number' && Number.isFinite(store.playRequestNonce)
+    ? store.playRequestNonce
+    : 0;
+  if (!allowAutoPlay) {
+    lastHandledMcpPianoNonce = Math.max(lastHandledMcpPianoNonce, nonce);
+    return;
+  }
+  if (nonce > lastHandledMcpPianoNonce) {
+    lastHandledMcpPianoNonce = nonce;
+    const targetId = typeof store.playRequestId === 'string' && store.playRequestId.trim()
+      ? store.playRequestId.trim()
+      : undefined;
+    if (targetId) {
+      if (pianoModeActive && pianoController) {
+        pianoController.playPieceKey(targetId);
+      } else {
+        void startPianoDesktop(targetId);
+      }
+    }
+  }
+}
+
+function isPianoUnsupportedBreedNow(): boolean {
+  return isActiveOpenCharacter(settings.catBreed);
+}
+
+/** Piano mode wears formal bowtie/cravat by default -> temporarily take off collar & neck accessories so they never clip! */
+function isPianoNeckSuppressedNow(): boolean {
+  if (!pianoModeActive) return false;
+  const attire = pianoController?.getSnapshot().attire ?? 'white-tie';
+  return attire !== 'none';
+}
+
+let lastPianoNeckSuppressed = false;
+function syncPianoNeckAccessories(force = false): void {
+  const next = isPianoNeckSuppressedNow();
+  if (!force && next === lastPianoNeckSuppressed) return;
+  lastPianoNeckSuppressed = next;
+  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  const isNonCat = isNonCatBreedId(activeCat?.id);
+  const collar: CollarColorId =
+    settings.collarColor === 'red' ||
+    settings.collarColor === 'blue' ||
+    settings.collarColor === 'pink' ||
+    settings.collarColor === 'green'
+      ? settings.collarColor
+      : 'none';
+  if (engine3d) {
+    const effectiveAcc = filterWardrobeLoadoutForBreed(activeCat?.id, getRenderWardrobeLoadout());
+    const hasPlazaNeck = Boolean(
+      effectiveAcc.neck ||
+        effectiveAcc.customSlotAccessories?.neck?.dataUrl ||
+        effectiveAcc.customSlotMeta?.neck ||
+        effectiveAcc.communitySlotAccessories?.neck?.spec ||
+        effectiveAcc.communitySlotMeta?.neck,
+    );
+    if (wardrobeAcc3d) {
+      wardrobeAcc3d.apply({
+        ...effectiveAcc,
+        headset: isNonCat ? false : shouldWearHeadphonesNow(),
+      });
+    }
+    const suppressCollar = isNonCat || hasPlazaNeck || next;
+    engine3d.setCollar(suppressCollar ? 'none' : collar);
+    engine3d.setNameTag(
+      suppressCollar
+        ? { enabled: false, name: '' }
+        : buildNameTagConfigForCat({
+            catId: activeCat?.id ?? settings.catBreed,
+            customCatName: activeCat?.name,
+            builtin: activeCat?.builtin !== false,
+            collarColor: collar,
+            catNameTags: settings.catNameTags,
+          }),
+    );
+  }
+  if (engine) {
+    const nextCatId = activeCat?.id || 'black';
+    const plazaSprite2d = isNonCatBreedId(nextCatId) ? null : getActivePlazaSprite2D();
+    const isOpen2d = Boolean(plazaSprite2d) || isActiveOpenCharacter(nextCatId);
+    const effectiveAcc2d = getRenderWardrobeLoadout();
+    const hasPlazaNeck2d = Boolean(
+      effectiveAcc2d.neck ||
+        effectiveAcc2d.customSlotAccessories?.neck?.dataUrl ||
+        effectiveAcc2d.customSlotMeta?.neck ||
+        effectiveAcc2d.communitySlotAccessories?.neck?.spec ||
+        effectiveAcc2d.communitySlotMeta?.neck,
+    );
+    engine.setNameTag(
+      isOpen2d || hasPlazaNeck2d || next
+        ? { enabled: false, name: '' }
+        : buildNameTagConfigForCat({
+            catId: activeCat?.id ?? settings.catBreed,
+            customCatName: activeCat?.name,
+            builtin: activeCat?.builtin !== false,
+            collarColor: collar,
+            catNameTags: settings.catNameTags,
+          }),
+    );
+  }
+}
+
+function broadcastPianoState(): void {
+  try {
+    localStorage.setItem(PIANO_ACTIVE_STORAGE_KEY, pianoModeActive ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+  const pieceTitle = pianoController?.getSnapshot().pieceTitle ?? '';
+  if (isTauriRuntime) {
+    void emit('kuro-piano-state', { active: pianoModeActive, pieceTitle }).catch(() => {});
+  }
+}
+
+function disposePianoController(): void {
+  const wasActive = pianoModeActive;
+  const prevKind = pianoControllerKind;
+  exclusiveModeLaunchSeq += 1;
+  if (pianoController) {
+    try {
+      pianoController.dispose();
+    } catch {
+      // ignore dispose errors
+    }
+    pianoController = null;
+    pianoControllerKind = null;
+    pianoControllerEngine = null;
+  }
+  if (!fishingSnapshot.active && !cafeModeActive) {
+    if (prevKind === '3d' || prevKind === null) {
+      engine3d?.setExternalRenderHook(null);
+    }
+    if (prevKind === '2d' || prevKind === null) {
+      engine?.setFishing2DHook(null);
+    }
+  }
+  pianoModeActive = false;
+  pianoPendingStart = false;
+  setPianoTopBarPushY(0);
+  setPianoRhythmLiftY(0);
+  syncTopInteractiveBannerState();
+  syncExclusiveSceneActiveToBackend();
+  if (wasActive) {
+    broadcastPianoState();
+    agentCompanion.syncExternalActivityState();
+    syncSkillDockState();
+    scheduleAgentBubbleLayout();
+    requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+  }
+}
+
+function stopPianoDesktop(): void {
+  pianoPendingStart = false;
+  pianoPendingPieceKey = undefined;
+  // Fully dispose Piano Mode (closes AudioContext, frees Salamander PCM buffers,
+  // disposes 3D piano WebGL VBOs/textures & sheet/rhythm canvases) so exiting returns RAM to idle baseline!
+  disposePianoController();
+  syncPianoNeckAccessories(true);
+  syncSantaHatBubbleUI();
+  scheduleAgentBubbleLayout();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+}
+
+function buildPianoCallbacks(): DesktopPianoCallbacks {
+  return {
+    onExitRequested: () => stopPianoDesktop(),
+    onDragWindowRequested: () => requestFishingWindowDrag?.(),
+    isSoundMuted: () => Boolean(settings.soundMuted),
+    getSoundVolume: () => normalizeVolume(settings.soundVolume),
+    isPrivacyActive: () => privacyActive,
+    getCurrentBreedId: () => settings.catBreed || 'black',
+    getCurrentBreedLabel: () => {
+      const activeCat = catList.find((c) => c.id === settings.catBreed);
+      return activeCat
+        ? localizeBreedName(activeCat.id, activeCat.name, activeCat.builtin)
+        : settings.catBreed || 'KuroCat';
+    },
+    onSnapshotChange: () => {
+      if (pianoModeActive) broadcastPianoState();
+      syncPianoNeckAccessories(false);
+      scheduleAgentBubbleLayout();
+      requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+    },
+    onLayoutChange: () => {
+      syncTopInteractiveBannerState();
+      scheduleAgentBubbleLayout();
+      requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+    },
+  };
+}
+
+async function ensurePianoController3D(): Promise<DesktopPianoController | null> {
+  if (!engine3d || !pianoRhythmCanvasEl || !pianoTopBarEl) return null;
+  if (pianoController && pianoControllerKind === '3d' && pianoControllerEngine === engine3d) {
+    return pianoController;
+  }
+  if (pianoController) {
+    disposePianoController();
+  }
+  if (!pianoLoading3dPromise) {
+    const targetEngine = engine3d;
+    pianoLoading3dPromise = Promise.all([
+      import('./piano/catPianoDesktop'),
+      import('./piano/pianoStage3d'),
+    ])
+      .then(([{ DesktopPianoController }, { PianoStage3D }]) => {
+        if (!engine3d || engine3d !== targetEngine || engine3d.isContextLost()) {
+          return null;
+        }
+        const ctrl = new DesktopPianoController(
+          {
+            kind: '3d',
+            canvas: canvas3d,
+            createStage: (perf) => new PianoStage3D(targetEngine, canvas3d, perf),
+          },
+          pianoRhythmCanvasEl,
+          pianoTopBarEl,
+          buildPianoCallbacks(),
+        );
+        pianoController = ctrl;
+        pianoControllerKind = '3d';
+        pianoControllerEngine = targetEngine;
+        if (latestMcpPianoScores.length > 0) {
+          ctrl.applyStoredMcpScores(latestMcpPianoScores);
+        }
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Piano] failed to load 3D desktop piano module:', err);
+        return null;
+      })
+      .finally(() => {
+        pianoLoading3dPromise = null;
+      });
+  }
+  return await pianoLoading3dPromise;
+}
+
+async function ensurePianoController2D(): Promise<DesktopPianoController | null> {
+  if (!engine || !pianoRhythmCanvasEl || !pianoTopBarEl) return null;
+  if (pianoController && pianoControllerKind === '2d' && pianoControllerEngine === engine) {
+    return pianoController;
+  }
+  if (pianoController) {
+    disposePianoController();
+  }
+  if (!pianoLoading2dPromise) {
+    const targetEngine = engine;
+    pianoLoading2dPromise = Promise.all([
+      import('./piano/catPianoDesktop'),
+      import('./piano/pianoStage2d'),
+    ])
+      .then(([{ DesktopPianoController }, { PianoStage2D }]) => {
+        if (!engine || engine !== targetEngine) {
+          return null;
+        }
+        const ctrl = new DesktopPianoController(
+          {
+            kind: '2d',
+            canvas,
+            createStage: (perf) => new PianoStage2D(targetEngine, canvas, perf),
+          },
+          pianoRhythmCanvasEl,
+          pianoTopBarEl,
+          buildPianoCallbacks(),
+        );
+        pianoController = ctrl;
+        pianoControllerKind = '2d';
+        pianoControllerEngine = targetEngine;
+        if (latestMcpPianoScores.length > 0) {
+          ctrl.applyStoredMcpScores(latestMcpPianoScores);
+        }
+        return ctrl;
+      })
+      .catch((err) => {
+        console.error('[KuroCat-Piano] failed to load 2D desktop piano module:', err);
+        return null;
+      })
+      .finally(() => {
+        pianoLoading2dPromise = null;
+      });
+  }
+  return await pianoLoading2dPromise;
+}
+
+async function startPianoDesktop(preferredPieceKey?: string): Promise<void> {
+  if (privacyActive || isPianoUnsupportedBreedNow()) {
+    syncExclusiveSceneActiveToBackend();
+    return;
+  }
+  closeContextMenu();
+  hideNightLampClosePillImmediate();
+  syncNightLampHitRectToBackend(true);
+  engine3d?.cancelHandover();
+  if (tailPickerOpen) closeTailPicker();
+  if (treatModeActive) cleanupTreatModeDesktop(true);
+  if (fishingSnapshot.active) stopFishingDesktop();
+  if (isPachinkoActiveOrStarting()) stopPachinkoDesktop();
+  if (cafeModeActive) stopCafeDesktop();
+  const launchSeq = ++exclusiveModeLaunchSeq;
+  if (
+    currentPeekEdge !== 'none' ||
+    (engine?.getPeekEdge() ?? 'none') !== 'none' ||
+    (engine3d?.getPeekEdge() ?? 'none') !== 'none'
+  ) {
+    setAllPeekEdge('none');
+    scheduleAgentBubbleLayout();
+    void invoke('set_peek_edge', { edge: 'none' }).catch(() => {});
+  }
+
+  const use3d = wants3DNow();
+  if (use3d) {
+    if (!engine3d || !active3d) {
+      pianoPendingStart = true;
+      pianoPendingPieceKey = preferredPieceKey;
+      activateRenderEngine();
+      return;
+    }
+    const ctrl = await ensurePianoController3D();
+    if (
+      launchSeq !== exclusiveModeLaunchSeq ||
+      privacyActive ||
+      isPianoUnsupportedBreedNow() ||
+      fishingSnapshot.active ||
+      isPachinkoActiveOrStarting() ||
+      cafeModeActive ||
+      treatModeActive ||
+      tailPickerOpen ||
+      !ctrl ||
+      !engine3d ||
+      !active3d
+    ) {
+      pianoPendingStart = false;
+      pianoPendingPieceKey = undefined;
+      syncExclusiveSceneActiveToBackend();
+      return;
+    }
+    pianoPendingStart = false;
+    pianoPendingPieceKey = undefined;
+    pianoModeActive = true;
+    if (isTauriRuntime) {
+      void getCurrentWindow().show().catch(() => {});
+    }
+    syncExclusiveSceneActiveToBackend();
+    ctrl.start(preferredPieceKey);
+    syncPianoNeckAccessories(true);
+    broadcastPianoState();
+    agentCompanion.syncExternalActivityState();
+    syncSantaHatBubbleUI();
+    scheduleAgentBubbleLayout();
+    return;
+  }
+
+  // Native pure-2D Piano path (all 2D cats, DaFeiYu, Win7 ULW, WebGL fallback, `?mode=2d&piano=1`)
+  if (active3d || !engine) {
+    activateRenderEngine();
+    const loaded = await ensureEngine2D();
+    if (
+      launchSeq !== exclusiveModeLaunchSeq ||
+      privacyActive ||
+      isPianoUnsupportedBreedNow() ||
+      fishingSnapshot.active ||
+      isPachinkoActiveOrStarting() ||
+      cafeModeActive ||
+      treatModeActive ||
+      tailPickerOpen ||
+      !loaded ||
+      wants3DNow()
+    ) {
+      pianoPendingStart = false;
+      pianoPendingPieceKey = undefined;
+      syncExclusiveSceneActiveToBackend();
+      return;
+    }
+    canvas3d.classList.add('hidden');
+    canvas.classList.remove('hidden');
+    syncEngine2DState();
+    loaded.start();
+  }
+  const ctrl2d = await ensurePianoController2D();
+  if (
+    launchSeq !== exclusiveModeLaunchSeq ||
+    privacyActive ||
+    isPianoUnsupportedBreedNow() ||
+    fishingSnapshot.active ||
+    isPachinkoActiveOrStarting() ||
+    cafeModeActive ||
+    treatModeActive ||
+    tailPickerOpen ||
+    !ctrl2d ||
+    !engine ||
+    active3d
+  ) {
+    pianoPendingStart = false;
+    pianoPendingPieceKey = undefined;
+    syncExclusiveSceneActiveToBackend();
+    return;
+  }
+  pianoPendingStart = false;
+  pianoPendingPieceKey = undefined;
+  pianoModeActive = true;
+  if (isTauriRuntime) {
+    void getCurrentWindow().show().catch(() => {});
+  }
+  syncExclusiveSceneActiveToBackend();
+  ctrl2d.start(preferredPieceKey);
+  syncPianoNeckAccessories(true);
+  broadcastPianoState();
+  agentCompanion.syncExternalActivityState();
+  syncSantaHatBubbleUI();
+  scheduleAgentBubbleLayout();
+  requestAnimationFrame(() => syncWin7OverlayFn?.(false));
 }
 
 // Lazy-loaded Three.js 3D engine (NEVER imported when user stays in 2D mode -> +0 MB overhead!)
@@ -2948,12 +4651,14 @@ function applyAgentBubbleStackPosition(): {
   neededHorizLog: number;
   visible: boolean;
 } {
-  if (!agentBubbleEl && !santaHatBubbleEl) {
+  if (!overheadStackEl && !agentBubbleEl && !santaHatBubbleEl && !companionBubbleEl) {
     return { neededHeadroomLog: 0, neededHorizLog: 0, visible: false };
   }
   const peek = currentPeekEdge;
+  if (overheadStackEl) overheadStackEl.dataset.peek = peek;
   if (agentBubbleEl) agentBubbleEl.dataset.peek = peek;
   if (santaHatBubbleEl) santaHatBubbleEl.dataset.peek = peek;
+  if (companionBubbleEl) companionBubbleEl.dataset.peek = peek;
 
   const stageH = getPetStageHeight();
   const stageW = getPetStageWidth();
@@ -2968,26 +4673,134 @@ function applyAgentBubbleStackPosition(): {
   });
 
   const agentVisible = Boolean(
-    agentBubbleEl &&
+    !privacyActive &&
+      agentBubbleEl &&
       !agentBubbleEl.classList.contains('hidden') &&
       agentCompanion.getActiveSessionCount() > 0,
   );
-  const santaVisible = Boolean(
-    santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+  const skillVisible = Boolean(
+    !privacyActive &&
+      skillBubbleLaneEl &&
+      !skillBubbleLaneEl.classList.contains('hidden') &&
+      overheadSkillBubbles.isVisible(),
   );
-  const visible = agentVisible || santaVisible;
-  const agentH = agentVisible && agentBubbleEl ? agentBubbleEl.offsetHeight : 0;
-  const santaH = santaVisible && santaHatBubbleEl ? santaHatBubbleEl.offsetHeight : 0;
-  const santaTailPx = santaVisible && !agentVisible ? 6 : 0;
-  const stackGap = agentVisible && santaVisible ? 6 : 0;
-  const totalStackH = agentH + stackGap + santaH + santaTailPx;
+  const companionVisible = Boolean(
+    !privacyActive && companionBubbleEl && !companionBubbleEl.classList.contains('hidden'),
+  );
+  const santaVisible = Boolean(
+    !privacyActive && santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden'),
+  );
+  const toastVisible = Boolean(
+    !privacyActive && updateToastEl && !updateToastEl.classList.contains('hidden'),
+  );
+  const visible = agentVisible || skillVisible || companionVisible || santaVisible || toastVisible;
+
+  // Speech-bubble tail triangle only appears when that speech bubble is the lowest visible item in the stack
+  if (companionBubbleEl) {
+    companionBubbleEl.dataset.stacked = agentVisible || skillVisible ? 'above' : 'solo';
+  }
+  if (santaHatBubbleEl) {
+    santaHatBubbleEl.dataset.stacked =
+      agentVisible || skillVisible || companionVisible ? 'above' : 'solo';
+  }
+
+  if (overheadStackEl) {
+    overheadStackEl.classList.toggle('hidden', !visible);
+  }
+
+  const lowestHasTail =
+    !agentVisible && !skillVisible && (companionVisible || santaVisible);
+  const tailPx = lowestHasTail ? 6 : 0;
+  const measuredStackH = visible && overheadStackEl ? Math.ceil(overheadStackEl.offsetHeight) : 0;
+  const totalStackH = measuredStackH + tailPx;
   const topMargin = 6;
-  const neededHeadroomLog = visible
-    ? Math.max(0, Math.ceil(totalStackH - anchor.builtInHeadroomPx))
+
+  // In Piano Rhythm Mode, lift `#piano-top-bar` + `.kc-piano-rhythm-bar` COMPLETELY ABOVE `#pet-stage`
+  // into KuroCat's native upward headroom apron so the two bars NEVER cover the cat's ears or head!
+  // Any visible `#overhead-stack` (Antigravity thinking bubble, update toast) then stacks cleanly above `#piano-top-bar`.
+  const pianoBarVisible = Boolean(
+    pianoModeActive && pianoTopBarEl && !pianoTopBarEl.classList.contains('hidden'),
+  );
+  const pianoRhythmActive = Boolean(
+    pianoBarVisible && document.documentElement.classList.contains('piano-rhythm-active'),
+  );
+  let pianoTopBarAtTop = false;
+  let pianoRawTopInStage = 4;
+  let pianoRhythmBarStackH = 0;
+  if (pianoBarVisible && pianoTopBarEl) {
+    const barInnerEl =
+      pianoTopBarEl.querySelector<HTMLElement>('.kc-piano-topbar-inner') ?? pianoTopBarEl;
+    const quickBarEl = pianoTopBarEl.querySelector<HTMLElement>('.kc-piano-rhythm-bar');
+    const stageRect = petStageEl?.getBoundingClientRect();
+    const barRect = barInnerEl.getBoundingClientRect();
+    const hasMetrics = Boolean(stageRect && stageRect.height > 10 && barRect.height > 0);
+    if (pianoRhythmActive) {
+      pianoTopBarAtTop = true;
+      const barH = Math.ceil(barRect.height || 34);
+      const qH =
+        quickBarEl && !quickBarEl.classList.contains('hidden')
+          ? Math.ceil(quickBarEl.getBoundingClientRect().height || 27)
+          : 0;
+      pianoRhythmBarStackH = barH + (qH > 0 ? qH + 4 : 0);
+      pianoRawTopInStage = 4;
+    } else if (hasMetrics && stageRect) {
+      const rawTop = barRect.top - stageRect.top - appliedPianoTopBarPushY + appliedPianoRhythmLiftY;
+      if (rawTop + barRect.height * 0.5 < stageRect.height * 0.5) {
+        pianoTopBarAtTop = true;
+        pianoRawTopInStage = Math.max(0, Math.floor(rawTop));
+      }
+    }
+  }
+
+  const pianoTopGap = 8;
+  const canLiftPianoIntoHeadroom = Boolean(pianoRhythmActive && isTauriRuntime && !isWin7Ulw);
+  const pianoResultOpen = Boolean(pianoRhythmActive && pianoController?.isResultOverlayOpen());
+  if (pianoRhythmActive) {
+    document.documentElement.style.setProperty('--piano-rhythm-bar-h', `${pianoRhythmBarStackH}px`);
+  } else {
+    document.documentElement.style.removeProperty('--piano-rhythm-bar-h');
+  }
+  const targetResultW = Math.max(300, Math.min(stageW - 12, Math.round(stageW * 0.84), 448));
+  const targetResultH = Math.round((targetResultW * 16) / 9);
+  const resultExtraLiftY = pianoResultOpen
+    ? Math.max(0, targetResultH + 14 - stageH)
     : 0;
+  const desiredPianoLiftY = canLiftPianoIntoHeadroom
+    ? pianoRhythmBarStackH + 10 + resultExtraLiftY
+    : 0;
+  const actualPianoLiftY = canLiftPianoIntoHeadroom
+    ? Math.min(desiredPianoLiftY, Math.max(0, Math.floor(appliedBubbleHeadroomLog)))
+    : 0;
+  setPianoRhythmLiftY(actualPianoLiftY);
+
+  // Position of `#piano-top-bar`'s top edge relative to `#pet-stage` top (negative when lifted cleanly above the cat!)
+  const pianoEffectiveTopInStage = pianoRawTopInStage - actualPianoLiftY;
+  const pianoTargetTopInStage = pianoRawTopInStage - desiredPianoLiftY;
+
+  let effectiveDesiredBottomPx = anchor.desiredBottomPx;
+  let targetDesiredBottomPx = anchor.desiredBottomPx;
+  if (pianoTopBarAtTop) {
+    const curClearanceBottom = Math.max(0, stageH - pianoEffectiveTopInStage + pianoTopGap);
+    const tgtClearanceBottom = Math.max(0, stageH - pianoTargetTopInStage + pianoTopGap);
+    effectiveDesiredBottomPx = Math.max(effectiveDesiredBottomPx, curClearanceBottom);
+    targetDesiredBottomPx = Math.max(targetDesiredBottomPx, tgtClearanceBottom);
+  } else if (pianoModeActive && !(active3d && engine3d)) {
+    // 2D PianoStage2D shifts cat/DaFeiYu up by `catOffsetY = -30` (~6.8% of LOGICAL_H = 440).
+    const lift2d = Math.round(stageH * 0.068);
+    effectiveDesiredBottomPx += lift2d;
+    targetDesiredBottomPx += lift2d;
+  }
+  const targetBuiltInHeadroomPx = stageH - targetDesiredBottomPx - topMargin;
+
+  const bubbleNeededHeadroomLog = visible
+    ? Math.max(0, Math.ceil(totalStackH - targetBuiltInHeadroomPx))
+    : 0;
+  const pianoLiftHeadroomLog = canLiftPianoIntoHeadroom ? Math.ceil(desiredPianoLiftY + 4) : 0;
+  const neededHeadroomLog = Math.max(bubbleNeededHeadroomLog, pianoLiftHeadroomLog);
+  const headroomWanted = visible || canLiftPianoIntoHeadroom;
   const handoverActive = Boolean(document.documentElement.style.getPropertyValue('--pet-stage-w'));
   const neededHorizLog =
-    visible && !handoverActive
+    headroomWanted && !handoverActive
       ? Math.max(0, Math.ceil(MIN_BUBBLE_STAGE_W_LOG - stageW))
       : 0;
 
@@ -2995,19 +4808,37 @@ function applyAgentBubbleStackPosition(): {
   // monitor (where native headroom expansion clamps to work_area.top), the top pill never clips.
   const effectiveWinH = Math.max(stageH, window.innerHeight, stageH + appliedBubbleHeadroomLog);
   const maxSafeBottom = Math.max(0, Math.floor(effectiveWinH - totalStackH - topMargin));
+  const desiredWithTail = effectiveDesiredBottomPx + tailPx;
   const baseBottom = visible
-    ? Math.min(anchor.desiredBottomPx, maxSafeBottom)
-    : anchor.desiredBottomPx;
-  if (agentBubbleEl) {
-    agentBubbleEl.style.setProperty('--agent-bubble-bottom', `${baseBottom}px`);
-  }
-  if (santaHatBubbleEl) {
-    santaHatBubbleEl.dataset.stacked = agentVisible ? 'above' : 'solo';
-    const santaBottom = agentVisible ? baseBottom + agentH + stackGap : baseBottom + santaTailPx;
-    santaHatBubbleEl.style.setProperty('--santa-bubble-bottom', `${santaBottom}px`);
+    ? Math.min(desiredWithTail, maxSafeBottom)
+    : desiredWithTail;
+
+  if (overheadStackEl) {
+    overheadStackEl.style.setProperty('--overhead-stack-bottom', `${baseBottom}px`);
   }
 
-  return { neededHeadroomLog, neededHorizLog, visible };
+  // Fallback push ONLY when upward headroom is unavailable or OS-clamped (browser preview, Win7 ULW,
+  // or window parked at monitor top bezel), guaranteeing ZERO overlap between `#overhead-stack` and `#piano-top-bar`.
+  if (visible && pianoTopBarAtTop) {
+    const headroomBlockedOrClamped =
+      !isTauriRuntime ||
+      isWin7Ulw ||
+      (!bubbleHeadroomInFlight &&
+        appliedBubbleHeadroomLog < neededHeadroomLog - 1 &&
+        lastBubbleReqTop >= neededHeadroomLog - 1);
+    if (headroomBlockedOrClamped) {
+      const stackBottomInStage = stageH - baseBottom;
+      setPianoTopBarPushY(
+        Math.max(0, Math.ceil(stackBottomInStage + pianoTopGap - pianoEffectiveTopInStage)),
+      );
+    } else {
+      setPianoTopBarPushY(0);
+    }
+  } else {
+    setPianoTopBarPushY(0);
+  }
+
+  return { neededHeadroomLog, neededHorizLog, visible: headroomWanted };
 }
 
 function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
@@ -3154,6 +4985,8 @@ function flushBubbleHeadroomRequest(req: BubbleHeadroomRequest): void {
           queued.horiz !== Math.round(appliedBubbleLeftLog + appliedBubbleRightLog))
       ) {
         flushBubbleHeadroomRequest(queued);
+      } else if (pianoModeActive) {
+        applyAgentBubbleStackPosition();
       }
     });
 }
@@ -3252,7 +5085,7 @@ const agentCompanion = new AgentCompanionController({
     settings.soundEnabled !== false &&
     !settings.soundMuted &&
     normalizeVolume(settings.soundVolume) > 0.001,
-  isTypingBlocked: () => Boolean(fishingSnapshot.active || fishingController?.isActive() || treatModeActive || cafeModeActive),
+  isTypingBlocked: () => Boolean(fishingSnapshot.active || fishingController?.isActive() || treatModeActive || cafeModeActive || pianoModeActive),
   onSyntheticKeyDown: (vk, kind) => {
     if (!pachinkoPersisted.mcpTrigger || privacyActive) return;
     recordPachinkoTypingCharge(1);
@@ -3282,7 +5115,113 @@ const agentCompanion = new AgentCompanionController({
       });
     }
   },
-  onLayoutChange: () => scheduleAgentBubbleLayout(),
+  onLayoutChange: () => {
+    syncStageArbiterState();
+    scheduleAgentBubbleLayout();
+  },
+});
+
+companionDirector = new CompanionDirector({
+  bubbleEl: companionBubbleEl,
+  giftEl: companionGiftChipEl,
+  worryBallEl: companionWorryBallEl,
+  arbiter: stageArbiter,
+  isTauri: () => isTauriRuntime,
+  getCatId: () => settings.catBreed || 'black',
+  target: {
+    triggerCurious: (durMs = 2600) => {
+      if (active3d && engine3d) engine3d.triggerCuriousDemo(durMs / 1000);
+      else engine?.triggerCuriousDemo(durMs);
+    },
+    triggerHappy: (durMs = 2600) => {
+      if (active3d && engine3d) engine3d.triggerHappyDemo(durMs / 1000);
+      else engine?.triggerHappyDemo(durMs);
+    },
+    triggerDoze: () => {
+      if (active3d && engine3d) engine3d.triggerDozeDemo();
+      else engine?.triggerDozeDemo();
+    },
+    triggerWake: () => {
+      if (active3d && engine3d) engine3d.triggerWakeDemo();
+      else engine?.triggerWakeDemo();
+    },
+    triggerYawn: () => {
+      if (active3d && engine3d) engine3d.triggerYawnDemo();
+      else engine?.triggerYawnDemo();
+    },
+    triggerStretch: () => {
+      if (active3d && engine3d) engine3d.triggerStretchDemo();
+      else engine?.triggerStretchDemo();
+    },
+    triggerGroom: () => {
+      if (active3d && engine3d) engine3d.triggerGroomDemo();
+      else engine?.triggerGroomDemo();
+    },
+    triggerKnead: () => {
+      if (active3d && engine3d) engine3d.triggerKneadDemo();
+      else engine?.triggerKneadDemo();
+    },
+    triggerWave: () => {
+      if (active3d && engine3d) engine3d.triggerWaveDemo();
+      else engine?.triggerWaveDemo();
+    },
+    triggerCheer: () => {
+      if (active3d && engine3d) engine3d.triggerCheerDemo();
+      else engine?.triggerCheerDemo();
+    },
+    triggerSlowBlink: () => {
+      if (active3d && engine3d) engine3d.triggerSlowBlinkDemo();
+      else engine?.triggerSlowBlinkDemo();
+    },
+    triggerChinScratch: (durMs = 2600) => {
+      if (active3d && engine3d) engine3d.triggerChinScratchDemo(durMs / 1000);
+      else engine?.triggerChinScratchDemo(durMs);
+    },
+    triggerTailPat: () => {
+      if (active3d && engine3d) engine3d.triggerTailPatDemo();
+      else engine?.triggerTailPatDemo();
+    },
+    playSoftPurr: (durMs = 1800) => {
+      if (isPurrMutedCharacter()) return;
+      if (active3d && engine3d) {
+        engine3d.triggerSoftPurr(durMs / 1000);
+      } else {
+        engine?.triggerSoftPurr(durMs);
+      }
+    },
+    setNightLampVisual: (active) => {
+      companionNightLampActive = active;
+      companionNightLampEl?.classList.add('hidden');
+      if (!active) {
+        hideNightLampClosePillImmediate();
+      }
+      engine3d?.setNightLampActive(active, active3d);
+      engine?.setNightLampActive(active, !active3d);
+      // Sync exact lamp+pill click-through hit box to Rust (also re-synced via `onNightLampReady` when pull finishes)
+      syncNightLampHitRectToBackend(!active);
+      if (active) {
+        window.setTimeout(() => syncNightLampHitRectToBackend(), 420);
+        window.setTimeout(() => syncNightLampHitRectToBackend(), 950);
+      }
+    },
+    setPetHabits: (habits) => {
+      latestCompanionHabits = habits;
+      engine3d?.setCompanionHabits(habits);
+      engine?.setCompanionHabits(habits);
+    },
+    onBubbleVisibilityChange: () => {
+      syncTopInteractiveBannerState();
+      scheduleAgentBubbleLayout();
+    },
+    onGiftVisibilityChange: () => {
+      syncCompanionGiftHitRectToBackend();
+      requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+    },
+    onWorryBallVisibilityChange: () => {
+      requestAnimationFrame(() => syncWin7OverlayFn?.(false));
+    },
+    isNonCatBreed: () => isPurrMutedCharacter(),
+  },
 });
 
 window.addEventListener('resize', () => {
@@ -3315,6 +5254,8 @@ window.addEventListener('resize', () => {
   engine?.resize();
   engine3d?.resize();
   scheduleAgentBubbleLayout();
+  syncNightLampHitRectToBackend();
+  syncCompanionGiftHitRectToBackend();
 });
 if (petStageEl && typeof ResizeObserver !== 'undefined') {
   const stageResizeObserver = new ResizeObserver(() => {
@@ -3324,11 +5265,33 @@ if (petStageEl && typeof ResizeObserver !== 'undefined') {
     }
     engine?.resize();
     engine3d?.resize();
+    syncNightLampHitRectToBackend();
+    syncCompanionGiftHitRectToBackend();
   });
   stageResizeObserver.observe(petStageEl);
 }
+if (overheadStackEl && typeof ResizeObserver !== 'undefined') {
+  let lastObservedStackH = -1;
+  const overheadResizeObserver = new ResizeObserver(() => {
+    if (bubbleHeadroomInFlight) return;
+    const h = Math.round(overheadStackEl.offsetHeight);
+    if (h === lastObservedStackH) return;
+    lastObservedStackH = h;
+    scheduleAgentBubbleLayout();
+  });
+  overheadResizeObserver.observe(overheadStackEl);
+}
 window.addEventListener('pagehide', () => {
+  skillDock.dispose();
+  overheadSkillBubbles.dispose();
+  try {
+    skillHudChannel?.close();
+  } catch {
+    // ignore
+  }
+  companionDirector?.dispose();
   if (cafeModeActive) stopCafeDesktop();
+  if (pianoModeActive) stopPianoDesktop();
   engine3d?.cancelHandover();
 });
 
@@ -3353,6 +5316,17 @@ function bindCanvas3dListeners(el: HTMLCanvasElement): void {
     if (el !== canvas3d) return;
     canvas3dDirty = true;
     if (engine3d) {
+      // Cleanly dispose any 3D-bound exclusive mode controllers BEFORE detaching the lost engine3d
+      // so HUD overlays, window input listeners, and Rust `fishing_active` never leak onto dead WebGL.
+      if (fishingControllerKind === '3d') {
+        disposeFishingController();
+      }
+      if (cafeController) {
+        disposeCafeController();
+      }
+      if (pianoControllerKind === '3d') {
+        disposePianoController();
+      }
       const dead = engine3d;
       engine3d = null;
       wardrobeParts3d?.dispose();
@@ -3360,6 +5334,7 @@ function bindCanvas3dListeners(el: HTMLCanvasElement): void {
       wardrobeAcc3d?.dispose();
       wardrobeAcc3d = null;
       dead.stop();
+      syncExclusiveSceneActiveToBackend();
       if (active3d) {
         active3d = false;
         canvas3d.classList.add('hidden');
@@ -3419,9 +5394,13 @@ function disposeEngine3D(): void {
     disposeFishingController();
   }
   disposeCafeController();
+  if (pianoControllerKind === '3d') {
+    disposePianoController();
+  }
   const old = engine3d;
   engine3d = null;
   active3d = false;
+  old.onAfterRender = null;
   old.dispose();
   // Calling forceContextLoss() permanently loses the old <canvas>'s WebGL context per spec;
   // immediately swap in a brand-new <canvas id="pet-canvas-3d"> so switching back to 3D
@@ -3483,13 +5462,12 @@ function shouldUseGamepadNow(): boolean {
 }
 
 function wants3DNow(): boolean {
-  if (isIllustratedBreed(settings.catBreed) || tailPickerOpen || isWin7Ulw || webgl3dUnavailable) {
+  if (isIllustratedBreed(settings.catBreed) || tailPickerOpen || webgl3dUnavailable) {
     return false;
   }
   if (
     (cafeModeActive || cafePendingStart) &&
-    !isNonCatBreedId(settings.catBreed) &&
-    !isActiveOpenCharacter(settings.catBreed)
+    !isCafeUnsupportedBreedNow()
   ) {
     return true;
   }
@@ -3513,6 +5491,7 @@ function wants3DNow(): boolean {
 function syncEngine3DState(): void {
   if (!engine3d) return;
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
+  engine3d.setPurrAllowed(!isPurrMutedCharacter(activeCat?.id));
   const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
   const tailMode: TailKeyMode =
@@ -3563,9 +5542,10 @@ function syncEngine3DState(): void {
   } else {
     engine3d.setHeadphones(headphonesOn);
   }
-  engine3d.setCollar(isNonCat || hasPlazaNeck ? 'none' : collar);
+  const suppressCollar3d = isNonCat || hasPlazaNeck || isPianoNeckSuppressedNow();
+  engine3d.setCollar(suppressCollar3d ? 'none' : collar);
   engine3d.setNameTag(
-    isNonCat || hasPlazaNeck
+    suppressCollar3d
       ? { enabled: false, name: '' }
       : buildNameTagConfigForCat({
           catId: activeCat?.id ?? settings.catBreed,
@@ -3584,20 +5564,30 @@ function syncEngine3DState(): void {
   engine3d.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
   engine3d.setTailKeyConfig(tailMode, tailIds);
   engine3d.setPrivacyMode(privacyActive);
-  engine3d.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  engine3d.setCrownVisible(isGoldenCrownActive(), getActiveCrownVariant());
+  engine3d.setCompanionHabits(latestCompanionHabits);
+  engine3d.setNightLampActive(companionNightLampActive, false);
   syncStarOrbitToEngines();
   engine3d.setEyeGazeMode(settings.eyeGazeMode === 'window' ? 'window' : 'screen');
-  engine3d.setFpsCap(settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0);
+  // Win7 ULW composites via offscreen readback (~30 FPS max); cap 3D FPS to 30 and
+  // clamp software WebGL (SwiftShader) DPR to 1.0 so CPU/GPU stay lean with zero wasted frames.
+  engine3d.setMaxDprCap(isWin7Ulw && engine3d.isSoftwareRenderer() ? 1.0 : 1.25);
+  engine3d.setFpsCap(
+    isWin7Ulw ? 30 : settings.fpsCap === 30 ? 30 : settings.fpsCap === 60 ? 60 : 0,
+  );
   engine3d.setPeekEdge(currentPeekEdge);
   engine3d.setPeekPreview(currentPeekPreviewEdge);
   engine3d.resize();
   scheduleAgentBubbleLayout();
+  syncNightLampHitRectToBackend();
+  syncCompanionGiftHitRectToBackend();
 }
 
 function syncEngine2DState(): void {
   if (!engine) return;
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
   const nextCatId = activeCat?.id || 'black';
+  engine.setPurrAllowed(!isPurrMutedCharacter(nextCatId));
   const kbLayout: KeyboardLayoutId = normalizeKeyboardLayout(settings.keyboardLayout);
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
   const tailMode: TailKeyMode =
@@ -3643,7 +5633,7 @@ function syncEngine2DState(): void {
       : shouldWearHeadphonesNow() && !hasParts2d;
   engine.setHeadphones(useNative2dHeadset);
   engine.setNameTag(
-    isOpen2d || hasPlazaNeck2d
+    isOpen2d || hasPlazaNeck2d || isPianoNeckSuppressedNow()
       ? { enabled: false, name: '' }
       : buildNameTagConfigForCat({
           catId: activeCat?.id ?? settings.catBreed,
@@ -3662,7 +5652,9 @@ function syncEngine2DState(): void {
   engine.setKeyboardConfig(kbLayout, kbOrient, settings.whiteKeyboard === true);
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setPrivacyMode(privacyActive);
-  engine.setCrownVisible(fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown);
+  engine.setCrownVisible(isGoldenCrownActive(), getActiveCrownVariant());
+  engine.setCompanionHabits(latestCompanionHabits);
+  engine.setNightLampActive(companionNightLampActive, false);
   syncStarOrbitToEngines();
   engine.setSantaHatVisible(isSantaHatActive());
   engine.setEyeGazeMode(eyeGazeMode);
@@ -3678,12 +5670,17 @@ function syncEngine2DState(): void {
   }
   engine.resize();
   scheduleAgentBubbleLayout();
+  syncNightLampHitRectToBackend();
+  syncCompanionGiftHitRectToBackend();
 }
 
 function disposeEngine2D(): void {
   if (!engine) return;
   if (fishingControllerKind === '2d') {
     disposeFishingController();
+  }
+  if (pianoControllerKind === '2d') {
+    disposePianoController();
   }
   const old = engine;
   engine = null;
@@ -3732,6 +5729,7 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
       };
       created.onInteractionSync = syncPetInteractionToLive;
       created.onTreatUpdate = (st) => handleTreatEngineUpdate('2d', st);
+      created.onNightLampReady = () => syncNightLampHitRectToBackend();
       attachEngine2DAfterRender(created);
       lastTreatFedCount2d = 0;
       engine = created;
@@ -3751,10 +5749,25 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
 function activateRenderEngine(): void {
   const want3d = wants3DNow();
   if (!want3d) {
+    if (cafeModeActive) {
+      stopCafeDesktop();
+    } else if (cafePendingStart) {
+      cafePendingStart = false;
+      syncExclusiveSceneActiveToBackend();
+    }
     const handoffFrom3d = fishingSnapshot.active && fishingControllerKind === '3d';
     if (handoffFrom3d) {
       stopFishingDesktop();
       fishingPendingStart = true;
+    }
+    const pianoHandoffFrom3d = pianoModeActive && pianoControllerKind === '3d';
+    const pianoHandoffPiece3d = pianoHandoffFrom3d
+      ? pianoController?.getSnapshot().pieceKey
+      : undefined;
+    if (pianoHandoffFrom3d) {
+      stopPianoDesktop();
+      pianoPendingStart = true;
+      pianoPendingPieceKey = pianoHandoffPiece3d;
     }
     cancelPending2dDispose();
     if (active3d) {
@@ -3768,6 +5781,7 @@ function activateRenderEngine(): void {
       canvas3d.classList.remove('webgl-probe-init');
       canvas3d.classList.add('hidden');
       active3d = false;
+      win7ResetFrameCacheFn?.();
     }
     canvas3d.classList.remove('webgl-probe-init');
     canvas.classList.remove('hidden');
@@ -3790,6 +5804,12 @@ function activateRenderEngine(): void {
         fishingPendingStart = false;
         fishingPendingTestCatch = null;
         void startFishingDesktop(pendingCatch);
+      }
+      if (pianoPendingStart) {
+        const pendingKey = pianoPendingPieceKey;
+        pianoPendingStart = false;
+        pianoPendingPieceKey = undefined;
+        void startPianoDesktop(pendingKey);
       }
     } else {
       void ensureEngine2D().then((loaded) => {
@@ -3815,6 +5835,12 @@ function activateRenderEngine(): void {
           fishingPendingTestCatch = null;
           void startFishingDesktop(pendingCatch);
         }
+        if (pianoPendingStart) {
+          const pendingKey = pianoPendingPieceKey;
+          pianoPendingStart = false;
+          pianoPendingPieceKey = undefined;
+          void startPianoDesktop(pendingKey);
+        }
       });
     }
     schedule3dDisposeIf2D();
@@ -3825,6 +5851,15 @@ function activateRenderEngine(): void {
   if (handoffFrom2d) {
     stopFishingDesktop();
     fishingPendingStart = true;
+  }
+  const pianoHandoffFrom2d = pianoModeActive && pianoControllerKind === '2d';
+  const pianoHandoffPiece2d = pianoHandoffFrom2d
+    ? pianoController?.getSnapshot().pieceKey
+    : undefined;
+  if (pianoHandoffFrom2d) {
+    stopPianoDesktop();
+    pianoPendingStart = true;
+    pianoPendingPieceKey = pianoHandoffPiece2d;
   }
   cancelPending3dDispose();
 
@@ -3854,6 +5889,7 @@ function activateRenderEngine(): void {
         engine3d.start();
       }
       active3d = true;
+      win7ResetFrameCacheFn?.();
       agentCompanion.syncExternalActivityState();
       scheduleAgentBubbleLayout();
       if (treatModeActive) {
@@ -3872,6 +5908,12 @@ function activateRenderEngine(): void {
     if (cafePendingStart) {
       cafePendingStart = false;
       void startCafeDesktop();
+    }
+    if (pianoPendingStart) {
+      const pendingKey = pianoPendingPieceKey;
+      pianoPendingStart = false;
+      pianoPendingPieceKey = undefined;
+      void startPianoDesktop(pendingKey);
     }
     schedule2dDisposeIf3D();
     return;
@@ -3922,6 +5964,8 @@ function activateRenderEngine(): void {
         };
         engine3d.onInteractionSync = syncPetInteractionToLive;
         engine3d.onTreatUpdate = (st) => handleTreatEngineUpdate('3d', st);
+        engine3d.onNightLampReady = () => syncNightLampHitRectToBackend();
+        attachEngine3DAfterRender(engine3d);
         engine3d.setKnittingState(knittingPersisted);
         engine3d.onKnittingChange = (snap, reason) => {
           knittingPersisted = {
@@ -3935,8 +5979,10 @@ function activateRenderEngine(): void {
           const immediate = reason !== 'progress';
           persistKnittingState(immediate);
           if (reason === 'unlocked' || reason === 'hat') {
-            if (snap.wearSantaHat && fishingSnapshot.wearCrown) {
+            if (snap.wearSantaHat && (fishingSnapshot.wearCrown || fishingSnapshot.wearDiamondCrown)) {
               fishingSnapshot.wearCrown = false;
+              fishingSnapshot.wearDiamondCrown = false;
+              syncCrownOnRenderEngines();
               fishingController?.applySnapshotFromStore(fishingSnapshot);
               syncFishingSnapshotToBackend(true);
             }
@@ -3964,16 +6010,34 @@ function activateRenderEngine(): void {
           cafePendingStart = false;
           void startCafeDesktop();
         }
+        if (pianoPendingStart) {
+          const pendingKey = pianoPendingPieceKey;
+          pianoPendingStart = false;
+          pianoPendingPieceKey = undefined;
+          void startPianoDesktop(pendingKey);
+        }
       })
       .catch((err) => {
         console.warn('[KuroCat-3D] unavailable, falling back to 2D mode:', err);
         webgl3dUnavailable = true;
         cafePendingStart = false;
         active3d = false;
+        syncExclusiveSceneActiveToBackend();
         replaceCanvas3d();
         canvas3d.classList.remove('webgl-probe-init');
         canvas3d.classList.add('hidden');
         canvas.classList.remove('hidden');
+        if (settings.renderMode !== '2d' || settings.catBreed === 'naiwa') {
+          const fallbackSettings: AppSettings = {
+            ...settings,
+            renderMode: '2d',
+            catBreed: settings.catBreed === 'naiwa' ? 'black' : settings.catBreed,
+          };
+          settings = fallbackSettings;
+          if (isTauriRuntime) {
+            void invoke('update_settings', { patch: fallbackSettings }).catch(() => {});
+          }
+        }
         activateRenderEngine();
       })
       .finally(() => {
@@ -4003,7 +6067,7 @@ function formatHeaderCatName(cat: CatSkinConfig): string {
 function renderBreedPills(): void {
   if (!breedPillsEl) return;
   breedPillsEl.innerHTML = '';
-  const hideNaiwa = isWin7Ulw || settings.renderMode === '2d';
+  const hideNaiwa = webgl3dUnavailable || settings.renderMode === '2d';
   const visibleCats = hideNaiwa ? catList.filter((c) => c.id !== 'naiwa') : catList;
   for (const cat of visibleCats) {
     const btn = document.createElement('button');
@@ -4082,6 +6146,8 @@ function isHoverFadeSuppressedLocally(): boolean {
     treatModeActive ||
     fishingSnapshot.active ||
     pachinkoSnapshot.active ||
+    cafeModeActive ||
+    pianoModeActive ||
     tailPickerOpen ||
     opacitySliderDragging ||
     draggingNow ||
@@ -4163,6 +6229,11 @@ function syncMenuUI(): void {
   if (pachinkoSnapshot.active) {
     requestAnimationFrame(() => syncPachinkoOverlayCapture());
   }
+  companionDirector?.setSettings({
+    mode: settings.companionMode ?? 'clingy',
+    bubbleStyle: 'text',
+    nightLamp: settings.companionNightLamp !== false,
+  });
 
   if (settings.hoverFadeMode !== 'ctrl' && settings.hoverFadeMode !== 'locked') {
     setHoverFadeState(false, true);
@@ -4193,8 +6264,15 @@ function syncMenuUI(): void {
   if (isNonCat && treatModeActive) {
     cleanupTreatModeDesktop(true);
   }
-  if (isNonCat && cafeModeActive) {
+  if (cafeModeActive && isCafeUnsupportedBreedNow()) {
     stopCafeDesktop();
+  }
+  if (pianoModeActive) {
+    if (isPianoUnsupportedBreedNow()) {
+      stopPianoDesktop();
+    } else {
+      pianoController?.syncPerformerBreed(settings.catBreed || 'black');
+    }
   }
 
   if (menuEl) {
@@ -4456,7 +6534,7 @@ function syncMenuUI(): void {
       : shouldWearHeadphonesNow() && !hasParts2d;
   engine?.setHeadphones(useNative2dHeadset);
   engine?.setNameTag(
-    isOpen2d || hasPlazaNeck2d
+    isOpen2d || hasPlazaNeck2d || isPianoNeckSuppressedNow()
       ? { enabled: false, name: '' }
       : buildNameTagConfigForCat({
           catId: activeCat?.id ?? settings.catBreed,
@@ -4485,8 +6563,12 @@ function syncMenuUI(): void {
   catAudio.setMasterVolume(normalizeVolume(settings.soundVolume));
   catAudio.setMuted(Boolean(settings.soundMuted));
   cafeController?.syncAudioSettings();
+  pianoController?.syncAudioSettings();
   catAudio.setEnabled(settings.soundEnabled);
-  catAudio.setIdlePurrEnabled(nextCatId === 'naiwa' ? false : Boolean(settings.idlePurrEnabled));
+  const purrAllowed = !isPurrMutedCharacter(nextCatId);
+  engine?.setPurrAllowed(purrAllowed);
+  engine3d?.setPurrAllowed(purrAllowed);
+  catAudio.setIdlePurrEnabled(purrAllowed ? Boolean(settings.idlePurrEnabled) : false);
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
   activateRenderEngine();
   if (tailPickerOpen) syncTailPickerSelection();
@@ -4563,6 +6645,7 @@ function openContextMenu(clientX: number, clientY: number): void {
     ? (fishingController.getVisualHorizontalBounds?.() ?? null)
     : null;
   broadcastCafeState();
+  broadcastPianoState();
   void invoke('open_context_menu', visualBounds ? { visualBounds } : {}).catch(() => {
     // Defensive fallback to inline menu if side-window creation ever fails on an unsupported WM
     void ensureInlineContextMenuMounted().then((el) => {
@@ -4596,6 +6679,9 @@ async function openTailPicker(): Promise<void> {
   }
   if (isCafeActiveOrStarting()) {
     stopCafeDesktop();
+  }
+  if (pianoModeActive) {
+    stopPianoDesktop();
   }
   tailPickerLoading = true;
   try {
@@ -4739,19 +6825,7 @@ async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
 async function copyMcpConfig(): Promise<void> {
   const hint = document.getElementById('mcp-copy-hint');
   try {
-    const jsonText = await invoke<string>('get_mcp_config');
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(jsonText);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = jsonText;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
+    await copyPlainTextToClipboard(invoke<string>('get_mcp_config'));
     if (hint) {
       hint.textContent = t('menu.copied_hint');
       hint.classList.add('copied');
@@ -4768,19 +6842,7 @@ async function copyMcpConfig(): Promise<void> {
 async function copyAgentHooksConfig(): Promise<void> {
   const hint = document.getElementById('hooks-copy-hint');
   try {
-    const jsonText = await invoke<string>('get_agent_hooks_config');
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(jsonText);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = jsonText;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
+    await copyPlainTextToClipboard(invoke<string>('get_agent_hooks_config'));
     if (hint) {
       hint.textContent = t('menu.copied_hint');
       hint.classList.add('copied');
@@ -4900,18 +6962,7 @@ async function grantWaylandInputAccess(): Promise<void> {
 }
 
 async function copyTextToClipboard(text: string): Promise<void> {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  document.body.removeChild(ta);
+  await copyPlainTextToClipboard(text);
 }
 
 function getUpdateNotesList(info: UpdateInfo | null): string[] {
@@ -4981,6 +7032,7 @@ function setUpdateToastDetailsExpanded(expanded: boolean): void {
       : `${t('toast.btn_details')} ▾`;
   }
   syncTopInteractiveBannerState();
+  scheduleAgentBubbleLayout();
   syncWin7OverlayFn?.(false);
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
 }
@@ -5027,6 +7079,7 @@ function hideUpdateToast(restorePendingUpdate = false): void {
     updateToastDrawerEl?.classList.add('hidden');
     btnToastDetailsEl?.classList.add('hidden');
     syncTopInteractiveBannerState();
+    scheduleAgentBubbleLayout();
     syncWin7OverlayFn?.(false);
   }
 }
@@ -5091,6 +7144,7 @@ function showUpdateToast(
 
   updateToastEl.classList.remove('hidden');
   syncTopInteractiveBannerState();
+  scheduleAgentBubbleLayout();
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
 
   if (options.autoHideMs && options.autoHideMs > 0) {
@@ -5229,6 +7283,18 @@ async function bootstrap(): Promise<void> {
     settings = loadedSettings;
     adminStatus = loadedAdmin;
     lastKnownLockState = settings.clickThroughLocked;
+    // Clear any stale transient Rust hit-test / modal flags left behind if the webview
+    // hot-reloaded (e.g. Vite HMR while Piano/Fishing/Café/Treat/Bubble was active).
+    void invoke('set_fishing_active', { active: false }).catch(() => {});
+    void invoke('set_treat_active', { active: false }).catch(() => {});
+    void invoke('set_menu_open', { open: false }).catch(() => {});
+    void invoke('set_dragging', { dragging: false }).catch(() => {});
+    void invoke('set_tail_picker_bounds', { bounds: null }).catch(() => {});
+    void invoke('set_headroom_banner_open', { open: false }).catch(() => {});
+    void invoke('set_update_banner_open', { open: false, heightLog: 54 }).catch(() => {});
+    void invoke('set_skill_dock_active', { active: false }).catch(() => {});
+    void invoke('set_night_lamp_hit_rect', { rect: null }).catch(() => {});
+    void invoke('set_companion_gift_hit_rect', { rect: null }).catch(() => {});
     // Preload active open-character, custom-part, custom-accessory & community-accessory assets before first render
     const bootSkin = (wardrobeState.importedSkins || []).find((s) => s.id === settings.catBreed);
     const bootAssetIds = new Set<string>();
@@ -5334,6 +7400,23 @@ async function bootstrap(): Promise<void> {
       void invoke('sync_fishing_state', { snapshot: cloneFishingSnapshot(fishingSnapshot) }).catch(() => {});
       void invoke('sync_knitting_state', { snapshot: knittingPersisted }).catch(() => {});
       void invoke('sync_pachinko_state', { snapshot: pachinkoPersisted }).catch(() => {});
+      try {
+        const loadedAq = await invoke<unknown>('aquarium_get_state');
+        if (loadedAq) {
+          aquariumState = normalizeAquariumState(loadedAq);
+        }
+      } catch {
+        // fallback to localStorage aquariumState
+      }
+      aquariumState = seedAquariumFromFishingSnapshot(aquariumState, fishingSnapshot);
+      aquariumHydrated = true;
+      syncAquariumStateToBackend(true);
+      // Only show the floating aquarium while Fishing Mode is active (hide cleanly during normal desk typing)
+      void syncAquariumWindowForFishingState();
+    } else {
+      aquariumState = seedAquariumFromFishingSnapshot(aquariumState, fishingSnapshot);
+      aquariumHydrated = true;
+      saveAquariumState(aquariumState);
     }
     syncStarOrbitToEngines();
     const filterRemovedBuiltins = (list: CatSkinConfig[]) =>
@@ -5385,9 +7468,17 @@ async function bootstrap(): Promise<void> {
         return e.keyCode || 0;
       };
       window.addEventListener('keydown', (e) => {
+        if (!e.repeat && !privacyActive) {
+          skillDock.notifyInputTick('key');
+        }
         if (cafeModeActive) {
           if (e.key === 'Escape') stopCafeDesktop();
           else if (!e.repeat) cafeController?.onTypingActivity();
+          return;
+        }
+        if (pianoModeActive) {
+          const vk = mapCodeToVk(e);
+          pianoController?.onGlobalKeyDown(vk, e.repeat, e.code, e.key);
           return;
         }
         const vk = mapCodeToVk(e);
@@ -5395,37 +7486,122 @@ async function bootstrap(): Promise<void> {
       });
       window.addEventListener('keyup', (e) => {
         if (cafeModeActive) return;
+        if (pianoModeActive) {
+          const vk = mapCodeToVk(e);
+          pianoController?.onGlobalKeyUp(vk, e.code);
+          return;
+        }
         const vk = mapCodeToVk(e);
         if (vk && engine3d) engine3d.onKeyUp(vk);
       });
       const isInsideOverlayUi = (target: EventTarget | null): boolean =>
         Boolean(
           target instanceof HTMLElement &&
-            target.closest('#update-toast, #pachinko-hud-canvas, #pachinko-top-bar, #pachinko-modal, #pachinko-loot-pill, #cafe-top-bar'),
+            target.closest(
+              '#overhead-stack, #update-toast, #pachinko-hud-canvas, #pachinko-top-bar, #pachinko-modal, #pachinko-loot-pill, #cafe-top-bar, #piano-top-bar, #skill-dock, #companion-lamp-close, #companion-localhost-bar',
+            ),
         );
       window.addEventListener('pointermove', (e) => {
-        if (!engine3d || cafeModeActive || isInsideOverlayUi(e.target)) return;
+        if (!engine3d || cafeModeActive || pianoModeActive || isInsideOverlayUi(e.target)) return;
         const nx = e.clientX / Math.max(1, window.innerWidth);
         const ny = e.clientY / Math.max(1, window.innerHeight);
         engine3d.onGlobalMouseMove(nx, ny);
+        const overLamp = syncNightLampHoverAt(e.clientX, e.clientY, true);
+        canvas3d.classList.toggle('kb-key-hover', overLamp);
       });
       window.addEventListener('mousedown', (e) => {
-        if (!engine3d || cafeModeActive || isInsideOverlayUi(e.target)) return;
+        if (!privacyActive && !isInsideOverlayUi(e.target)) {
+          skillDock.notifyInputTick('click');
+        }
+        if (!engine3d || cafeModeActive || pianoModeActive || isInsideOverlayUi(e.target)) return;
+        if (e.button === 0 && hitTestNightLampInteractive(e.clientX, e.clientY)) return;
         if (e.button === 0) engine3d.onMouseDown('left');
         if (e.button === 2) engine3d.onMouseDown('right');
       });
       window.addEventListener('mouseup', (e) => {
-        if (!engine3d || cafeModeActive || isInsideOverlayUi(e.target)) return;
+        if (!engine3d || cafeModeActive || pianoModeActive || isInsideOverlayUi(e.target)) return;
         if (e.button === 0) engine3d.onMouseUp('left');
         if (e.button === 2) engine3d.onMouseUp('right');
       });
       window.addEventListener('click', (e) => {
-        if (!engine3d || fishingSnapshot.active || cafeModeActive || isInsideOverlayUi(e.target)) return;
+        if (!engine3d || fishingSnapshot.active || cafeModeActive || pianoModeActive || isInsideOverlayUi(e.target)) return;
+        if (hitTestNightLampInteractive(e.clientX, e.clientY)) {
+          dismissNightLampInteractive();
+          return;
+        }
         engine3d.onCatTapAtClientPoint(e.clientX, e.clientY);
       });
       if (q.get('cafe') === '1') {
         void startCafeDesktop();
       }
+      if (q.get('piano') === '1') {
+        const wantRhythm = q.get('rhythm') === '1';
+        const wantTestBubble = q.get('testBubble') === '1';
+        const wantTestResult = q.get('testResult') === '1';
+        const wantTestPoster = q.get('testPoster') === '1';
+        void startPianoDesktop().then(() => {
+          const waitUntilPianoReady = (attempt = 0) => {
+            if (!pianoController?.isActive()) {
+              if (attempt < 40) window.setTimeout(() => waitUntilPianoReady(attempt + 1), 150);
+              return;
+            }
+            if (wantRhythm || wantTestResult || wantTestPoster) {
+              pianoTopBarEl?.querySelector<HTMLButtonElement>('.kc-piano-rhythm-btn')?.click();
+            }
+            if (wantTestBubble && agentBubbleEl) {
+              agentBubbleEl.innerHTML =
+                '<div class="agent-bubble" data-state="thinking"><span class="agent-bubble-emoji">🧠</span><span class="agent-bubble-text">Antigravity · 思考中...</span></div>';
+              agentBubbleEl.classList.remove('hidden');
+              window.setTimeout(() => syncAgentBubbleLayout(), 160);
+            }
+            if (wantTestResult || wantTestPoster) {
+              window.setTimeout(() => {
+                pianoController?.showRhythmResultPreview({
+                  grade: 'S',
+                  accuracy: 96.8,
+                  score: 96800,
+                  maxCombo: 48,
+                  perfect: 42,
+                  great: 5,
+                  good: 1,
+                  miss: 0,
+                  fullCombo: true,
+                });
+                if (wantTestPoster) {
+                  void pianoController?.buildCurrentResultPosterDataUrl().then((url) => {
+                    if (!url) return;
+                    const wrap = document.createElement('div');
+                    wrap.id = 'dev-piano-poster-preview';
+                    wrap.dataset.posterBytes = String(url.length);
+                    wrap.style.cssText =
+                      'position:fixed;inset:0;z-index:99999;background:#090a10;display:flex;align-items:center;justify-content:center;padding:8px;';
+                    const img = document.createElement('img');
+                    img.src = url;
+                    img.alt = 'KuroCat Piano Result Poster 1080x1920';
+                    img.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;border-radius:10px;';
+                    img.addEventListener('load', () => {
+                      wrap.dataset.posterDims = `${img.naturalWidth}x${img.naturalHeight}`;
+                    });
+                    wrap.appendChild(img);
+                    document.body.appendChild(wrap);
+                  });
+                }
+              }, 750);
+            }
+          };
+          waitUntilPianoReady();
+        });
+      }
+      (window as unknown as Record<string, unknown>).__kurocatPianoDev = {
+        controller: () => pianoController,
+        start: (key?: string) => startPianoDesktop(key),
+        stop: () => stopPianoDesktop(),
+        syncBubbleLayout: () => syncAgentBubbleLayout(),
+        previewResult: (override?: Record<string, unknown>) => {
+          pianoController?.showRhythmResultPreview(override as never);
+        },
+        buildPoster: () => pianoController?.buildCurrentResultPosterDataUrl(),
+      };
       if (q.get('fishing') === '1') {
         void startFishingDesktop().then(() => {
           (window as unknown as Record<string, unknown>).__kurocatFishingDev = {
@@ -5458,6 +7634,52 @@ async function bootstrap(): Promise<void> {
       } else {
         syncSantaHatBubbleUI();
       }
+      void skillDock.init().then(() => {
+        const devWin = window as unknown as Record<string, unknown>;
+        devWin.__kuroSkillDock = skillDock;
+        devWin.__kuroOverheadSkills = overheadSkillBubbles;
+        devWin.__kuroAgentCompanion = agentCompanion;
+        devWin.__kuroCompanion = companionDirector;
+        devWin.__kuroDualTrack = createDualTrackDevTools();
+        void companionDirector?.init();
+        if (q.get('dualTrackDemo') === '1') {
+          createDualTrackDevTools().stress();
+        } else if (q.get('companionDemo') === '1') {
+          mountCompanionLocalhostBar(createDualTrackDevTools());
+        } else {
+          if (q.get('dockDemo') === '1') {
+            const clockOutAt = q.get('dockClockOut') === '1' ? '18:30' : null;
+            const extraChips =
+              q.get('dockTwo') === '1'
+                ? [
+                    {
+                      id: 'salary-report',
+                      accent: 'lime' as const,
+                      valueText: '¥147.13',
+                      tooltip: '今日工资 · 示例双槽位预览',
+                    },
+                  ]
+                : [];
+            skillDock.enableDemoPreview({
+              totalKeys: 2611,
+              totalClicks: 989,
+              clockOutAt,
+              extraChips,
+            });
+            syncSkillDockState();
+          }
+          if (q.get('dockBubble') === '1') {
+            agentCompanion.handleEvent({
+              kind: 'status',
+              source: 'claude',
+              status: 'working',
+              text: '正在重构模块并运行测试...',
+              autoType: false,
+              ttlMs: 120_000,
+            });
+          }
+        }
+      });
       bindUpdateToastDetailsAndCloseListeners();
       return;
     }
@@ -5473,6 +7695,14 @@ async function bootstrap(): Promise<void> {
 
   await listen<UpdateProgressEvent>('kuro-update-status', (ev) => {
     handleUpdateProgressEvent(ev.payload, false);
+  });
+
+  void invoke<BackendPianoScoreStore>('piano_list_scores')
+    .then((store) => handleBackendPianoScoreStore(store, false))
+    .catch(() => {});
+
+  await listen<BackendPianoScoreStore>('kuro-piano-scores-updated', (ev) => {
+    handleBackendPianoScoreStore(ev.payload, true);
   });
 
   btnToastInstallEl.addEventListener('click', (e) => {
@@ -5658,6 +7888,7 @@ async function bootstrap(): Promise<void> {
   await listen<AppSettings>('kuro-settings', (ev) => {
     const prevLock = lastKnownLockState;
     const prevRenderMode = settings.renderMode;
+    const prevCatBreed = settings.catBreed;
     previewOpacityOverride = null;
     settings = ev.payload;
     if (prevRenderMode === '2d' && settings.renderMode !== '2d') {
@@ -5665,6 +7896,9 @@ async function bootstrap(): Promise<void> {
     }
     lastKnownLockState = settings.clickThroughLocked;
     syncMenuUI();
+    if (prevCatBreed !== settings.catBreed) {
+      companionDirector?.onCatChanged();
+    }
     if (prevLock !== null && prevLock !== settings.clickThroughLocked) {
       if (settings.clickThroughLocked) {
         showUpdateToast(formatLockedToastText(false), {
@@ -5707,12 +7941,12 @@ async function bootstrap(): Promise<void> {
       if (
         nextHasHead &&
         nextHeadSig !== prevHeadSig &&
-        fishingSnapshot.crownUnlocked &&
-        fishingSnapshot.wearCrown
+        ((fishingSnapshot.crownUnlocked && fishingSnapshot.wearCrown) ||
+          (fishingSnapshot.diamondCrownUnlocked && fishingSnapshot.wearDiamondCrown))
       ) {
         fishingSnapshot.wearCrown = false;
-        engine3d?.setCrownVisible(false);
-        engine?.setCrownVisible(false);
+        fishingSnapshot.wearDiamondCrown = false;
+        syncCrownOnRenderEngines();
         fishingController?.applySnapshotFromStore(fishingSnapshot);
         syncFishingSnapshotToBackend(true);
       }
@@ -5776,6 +8010,11 @@ async function bootstrap(): Promise<void> {
     void openTailPicker();
   });
 
+  await listen('kuro-companion-worry-toss', () => {
+    setHoverFadeState(false, true);
+    companionDirector?.triggerWorryToss();
+  });
+
   await listen<{ action?: string; flavor?: string }>('kuro-treat-feed', (ev) => {
     if (ev.payload?.action === 'stop') {
       cleanupTreatModeDesktop(true);
@@ -5790,6 +8029,43 @@ async function bootstrap(): Promise<void> {
   });
   await listen<PachinkoMenuCommand>('kuro-pachinko-cmd', (ev) => {
     handlePachinkoMenuCommand(ev.payload);
+  });
+  await listen<unknown>('kuro-aquarium-state', (ev) => {
+    aquariumState = normalizeAquariumState(ev.payload);
+    saveAquariumState(aquariumState);
+    fishingController?.refreshAquariumBadge?.();
+  });
+  await listen<{ docked?: boolean; dockSide?: AquariumDockSide }>('kuro-aquarium-dock', (ev) => {
+    if (!ev.payload) return;
+    if (typeof ev.payload.docked === 'boolean') aquariumState.docked = ev.payload.docked;
+    if (ev.payload.dockSide === 'left' || ev.payload.dockSide === 'right') {
+      aquariumState.dockSide = ev.payload.dockSide;
+    }
+    saveAquariumState(aquariumState);
+  });
+  await listen<string>('kuro-aquarium-feed-treat', (ev) => {
+    const flv = normalizeFishingTreatFlavor(ev.payload);
+    if (!hasFishingTreatStock(fishingSnapshot, flv)) return;
+    stopFishingDesktop();
+    if (!isNonCatBreedId(settings.catBreed)) {
+      setHoverFadeState(false, true);
+      startTreatModeDesktop(flv);
+    }
+  });
+  await listen<Partial<Record<FishingTreatFlavor, number>>>('kuro-aquarium-treat-delta', (ev) => {
+    if (!ev.payload || typeof ev.payload !== 'object') return;
+    let changed = false;
+    for (const flv of ['chicken', 'salmon', 'lobster'] as const) {
+      const n = Math.floor(Number(ev.payload[flv] ?? 0) || 0);
+      if (n > 0) {
+        fishingSnapshot.treatBag[flv] = (fishingSnapshot.treatBag[flv] ?? 0) + n;
+        changed = true;
+      }
+    }
+    if (changed) {
+      fishingController?.applySnapshotFromStore(fishingSnapshot);
+      syncFishingSnapshotToBackend(true);
+    }
   });
   syncFishingSnapshotToBackend(true);
   syncStarOrbitToEngines();
@@ -5842,6 +8118,7 @@ async function bootstrap(): Promise<void> {
       catAudio.setMuted(ev.payload.muted);
     }
     cafeController?.syncAudioSettings();
+    pianoController?.syncAudioSettings();
   });
 
   btnTailDoneEl.addEventListener('click', (e) => {
@@ -5976,6 +8253,10 @@ async function bootstrap(): Promise<void> {
     const now = performance.now();
     if (now - lastCatTapAt < 140) return;
     lastCatTapAt = now;
+    if (hitTestNightLampInteractive(clientX, clientY)) {
+      dismissNightLampInteractive();
+      return;
+    }
     const hitTag =
       active3d && engine3d
         ? engine3d.hitTestNameTagAtClientPoint(clientX, clientY)
@@ -6031,6 +8312,20 @@ async function bootstrap(): Promise<void> {
     if (!p) return;
     switch (p.kind) {
       case 'keyDown': {
+        if (!p.repeat && !privacyActive) {
+          skillDock.notifyInputTick('key');
+          companionDirector?.notifyUserInput('key');
+        }
+        if (pianoModeActive) {
+          if (p.vk === 27) {
+            if (document.hasFocus()) {
+              pianoController?.onGlobalKeyDown(p.vk, p.repeat);
+            }
+          } else if (!p.repeat && !isModifierVk(p.vk) && !privacyActive) {
+            pianoController?.onGlobalKeyDown(p.vk, p.repeat);
+          }
+          break;
+        }
         const isFocusedFishingControl =
           fishingSnapshot.active &&
           document.hasFocus() &&
@@ -6112,6 +8407,10 @@ async function bootstrap(): Promise<void> {
         if (fishingSnapshot.active || cafeModeActive) {
           break;
         }
+        if (pianoModeActive) {
+          pianoController?.onGlobalKeyUp(p.vk);
+          break;
+        }
         if (!tailPickerOpen && settings.typingSoundEnabled) {
           catAudio.playKeyUp(p.vk, computeKeySoundPan(p.vk));
         }
@@ -6121,7 +8420,7 @@ async function bootstrap(): Promise<void> {
         }
         break;
       case 'trackpad':
-        if (fishingSnapshot.active || cafeModeActive) {
+        if (fishingSnapshot.active || cafeModeActive || pianoModeActive) {
           break;
         }
         lastPadPoints = p.points;
@@ -6129,7 +8428,7 @@ async function bootstrap(): Promise<void> {
         else engine?.onTrackpad(p.points);
         break;
       case 'mouseMove': {
-        if (fishingSnapshot.active || cafeModeActive) {
+        if (fishingSnapshot.active || cafeModeActive || pianoModeActive) {
           break;
         }
         const moveNow = performance.now();
@@ -6161,6 +8460,10 @@ async function bootstrap(): Promise<void> {
         break;
       }
       case 'mouseDown': {
+        if (!privacyActive) {
+          skillDock.notifyInputTick('click');
+          companionDirector?.notifyUserInput('click');
+        }
         const isFishingSelfClick =
           fishingSnapshot.active && (document.hasFocus() || lastPointerClientX !== -1);
         if (!isFishingSelfClick) {
@@ -6191,7 +8494,7 @@ async function bootstrap(): Promise<void> {
             }
           }
         }
-        if (fishingSnapshot.active || cafeModeActive) {
+        if (fishingSnapshot.active || cafeModeActive || pianoModeActive) {
           if (cafeModeActive && !privacyActive && !document.hasFocus()) {
             cafeController?.onTypingActivity();
           }
@@ -6303,6 +8606,7 @@ async function bootstrap(): Promise<void> {
   await listen<boolean>('kuro-privacy', (ev) => {
     privacyActive = Boolean(ev.payload);
     if (privacyActive) {
+      exclusiveModeLaunchSeq += 1;
       setHoverFadeState(false, true);
       releaseVirtualKey(true);
       syncKeyboardHoverCursor(false);
@@ -6321,11 +8625,17 @@ async function bootstrap(): Promise<void> {
       if (tailPickerLoading) {
         closeTailPicker();
       }
+      if (pianoModeActive) {
+        stopPianoDesktop();
+      }
+      syncExclusiveSceneActiveToBackend();
     }
     engine?.setPrivacyMode(privacyActive);
     engine3d?.setPrivacyMode(privacyActive);
     agentCompanion.setPrivacyMode(privacyActive);
+    pianoController?.syncAudioSettings();
     syncSantaHatBubbleUI();
+    syncTopInteractiveBannerState();
   });
 
   const cleanupTransientPetOverlays = () => {
@@ -6344,6 +8654,9 @@ async function bootstrap(): Promise<void> {
     if (isCafeActiveOrStarting()) {
       stopCafeDesktop();
     }
+    if (pianoModeActive) {
+      stopPianoDesktop();
+    }
     if (tailPickerOpen || tailPickerLoading) {
       closeTailPicker();
     }
@@ -6359,9 +8672,11 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<boolean>('kuro-pause-guard', (ev) => {
-    if (Boolean(ev.payload)) {
+    pausedGuardActive = Boolean(ev.payload);
+    if (pausedGuardActive) {
       cleanupTransientPetOverlays();
     }
+    syncSkillDockState();
   });
 
   await listen<boolean>('kuro-display-sleep', (ev) => {
@@ -6382,9 +8697,7 @@ async function bootstrap(): Promise<void> {
         engine3d.start();
       }
     }
-    if (!sleeping) {
-      catAudio.onSystemResume();
-    }
+    catAudio.setDisplaySleeping(sleeping);
   });
 
   await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
@@ -6440,35 +8753,95 @@ async function bootstrap(): Promise<void> {
   }>('kuro-skill-workday-reminder', (ev) => {
     const p = ev.payload;
     if (!p || !p.skillId) return;
+    if (p.skillId === 'daily-typing-report') {
+      skillDock.notifyDailyFromReminder(
+        p.totalKeys,
+        p.totalClicks,
+        p.autoOpen ? p.clockOutTime || null : undefined,
+      );
+    }
     const keys = Number(p.totalKeys || 0).toLocaleString();
     const msg =
       p.autoOpen
         ? t('skills.workday_auto_opened', { time: p.clockOutTime || '', keys })
         : t('skills.workday_reminder_toast', { time: p.clockOutTime || '', keys });
-    let pill = document.getElementById('skill-workday-pill') as HTMLButtonElement | null;
-    if (!pill) {
-      pill = document.createElement('button');
-      pill.id = 'skill-workday-pill';
-      pill.type = 'button';
-      pill.style.cssText =
-        'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:90;' +
-        'max-width:92%;padding:6px 12px;border-radius:999px;border:1px solid rgba(167,139,250,0.48);' +
-        'background:rgba(28,24,42,0.92);color:#f4f0ff;font-size:11.5px;font-weight:600;' +
-        'box-shadow:0 8px 22px rgba(0,0,0,0.34);cursor:pointer;white-space:nowrap;' +
-        'overflow:hidden;text-overflow:ellipsis;pointer-events:auto;';
-      document.body.appendChild(pill);
-    }
     const targetSkillId = p.skillId;
-    pill.textContent = msg;
-    pill.style.display = 'block';
-    pill.onclick = () => {
-      if (pill) pill.style.display = 'none';
-      void invoke('skills_open_window', { id: targetSkillId }).catch(() => {});
-    };
-    window.setTimeout(() => {
-      if (pill) pill.style.display = 'none';
-    }, 14_000);
+    const zh = getActiveLocale().toLowerCase().startsWith('zh');
+    overheadSkillBubbles.push({
+      id: `workday:${targetSkillId}`,
+      skillId: targetSkillId,
+      icon: '🌆',
+      title: msg,
+      sub: zh ? '点击打开今日战绩卡' : 'Click to open report',
+      accent: p.autoOpen ? 'lime' : 'violet',
+      actionLabel: zh ? '查看' : 'Open',
+      ttlMs: 14_000,
+      onAction: () => {
+        void invoke('skills_open_window', { id: targetSkillId }).catch(() => {});
+      },
+    });
   });
+
+  void skillDock.init().then(() => {
+    syncSkillDockState();
+  });
+  companionDirector?.setSettings({
+    mode: settings.companionMode ?? 'clingy',
+    bubbleStyle: 'text',
+    nightLamp: settings.companionNightLamp !== false,
+  });
+  void companionDirector?.init();
+  {
+    const devWin = window as unknown as Record<string, unknown>;
+    devWin.__kuroSkillDock = skillDock;
+    devWin.__kuroOverheadSkills = overheadSkillBubbles;
+    devWin.__kuroCompanion = companionDirector;
+    devWin.__kuroStageArbiter = stageArbiter;
+    if (import.meta.env.DEV) {
+      devWin.__kuroDualTrack = createDualTrackDevTools();
+    }
+  }
+  if (import.meta.env.DEV) {
+    // Dev-only quick preview hotkeys:
+    // - Ctrl+Alt+1..9: Companion v1 scenes
+    // - Ctrl+Alt+Shift+D: Toggle Dual-Track stress preview (AI + Skill reminders + Bottom Dock)
+    // - Ctrl+Alt+Shift+S: Cycle a sample Skill reminder into Lane 2 (tests real native Headroom!)
+    const dualTrackDev = createDualTrackDevTools();
+    let sampleSkillIdx = 0;
+    window.addEventListener('keydown', (ev) => {
+      if (ev.ctrlKey && ev.altKey && ev.shiftKey) {
+        if (ev.code === 'KeyD') {
+          ev.preventDefault();
+          dualTrackDev.toggleStress();
+          return;
+        }
+        if (ev.code === 'KeyS') {
+          ev.preventDefault();
+          const presets: Array<'workday' | 'hydrate' | 'pomodoro'> = ['workday', 'hydrate', 'pomodoro'];
+          dualTrackDev.pushSampleSkill(presets[sampleSkillIdx % presets.length]);
+          sampleSkillIdx += 1;
+          return;
+        }
+      }
+      if (!ev.ctrlKey || !ev.altKey || ev.shiftKey) return;
+      const map: Record<string, Parameters<CompanionDirector['previewScene']>[0]> = {
+        Digit1: 'load_surge',
+        Digit2: 'late_night',
+        Digit3: 'morning_after_late',
+        Digit4: 'focus_break',
+        Digit5: 'reunion',
+        Digit6: 'anniversary',
+        Digit7: 'worry_toss',
+        Digit8: 'gift_drop',
+        Digit9: 'night_lamp',
+      };
+      const scene = map[ev.code];
+      if (scene) {
+        ev.preventDefault();
+        companionDirector?.previewScene(scene);
+      }
+    });
+  }
 
   await listen<string>('kuro-peek-edge', (ev) => {
     const raw = ev.payload;
@@ -6484,15 +8857,28 @@ async function bootstrap(): Promise<void> {
   });
 
   await listen<{ clientX?: number; clientY?: number }>('kuro-native-tap', (ev) => {
-    if (treatModeActive || fishingSnapshot.active || tailPickerOpen || nativeDragActive || dragInFlight) return;
+    if (treatModeActive || fishingSnapshot.active || cafeModeActive || pianoModeActive || tailPickerOpen || nativeDragActive || dragInFlight) return;
     if (settings.clickThroughLocked && !altOverride) return;
     const cx = Number(ev.payload?.clientX);
     const cy = Number(ev.payload?.clientY);
     if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
     // Wait briefly so any normal DOM mousedown/mouseup runs first; deduplicated cleanly.
     window.setTimeout(() => {
-      if (treatModeActive || fishingSnapshot.active || tailPickerOpen || nativeDragActive || dragInFlight) return;
+      if (treatModeActive || fishingSnapshot.active || cafeModeActive || pianoModeActive || tailPickerOpen || nativeDragActive || dragInFlight) return;
       if (settings.clickThroughLocked && !altOverride) return;
+      if (overheadSkillBubbles.handleNativeTap(cx, cy)) {
+        return;
+      }
+      if (companionDirector?.handleNativeTap(cx, cy)) {
+        return;
+      }
+      if (hitTestNightLampInteractive(cx, cy)) {
+        dismissNightLampInteractive();
+        return;
+      }
+      if (skillDock.handleNativeTap(cx, cy)) {
+        return;
+      }
       if (performance.now() - lastVirtualKeyDownAt < 380) return;
       const keyHit = hitTestClickableKey(cx, cy, altOverride);
       if (keyHit) {
@@ -6571,6 +8957,7 @@ async function bootstrap(): Promise<void> {
       sawGameActiveEvent = true;
       gameActive = Boolean(ev.payload?.active);
       gpuEcoActive = Boolean(ev.payload?.gpuEco) || gameActive;
+      syncStageArbiterState();
       const wearNow = shouldWearHeadphonesNow();
       engine?.setGameActive(gameActive || gpuEcoActive);
       engine3d?.setGameActive(gameActive || gpuEcoActive);
@@ -6619,6 +9006,7 @@ async function bootstrap(): Promise<void> {
       gpuEcoActive = Boolean(activeGpuEco) || gameActive;
       engine?.setGameActive(gameActive || gpuEcoActive);
       engine3d?.setGameActive(gameActive || gpuEcoActive);
+      syncStageArbiterState();
       headphonesOrLayoutDirty = true;
     }
     if (!sawTabletActiveEvent) {
@@ -6689,7 +9077,9 @@ async function bootstrap(): Promise<void> {
           lastTreatClientY = cy;
           getActiveTreatEngine()?.setTreatPointer(cx, cy, treatPointerDown);
         }
-        syncKeyboardHoverCursor(hitTestClickableKey(cx, cy, altOverride) !== null);
+        const interactiveNow = (!settings.clickThroughLocked || altOverride) && !nextHoverFade;
+        const overLamp = syncNightLampHoverAt(cx, cy, interactiveNow && !nativeDragActive && !dragInFlight);
+        syncKeyboardHoverCursor(overLamp || hitTestClickableKey(cx, cy, altOverride) !== null);
         if (
           active3d &&
           engine3d &&
@@ -6707,6 +9097,7 @@ async function bootstrap(): Promise<void> {
     if (!handledInside && (prevInsideWindow || lastPointerClientX !== -1 || lastPointerClientY !== -1)) {
       lastPointerClientX = -1;
       lastPointerClientY = -1;
+      syncNightLampHoverAt(-9999, -9999, false);
       syncKeyboardHoverCursor(false);
       engine3d?.onNameTagPointerMove(-9999, -9999);
     }
@@ -6732,7 +9123,7 @@ async function bootstrap(): Promise<void> {
       altChanged ||
       nearLocalGaze ||
       prevNearLocalGaze;
-    if (needsWindowCursor && !fishingSnapshot.active) {
+    if (needsWindowCursor && !fishingSnapshot.active && !cafeModeActive && !pianoModeActive) {
       if (active3d && engine3d) engine3d.onWindowCursor(c.relX, c.relY, c.overCat);
       else engine?.onWindowCursor(c.relX, c.relY, c.overCat);
     }
@@ -6741,6 +9132,10 @@ async function bootstrap(): Promise<void> {
     prevOverCat = Boolean(c.overCat);
     prevAltOverride = nextAltOverride;
     prevNearLocalGaze = nearLocalGaze;
+
+    if (pianoModeActive) {
+      pianoController?.setStagePointerInside(Boolean(c.insideWindow));
+    }
 
     const interactive = (!settings.clickThroughLocked || altOverride) && !nextHoverFade;
     const petHover = c.overCat && interactive;
@@ -6759,7 +9154,7 @@ async function bootstrap(): Promise<void> {
   // (`kuro-cursor`) is silent for >500ms, keep eye tracking and hover petting responsive via DOM events.
   if (!isWindowsPlatform() && !isMacPlatform()) {
     window.addEventListener('mousemove', (e) => {
-      if (tailPickerOpen || performance.now() - lastBackendCursorAt < 500) return;
+      if (tailPickerOpen || fishingSnapshot.active || cafeModeActive || pianoModeActive || performance.now() - lastBackendCursorAt < 500) return;
       const target = active3d && engine3d ? canvas3d : canvas;
       const rect = target.getBoundingClientRect();
       if (rect.width < 4 || rect.height < 4) return;
@@ -6781,6 +9176,7 @@ async function bootstrap(): Promise<void> {
             : false);
       setHoverFadeState(wantFade, e.altKey || altOverride);
       const interactive = (!settings.clickThroughLocked || altOverride || e.altKey) && !wantFade;
+      syncNightLampHoverAt(e.clientX, e.clientY, interactive);
       const overCat = interactive && zone !== null;
       if (active3d && engine3d) engine3d.onWindowCursor(relX, relY, overCat);
       else engine?.onWindowCursor(relX, relY, overCat);
@@ -6813,7 +9209,12 @@ async function bootstrap(): Promise<void> {
       syncKeyboardHoverCursor(false);
       return;
     }
-    syncKeyboardHoverCursor(hitTestClickableKey(e.clientX, e.clientY, e.altKey) !== null);
+    const overLamp = syncNightLampHoverAt(
+      e.clientX,
+      e.clientY,
+      (!settings.clickThroughLocked || altOverride || e.altKey) && !nativeDragActive && !dragInFlight,
+    );
+    syncKeyboardHoverCursor(overLamp || hitTestClickableKey(e.clientX, e.clientY, e.altKey) !== null);
     if (
       active3d &&
       engine3d &&
@@ -6827,9 +9228,16 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  const handleCanvasMouseLeave = () => {
+  const handleCanvasMouseLeave = (e?: MouseEvent) => {
+    // Moving from canvas onto the sibling × 关灯 pill fires canvas.mouseleave — NEVER hide the pill!
+    if (e?.relatedTarget instanceof Node && companionLampCloseEl?.contains(e.relatedTarget)) {
+      return;
+    }
     lastPointerClientX = -1;
     lastPointerClientY = -1;
+    if (!companionLampCloseHovering) {
+      syncNightLampHoverAt(-9999, -9999, true);
+    }
     syncKeyboardHoverCursor(false);
     engine3d?.onNameTagPointerMove(-9999, -9999);
     if (tailPickerOpen) {
@@ -6887,7 +9295,7 @@ async function bootstrap(): Promise<void> {
       setAllPeekEdge('none');
       scheduleAgentBubbleLayout();
     }
-    const isFishingDrag = fishingSnapshot.active || cafeModeActive || pachinkoSnapshot.active;
+    const isFishingDrag = fishingSnapshot.active || cafeModeActive || pianoModeActive || pachinkoSnapshot.active;
     if (!isFishingDrag) {
       if (active3d && engine3d) engine3d.setDragging(true);
       else engine?.setDragging(true);
@@ -6942,9 +9350,12 @@ async function bootstrap(): Promise<void> {
       if (usedFallbackDrag) {
         void invoke('set_dragging', { dragging: false });
       }
-      if (isFishingDrag || fishingSnapshot.active || cafeModeActive || pachinkoSnapshot.active) {
+      if (isFishingDrag || fishingSnapshot.active || cafeModeActive || pianoModeActive || pachinkoSnapshot.active) {
         setAllPeekEdge('none');
         scheduleAgentBubbleLayout();
+        if (pianoModeActive) {
+          pianoController?.refreshBottomEdgeClearance();
+        }
         void invoke('save_window_pos').catch(() => {});
       } else {
         void invoke<string>('sync_peek_edge_after_drag')
@@ -6968,7 +9379,7 @@ async function bootstrap(): Promise<void> {
   const handleCanvasMouseDown = async (e: MouseEvent) => {
     if (e.button !== 0) return;
     closeContextMenu();
-    if (fishingSnapshot.active || pachinkoSnapshot.active || cafeModeActive) return;
+    if (fishingSnapshot.active || pachinkoSnapshot.active || cafeModeActive || pianoModeActive) return;
     if (treatModeActive) {
       e.preventDefault();
       e.stopPropagation();
@@ -6994,6 +9405,14 @@ async function bootstrap(): Promise<void> {
     const downX = e.clientX;
     const downY = e.clientY;
     const downAt = performance.now();
+
+    // Direct click on the glowing vintage desk lamp: cat reaches over, pulls chain OFF, and lamp fades away!
+    if (hitTestNightLampInteractive(downX, downY)) {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissNightLampInteractive();
+      return;
+    }
 
     // Direct desktop keyboard click: animates keycap depression, paw/tail strike, bubble & typing SFX
     // without injecting any real OS keystroke! Moving >= 6px seamlessly transitions into pet drag.
@@ -7221,13 +9640,14 @@ async function bootstrap(): Promise<void> {
     if (tailPickerOpen) {
       closeTailPicker();
     }
-    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active && !pachinkoSnapshot.active && !cafeModeActive) return;
+    if (settings.clickThroughLocked && !altOverride && !e.altKey && !fishingSnapshot.active && !pachinkoSnapshot.active && !cafeModeActive && !pianoModeActive) return;
     openContextMenu(e.clientX, e.clientY);
   };
   canvas3dContextMenuListener = handleCanvasContextMenu;
   canvas.addEventListener('contextmenu', handleCanvasContextMenu);
   fishingHudCanvasEl?.addEventListener('contextmenu', handleCanvasContextMenu);
   cafeHudCanvasEl?.addEventListener('contextmenu', handleCanvasContextMenu);
+  pianoRhythmCanvasEl?.addEventListener('contextmenu', handleCanvasContextMenu);
   const handleCanvasDblClick = () => {
     if (currentPeekEdge !== 'none' || (engine?.getPeekEdge() ?? 'none') !== 'none' || (engine3d?.getPeekEdge() ?? 'none') !== 'none') {
       setAllPeekEdge('none');
@@ -7271,6 +9691,8 @@ async function bootstrap(): Promise<void> {
         cleanupTreatModeDesktop(true);
       } else if (cafeModeActive) {
         stopCafeDesktop();
+      } else if (pianoModeActive) {
+        pianoController?.onGlobalKeyDown(27, false, 'Escape', 'Escape');
       } else {
         closeContextMenu();
       }
@@ -7734,8 +10156,32 @@ async function bootstrap(): Promise<void> {
             pushElementOverlayRect(pill, pill.dataset.hasMeta === '1' ? 14 : 999);
           }
         }
+        if (skillBubbleLaneEl && !skillBubbleLaneEl.classList.contains('hidden')) {
+          const sPills = skillBubbleLaneEl.querySelectorAll<HTMLElement>(
+            '.skill-bubble, .skill-queue-pill',
+          );
+          for (const pill of Array.from(sPills)) {
+            pushElementOverlayRect(pill, pill.classList.contains('skill-queue-pill') ? 999 : 13);
+          }
+        }
+        if (companionBubbleEl && !companionBubbleEl.classList.contains('hidden')) {
+          pushElementOverlayRect(companionBubbleEl, 14);
+        }
+        if (companionLampCloseEl && !companionLampCloseEl.classList.contains('hidden')) {
+          pushElementOverlayRect(companionLampCloseEl, 999);
+        }
+        if (companionGiftChipEl && !companionGiftChipEl.classList.contains('hidden')) {
+          pushElementOverlayRect(companionGiftChipEl, 999);
+        }
+        if (companionWorryBallEl && !companionWorryBallEl.classList.contains('hidden')) {
+          pushElementOverlayRect(companionWorryBallEl, 999);
+        }
         if (santaHatBubbleEl && !santaHatBubbleEl.classList.contains('hidden')) {
           pushElementOverlayRect(santaHatBubbleEl, 14);
+        }
+        if (skillDockEl && !skillDockEl.classList.contains('hidden')) {
+          const tray = skillDockEl.querySelector<HTMLElement>('.skill-dock-tray');
+          pushElementOverlayRect(tray || skillDockEl, 999);
         }
         if (treatHudPillEl && !treatHudPillEl.classList.contains('hidden')) {
           pushElementOverlayRect(treatHudPillEl, 999);
@@ -7758,6 +10204,32 @@ async function bootstrap(): Promise<void> {
         if (pachinkoModalEl && !pachinkoModalEl.classList.contains('hidden')) {
           pushElementOverlayRect(pachinkoModalEl, 14);
         }
+        if (fishingCatchFusionEl && !fishingCatchFusionEl.classList.contains('hidden')) {
+          pushElementOverlayRect(fishingCatchFusionEl, 13);
+        }
+        if (cafeTopBarEl && !cafeTopBarEl.classList.contains('hidden')) {
+          const inner = cafeTopBarEl.querySelector<HTMLElement>('.kc-cafe-topbar-inner');
+          pushElementOverlayRect(inner || cafeTopBarEl, 999);
+        }
+        if (pianoRhythmCanvasEl && !pianoRhythmCanvasEl.classList.contains('hidden')) {
+          pushElementOverlayRect(pianoRhythmCanvasEl, 0);
+        }
+        if (pianoTopBarEl && !pianoTopBarEl.classList.contains('hidden')) {
+          const inner = pianoTopBarEl.querySelector<HTMLElement>('.kc-piano-topbar-inner');
+          pushElementOverlayRect(inner || pianoTopBarEl, 999);
+          const qbar = pianoTopBarEl.querySelector<HTMLElement>('.kc-piano-rhythm-bar');
+          if (qbar && !qbar.classList.contains('hidden')) {
+            pushElementOverlayRect(qbar, 999);
+          }
+          const popover = pianoTopBarEl.querySelector<HTMLElement>('.kc-piano-popover');
+          if (popover && !popover.classList.contains('hidden')) {
+            pushElementOverlayRect(popover, 14);
+          }
+        }
+        const pianoResultEl = petStageEl?.querySelector<HTMLElement>('.kc-piano-result-overlay');
+        if (pianoResultEl && !pianoResultEl.classList.contains('hidden')) {
+          pushElementOverlayRect(pianoResultEl, 16);
+        }
 
         const key = rects.join(',');
         if (!focusMenu && key === lastOverlayKey) return;
@@ -7767,6 +10239,8 @@ async function bootstrap(): Promise<void> {
       syncWin7OverlayFn = syncWin7Overlay;
       updateToastEl?.addEventListener('animationend', () => syncWin7Overlay(false));
       agentBubbleEl?.addEventListener('animationend', () => syncWin7Overlay(false));
+      skillBubbleLaneEl?.addEventListener('animationend', () => syncWin7Overlay(false));
+      companionBubbleEl?.addEventListener('animationend', () => syncWin7Overlay(false));
       santaHatBubbleEl?.addEventListener('animationend', () => syncWin7Overlay(false));
       window.addEventListener('resize', () => {
         requestAnimationFrame(() => syncWin7Overlay(false));
@@ -7905,21 +10379,11 @@ async function bootstrap(): Promise<void> {
       let win7CompositeCanvas: HTMLCanvasElement | null = null;
       let win7CompositeCtx: CanvasRenderingContext2D | null = null;
 
-      const presentWin7Frame = () => {
-        if (!win7Visible || frameBusy || !petCtx) return;
+      const presentWin7Frame = (fromAfterRender = false) => {
+        if (!win7Visible || frameBusy) return;
         const now = performance.now();
         if (now - lastPresentMs < 28) return;
-        const w = canvas.width;
-        const h = canvas.height;
-        if (w < 8 || h < 8) return;
 
-        const hudVisible = Boolean(
-          fishingSnapshot.active &&
-            fishingHudCanvasEl &&
-            !fishingHudCanvasEl.classList.contains('hidden') &&
-            fishingHudCanvasEl.width > 0 &&
-            fishingHudCanvasEl.height > 0,
-        );
         const pachinkoHudVisible = Boolean(
           pachinkoSnapshot.active &&
             pachinkoHudCanvasEl &&
@@ -7929,40 +10393,110 @@ async function bootstrap(): Promise<void> {
         );
         const needWin7HitBackdrop =
           treatModeActive || (pachinkoHudVisible && pachinkoPersisted.playMode === 'manual');
-        let sourceCtx: CanvasRenderingContext2D = petCtx;
-        if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needWin7HitBackdrop) {
+        const is3dFrame = Boolean(active3d && engine3d && !engine3d.isContextLost());
+        let w = 0;
+        let h = 0;
+        let sourceCtx: CanvasRenderingContext2D | null = null;
+
+        if (is3dFrame && engine3d) {
+          if (!fromAfterRender) {
+            engine3d.renderSnapshot();
+          }
+          if (canvas3d.width < 8 || canvas3d.height < 8) return;
+          const dpr = Math.min(2, Math.max(window.devicePixelRatio || 1, 1));
+          const rect = canvas3d.getBoundingClientRect();
+          w = Math.max(1, Math.round((rect.width || window.innerWidth || canvas3d.width) * dpr));
+          h = Math.max(1, Math.round((rect.height || window.innerHeight || canvas3d.height) * dpr));
+          if (w < 8 || h < 8) return;
           if (!win7CompositeCanvas) {
             win7CompositeCanvas = document.createElement('canvas');
             win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
               willReadFrequently: true,
             });
           }
-          if (win7CompositeCanvas && win7CompositeCtx) {
-            if (win7CompositeCanvas.width !== w || win7CompositeCanvas.height !== h) {
-              win7CompositeCanvas.width = w;
-              win7CompositeCanvas.height = h;
-            }
-            win7CompositeCtx.clearRect(0, 0, w, h);
-            if (needWin7HitBackdrop) {
-              // Win32 UpdateLayeredWindow passes clicks through alpha == 0 pixels.
-              // Keep a visually invisible alpha (~2/255) hit-catch layer during treat feeding
-              // and Manual Pachinko aiming so gaps between board elements hit ulw_hwnd on Win7
-              // while Companion mode stays fully alpha-0 transparent.
-              win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
-              win7CompositeCtx.fillRect(0, 0, w, h);
-            }
-            win7CompositeCtx.drawImage(canvas, 0, 0, w, h);
-            if (hudVisible && fishingHudCanvasEl) {
-              win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
-            }
-            if (pachinkoHudVisible && pachinkoHudCanvasEl) {
-              win7CompositeCtx.drawImage(pachinkoHudCanvasEl, 0, 0, w, h);
-            }
-            sourceCtx = win7CompositeCtx;
+          if (!win7CompositeCanvas || !win7CompositeCtx) return;
+          if (win7CompositeCanvas.width !== w || win7CompositeCanvas.height !== h) {
+            win7CompositeCanvas.width = w;
+            win7CompositeCanvas.height = h;
           }
-        } else if (win7CompositeCanvas && (win7CompositeCanvas.width > 1 || win7CompositeCanvas.height > 1)) {
-          win7CompositeCanvas.width = 1;
-          win7CompositeCanvas.height = 1;
+          win7CompositeCtx.clearRect(0, 0, w, h);
+          if (needWin7HitBackdrop) {
+            win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
+            win7CompositeCtx.fillRect(0, 0, w, h);
+          }
+          win7CompositeCtx.drawImage(canvas3d, 0, 0, w, h);
+          const fishHudVisible = Boolean(
+            fishingSnapshot.active &&
+              fishingHudCanvasEl &&
+              !fishingHudCanvasEl.classList.contains('hidden') &&
+              fishingHudCanvasEl.width > 0 &&
+              fishingHudCanvasEl.height > 0,
+          );
+          if (fishHudVisible && fishingHudCanvasEl) {
+            win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+          }
+          if (pachinkoHudVisible && pachinkoHudCanvasEl) {
+            win7CompositeCtx.drawImage(pachinkoHudCanvasEl, 0, 0, w, h);
+          }
+          const cafeHudVisible = Boolean(
+            cafeModeActive &&
+              cafeHudCanvasEl &&
+              !cafeHudCanvasEl.classList.contains('hidden') &&
+              cafeHudCanvasEl.width > 0 &&
+              cafeHudCanvasEl.height > 0,
+          );
+          if (cafeHudVisible && cafeHudCanvasEl) {
+            win7CompositeCtx.drawImage(cafeHudCanvasEl, 0, 0, w, h);
+          }
+          sourceCtx = win7CompositeCtx;
+        } else {
+          if (!petCtx) return;
+          w = canvas.width;
+          h = canvas.height;
+          if (w < 8 || h < 8) return;
+
+          const hudVisible = Boolean(
+            fishingSnapshot.active &&
+              fishingHudCanvasEl &&
+              !fishingHudCanvasEl.classList.contains('hidden') &&
+              fishingHudCanvasEl.width > 0 &&
+              fishingHudCanvasEl.height > 0,
+          );
+          sourceCtx = petCtx;
+          if ((hudVisible && fishingHudCanvasEl) || (pachinkoHudVisible && pachinkoHudCanvasEl) || needWin7HitBackdrop) {
+            if (!win7CompositeCanvas) {
+              win7CompositeCanvas = document.createElement('canvas');
+              win7CompositeCtx = win7CompositeCanvas.getContext('2d', {
+                willReadFrequently: true,
+              });
+            }
+            if (win7CompositeCanvas && win7CompositeCtx) {
+              if (win7CompositeCanvas.width !== w || win7CompositeCanvas.height !== h) {
+                win7CompositeCanvas.width = w;
+                win7CompositeCanvas.height = h;
+              }
+              win7CompositeCtx.clearRect(0, 0, w, h);
+              if (needWin7HitBackdrop) {
+                // Win32 UpdateLayeredWindow passes clicks through alpha == 0 pixels.
+                // Keep a visually invisible alpha (~2/255) hit-catch layer during treat feeding
+                // and Manual Pachinko aiming so gaps between board elements hit ulw_hwnd on Win7
+                // while Companion mode stays fully alpha-0 transparent.
+                win7CompositeCtx.fillStyle = 'rgba(0, 0, 0, 0.008)';
+                win7CompositeCtx.fillRect(0, 0, w, h);
+              }
+              win7CompositeCtx.drawImage(canvas, 0, 0, w, h);
+              if (hudVisible && fishingHudCanvasEl) {
+                win7CompositeCtx.drawImage(fishingHudCanvasEl, 0, 0, w, h);
+              }
+              if (pachinkoHudVisible && pachinkoHudCanvasEl) {
+                win7CompositeCtx.drawImage(pachinkoHudCanvasEl, 0, 0, w, h);
+              }
+              sourceCtx = win7CompositeCtx;
+            }
+          } else if (win7CompositeCanvas && (win7CompositeCanvas.width > 1 || win7CompositeCanvas.height > 1)) {
+            win7CompositeCanvas.width = 1;
+            win7CompositeCanvas.height = 1;
+          }
         }
 
         const imgData = sourceCtx.getImageData(0, 0, w, h);
@@ -7996,11 +10530,19 @@ async function bootstrap(): Promise<void> {
       };
 
       win7AfterRenderHook = presentWin7Frame;
+      win7ResetFrameCacheFn = () => {
+        lastFrameKey = '';
+        lastPresentMs = 0;
+      };
       if (engine) {
         attachEngine2DAfterRender(engine);
       }
+      if (engine3d) {
+        attachEngine3DAfterRender(engine3d);
+        syncEngine3DState();
+      }
       // Kick initial presentation immediately & keep overlay bounds in sync if toast/menu resizes
-      setTimeout(presentWin7Frame, 30);
+      setTimeout(() => presentWin7Frame(false), 30);
       setInterval(() => syncWin7Overlay(false), 200);
     }
   } catch {

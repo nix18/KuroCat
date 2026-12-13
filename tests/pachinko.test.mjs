@@ -115,7 +115,7 @@ test('V2 gameplay mechanics: 1-bounce trajectory, immediate Midas transmutation,
   assert.equal(sawGateBoost, true, 'Crown Vault top gate must supercharge marbles passing through');
 });
 
-test('Skin Plaza HSL brightness guard, silent typing charge, theme unlocks & 9-locale parity', async () => {
+test('Skin Plaza HSL brightness guard, silent typing charge, theme unlocks & 10-locale parity', async () => {
   const types = await loadTsModule('src/pachinkoTypes.ts');
 
   // Dark coats & dark eyes must be lifted to luminous hues (never muddy dark brown/black!)
@@ -139,7 +139,7 @@ test('Skin Plaza HSL brightness guard, silent typing charge, theme unlocks & 9-l
 
   const localesDir = path.join(ROOT, 'locales');
   const files = fs.readdirSync(localesDir).filter((f) => f.endsWith('.json'));
-  assert.equal(files.length, 9);
+  assert.equal(files.length, 10);
   const enData = JSON.parse(fs.readFileSync(path.join(localesDir, 'en-US.json'), 'utf8'));
   const expectedKeys = Object.keys(enData.pachinko).sort();
   assert.ok(expectedKeys.length >= 75, `Expected >=75 pachinko i18n keys, got ${expectedKeys.length}`);

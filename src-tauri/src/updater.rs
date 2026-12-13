@@ -21,8 +21,8 @@ const BG_UPDATE_BASE_INTERVAL_SECS: u64 = 30 * 60;
 const BG_UPDATE_JITTER_SECS: u64 = 3 * 60;
 const BG_UPDATE_SLEEP_STEP_SECS: u64 = 60;
 
-/// Derivative SemVer (`5.2.3`) + fork revision suffix (`.1`, `.2`, ...).
-pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".9");
+/// Derivative SemVer (`5.2.4`) + fork revision suffix (`.1`, `.2`, ...).
+pub const CURRENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".1");
 
 static LATEST_UPDATE_CACHE: OnceLock<Mutex<Option<UpdateInfo>>> = OnceLock::new();
 static PENDING_FIRST_RUN: AtomicBool = AtomicBool::new(false);
