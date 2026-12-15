@@ -774,7 +774,7 @@ fn collect_install_download_candidates(info: &UpdateInfo) -> Vec<String> {
 fn describe_mirror_label(url: &str) -> &'static str {
     if url.starts_with("https://cnb.cool/") {
         "国内加速镜像 (CNB)"
-    } else if url.starts_with("https://kurocat.org/") || url.starts_with("https://qianyi.one/") {
+    } else if url.starts_with("https://kurocat.org/") {
         "官方主线路"
     } else if url.starts_with("https://github.com/") {
         "GitHub 备用源"
@@ -2526,6 +2526,39 @@ mod tests {
             let payload = serde_json::json!({"tag_name": invalid});
             assert!(update_info_from_release(&payload.to_string(), "windows-portable", "5.1.7.1").is_err());
         }
+    }
+
+    #[test]
+    fn official_mirror_latest_json_parses_assets_and_digest() {
+        let sample = r#"{
+            "tag_name": "v9.9.9",
+            "html_url": "https://kurocat.org/",
+            "body": "Performance & UX update",
+            "assets": [
+                {
+                    "name": "KuroCat-9.9.9-x64-setup.exe",
+                    "browser_download_url": "https://kurocat.org/releases/v9.9.9/KuroCat-9.9.9-x64-setup.exe",
+                    "size": 2250000,
+                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
+                },
+                {
+                    "name": "KuroCat-9.9.9-macos-universal.app.tar.gz",
+                    "browser_download_url": "https://kurocat.org/releases/v9.9.9/KuroCat-9.9.9-macos-universal.app.tar.gz",
+                    "size": 3100000,
+                    "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
+                }
+            ]
+        }"#;
+        let rel: GhRelease = serde_json::from_str(sample).expect("parse mirror json");
+        assert!(is_newer_version(&rel.tag_name, CURRENT_VERSION));
+        let win_asset = select_asset(&rel.assets, "windows-nsis").expect("select win nsis");
+        assert!(win_asset.browser_download_url.starts_with("https://kurocat.org/"));
+        assert_eq!(
+            extract_sha256(&win_asset.digest).as_deref(),
+            Some("05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950")
+        );
+        let mac_asset = select_asset(&rel.assets, "macos-app").expect("select mac tar.gz");
+        assert!(mac_asset.name.ends_with(".app.tar.gz"));
     }
 
     #[test]
